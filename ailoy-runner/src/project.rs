@@ -13,12 +13,14 @@ use std::{
 
 use ailoy_core::{
     agent::{
-        AgentListOutputItem, AgentProvider, AgentPutArgs, AgentState, AgentStore, DEFAULT_PROJECT,
-        Refusal, SessionListOutputItem, SessionRecord,
+        AgentListOutputItem, AgentProvider, AgentPutArgs, AgentState, AgentStore, AppUsers,
+        DEFAULT_PROJECT, Refusal, SessionListOutputItem, SessionRecord,
     },
     message::{Message, MessageDeltaOutput},
     model::{ModelKeyProvider, ModelListOutputItem},
-    project::{ProjectListOutputItem, ProjectMemberListOutputItem, Role, is_project_name},
+    project::{
+        AppSignIn, ProjectListOutputItem, ProjectMemberListOutputItem, Role, is_project_name,
+    },
     tool::{MCPServerListOutputItem, MCPServerPutArgs, ToolDesc},
 };
 use futures::{Stream, StreamExt as _};
@@ -26,6 +28,7 @@ use futures::{Stream, StreamExt as _};
 use crate::{
     agent::AgentRuntime,
     membership::{Caller, Membership, MemoryMembership, ProjectRecord},
+    serve::Jwt,
     tool::{MCPServer, MCPTransport},
 };
 
@@ -40,9 +43,10 @@ pub enum Error {
     /// The project's sign-in failed, as its keys not fetched.
     #[error("the sign-in: {0:#}")]
     SignIn(anyhow::Error),
-    /// A name nothing may be kept under, for the reason given.
+    /// Args no change may be made with, for the reason given, as a name nothing may be kept
+    /// under.
     #[error("{0}")]
-    InvalidName(String),
+    InvalidArgs(String),
     /// The caller has no role in the project, or not the one asked for: a project that is not
     /// here is refused so too, not told apart.
     #[error("{0}")]
@@ -160,7 +164,7 @@ impl Projects {
                 "{name:?} is not a project's name: lower-case letters, digits, '.', '_' and '-', \
                  starting with neither '.' nor '-'"
             );
-            return Err(Error::InvalidName(why));
+            return Err(Error::InvalidArgs(why));
         }
         let (members, role) = match caller {
             Caller::Admin => (Default::default(), None),
@@ -169,6 +173,7 @@ impl Projects {
         let project = ProjectRecord {
             name: name.to_owned(),
             members,
+            app_sign_in: None,
         };
         match self
             .membership
@@ -239,6 +244,47 @@ impl Projects {
         }
     }
 
+    /// How the app users of the project `name` sign in, where `caller` is a member of it.
+    pub async fn app_sign_in(
+        &self,
+        caller: &Caller,
+        name: &str,
+    ) -> Result<Option<AppSignIn>, Error> {
+        Ok(self.record(caller, name, Role::Member).await?.app_sign_in)
+    }
+
+    /// Let the app users of the project `name` sign in as `sign_in` says, or with `None` let none
+    /// in, where `caller` owns it: refused for an issuer or a key set at no `https` URL, as the
+    /// server fetches its keys from there.
+    pub async fn set_app_sign_in(
+        &self,
+        caller: &Caller,
+        name: &str,
+        sign_in: Option<AppSignIn>,
+    ) -> Result<(), Error> {
+        if let Some(sign_in) = &sign_in {
+            let urls = std::iter::once(&sign_in.issuer).chain(&sign_in.jwks_uri);
+            if let Some(url) = urls.into_iter().find(|url| !url.starts_with("https://")) {
+                let why = format!("{url:?} is no https URL, as an issuer's keys are fetched from");
+                return Err(Error::InvalidArgs(why));
+            }
+        }
+        let mut project = self.record(caller, name, Role::Owner).await?;
+        project.app_sign_in = sign_in;
+        if !self
+            .membership
+            .update(&project)
+            .await
+            .map_err(Error::Store)?
+        {
+            return Err(Error::Forbidden(format!("no project here is {name:?}")));
+        }
+        if let Some(reached) = self.reached.lock().unwrap().get(name) {
+            reached.sign_in_by(project.app_sign_in.as_ref());
+        }
+        Ok(())
+    }
+
     /// The project `name` as the membership keeps it, where `caller` may do there what takes
     /// `role`: one that is not here is refused as one they may not reach.
     async fn record(
@@ -256,8 +302,8 @@ impl Projects {
         }
     }
 
-    /// The project `name`, made as it is first reached, the model keys and MCP servers it keeps
-    /// set and reached again then: none, for a name the membership has no project of. An app's
+    /// The project `name`, made as it is first reached, its app sign-in, model keys and MCP
+    /// servers set and reached again then: none, for a name the membership has no project of. An app's
     /// request reaches it so, its user signed in by the project.
     pub async fn reach(&self, name: &str) -> anyhow::Result<Option<Project>> {
         if let Some(project) = self.reached.lock().unwrap().get(name) {
@@ -267,14 +313,17 @@ impl Projects {
         if let Some(project) = self.reached.lock().unwrap().get(name) {
             return Ok(Some(project.clone()));
         }
-        if self.membership.project(name).await?.is_none() {
+        let Some(record) = self.membership.project(name).await? else {
             return Ok(None);
-        }
+        };
         let provider = self.maker.make(name)?;
         let project = Project {
             name: name.into(),
             provider: Arc::new(RwLock::new(provider)),
         };
+        if let Some(sign_in) = &record.app_sign_in {
+            project.sign_in_by(Some(sign_in));
+        }
         for (org, key) in project.store().list_model_keys().await? {
             if let Err(e) = project.provider.write().unwrap().models.set_key(&org, key) {
                 log::warn!("setting the key of '{org}' of the project '{name}': {e:#}");
@@ -307,6 +356,19 @@ impl Project {
     /// What its agents run with.
     pub fn provider(&self) -> &Arc<RwLock<AgentProvider>> {
         &self.provider
+    }
+
+    /// Let its app users sign in as `sign_in` says, or with none let none in.
+    fn sign_in_by(&self, sign_in: Option<&AppSignIn>) {
+        let users = sign_in.map(|sign_in| {
+            let jwt = Jwt::new(
+                sign_in.issuer.clone(),
+                sign_in.audience.clone(),
+                sign_in.jwks_uri.clone(),
+            );
+            Arc::new(jwt) as Arc<dyn AppUsers>
+        });
+        self.provider.write().unwrap().app_users = users;
     }
 
     /// Every agent it keeps.
@@ -424,7 +486,7 @@ impl Project {
         if !named {
             let why =
                 format!("{name:?} is not an MCP server's name: letters, digits and '-' alone");
-            return Err(Error::InvalidName(why));
+            return Err(Error::InvalidArgs(why));
         }
         let tools = self
             .connect_mcp_server(name, args)
@@ -794,7 +856,7 @@ mod tests {
         let project = default(&over(Arc::default())).await;
         let args = MCPServerPutArgs::new(&url).header("x-key", "k");
         let refused = project.put_mcp_server("a__b", &args).await.err().unwrap();
-        assert!(matches!(refused, Error::InvalidName(_)), "{refused}");
+        assert!(matches!(refused, Error::InvalidArgs(_)), "{refused}");
 
         let unkeyed = MCPServerPutArgs::new(&url);
         let refused = project
@@ -818,7 +880,7 @@ mod tests {
         let refused = projects.create(&bob, "acme").await.err().unwrap();
         assert!(matches!(refused, Error::Conflict(_)), "{refused}");
         let refused = projects.create(&bob, "Acme").await.err().unwrap();
-        assert!(matches!(refused, Error::InvalidName(_)), "{refused}");
+        assert!(matches!(refused, Error::InvalidArgs(_)), "{refused}");
 
         let refused = projects
             .get(&bob, "acme", Role::Member)
@@ -860,5 +922,48 @@ mod tests {
 
         projects.remove(&alice, "acme").await.unwrap();
         assert!(projects.get(&alice, "acme", Role::Member).await.is_err());
+    }
+
+    /// A project's owner sets how its app users sign in, which its members read, at an https
+    /// issuer alone; the project reached is let its users in by it from then on, and none once
+    /// it is taken away.
+    #[tokio::test]
+    async fn test_a_project_s_owner_sets_how_its_app_users_sign_in() {
+        let projects = over(Arc::default());
+        let (alice, bob) = (Caller::User("alice".into()), Caller::User("bob".into()));
+        projects.create(&alice, "acme").await.unwrap();
+        projects
+            .set_member(&alice, "acme", "bob", Some(Role::Member))
+            .await
+            .unwrap();
+        let reached = projects.get(&alice, "acme", Role::Member).await.unwrap();
+        let let_in = || reached.provider().read().unwrap().app_users.is_some();
+        assert!(!let_in());
+
+        let sign_in = AppSignIn::new("https://accounts.example", "my-app");
+        let refused = projects
+            .set_app_sign_in(&bob, "acme", Some(sign_in.clone()))
+            .await;
+        assert!(matches!(refused, Err(Error::Forbidden(_))));
+        let plain = AppSignIn::new("http://10.0.0.1", "my-app");
+        let refused = projects.set_app_sign_in(&alice, "acme", Some(plain)).await;
+        assert!(matches!(refused, Err(Error::InvalidArgs(_))));
+
+        projects
+            .set_app_sign_in(&alice, "acme", Some(sign_in.clone()))
+            .await
+            .unwrap();
+        assert_eq!(
+            projects.app_sign_in(&bob, "acme").await.unwrap(),
+            Some(sign_in)
+        );
+        assert!(let_in());
+
+        projects
+            .set_app_sign_in(&alice, "acme", None)
+            .await
+            .unwrap();
+        assert_eq!(projects.app_sign_in(&bob, "acme").await.unwrap(), None);
+        assert!(!let_in());
     }
 }

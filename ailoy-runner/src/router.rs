@@ -14,7 +14,7 @@ use ailoy_core::{
     message::Message,
     model::{MODEL_KEY_HEADER, ModelKeyPutArgs, ModelListOutputItem},
     project::{
-        ProjectCreateArgs, ProjectListOutputItem, ProjectMemberListOutputItem,
+        AppSignIn, ProjectCreateArgs, ProjectListOutputItem, ProjectMemberListOutputItem,
         ProjectMemberSetArgs, Role,
     },
     tool::{MCPServerListOutputItem, MCPServerPutArgs, ToolDesc},
@@ -59,6 +59,12 @@ pub fn admin_router(projects: Arc<Projects>) -> Router {
     Router::new()
         .route("/projects/", get(list_projects).post(create_project))
         .route("/projects/{name}", axum::routing::delete(remove_project))
+        .route(
+            "/projects/{name}/app-sign-in",
+            get(get_app_sign_in)
+                .put(set_app_sign_in)
+                .delete(remove_app_sign_in),
+        )
         .route("/projects/{name}/members/", get(list_members))
         .route(
             "/projects/{name}/members/{user}",
@@ -135,7 +141,7 @@ impl From<Error> for Refused {
                 (StatusCode::UNPROCESSABLE_ENTITY, "unusable")
             }
             Error::Unauthorized(_) => (StatusCode::UNAUTHORIZED, "unauthorized"),
-            Error::InvalidName(_) => (StatusCode::BAD_REQUEST, "invalid_args"),
+            Error::InvalidArgs(_) => (StatusCode::BAD_REQUEST, "invalid_args"),
             Error::Forbidden(_) => (StatusCode::FORBIDDEN, "forbidden"),
             Error::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
             Error::NoOwner(_) => (StatusCode::CONFLICT, "no_owner"),
@@ -225,6 +231,36 @@ async fn remove_project(
     Path(name): Path<String>,
 ) -> Result<StatusCode, Refused> {
     projects.remove(&caller, &name).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_app_sign_in(
+    State(projects): State<Arc<Projects>>,
+    caller: Caller,
+    Path(name): Path<String>,
+) -> Result<Json<Option<AppSignIn>>, Refused> {
+    Ok(Json(projects.app_sign_in(&caller, &name).await?))
+}
+
+async fn set_app_sign_in(
+    State(projects): State<Arc<Projects>>,
+    caller: Caller,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> Result<Json<AppSignIn>, Refused> {
+    let args: AppSignIn = Refused::args(&body)?;
+    projects
+        .set_app_sign_in(&caller, &name, Some(args.clone()))
+        .await?;
+    Ok(Json(args))
+}
+
+async fn remove_app_sign_in(
+    State(projects): State<Arc<Projects>>,
+    caller: Caller,
+    Path(name): Path<String>,
+) -> Result<StatusCode, Refused> {
+    projects.set_app_sign_in(&caller, &name, None).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

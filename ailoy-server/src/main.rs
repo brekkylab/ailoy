@@ -40,12 +40,13 @@
 //!   which they own (`POST /projects/`), and reaches those they have a role in. Without it, the
 //!   admin alone is let in.
 //! - `projects` are the projects made as the server starts, where they are not here, with no
-//!   members, by name, `default` among them whether or not it is given; and how each is set up.
-//!   A project a member made is set up as one given `{}`. A name is lower-case letters, digits,
-//!   `.`, `_` and `-`, starting with neither `.` nor `-`. A project's `app_users` is who an app's user of it
-//!   is: one whose bearer token is a JSON Web Token `issuer` signed for `audience`, by its
-//!   `sub`, the issuer's keys found through its OpenID Connect discovery document, or at
-//!   `jwks_uri` where given. Without it, no app's user of the project is let in.
+//!   members, by name, `default` among them whether or not it is given. A name is lower-case
+//!   letters, digits, `.`, `_` and `-`, starting with neither `.` nor `-`. A project's
+//!   `app_users` is how an app's user of it signs in, set in place of how it was
+//!   (`PUT /projects/{name}/app-sign-in`, which its owner sets otherwise): one whose bearer token
+//!   is a JSON Web Token `issuer` signed for `audience`, by its `sub`, the issuer's keys found
+//!   through its OpenID Connect discovery document, or at `jwks_uri` where given. A project with
+//!   none lets no app's user in.
 //!
 //! A project's models are called with its own keys (`PUT /models/{org}/key`), or a client's, sent
 //! with a run: never with a key of the server's environment, nor a CLI's login, so the
@@ -60,7 +61,7 @@ use std::{
 
 use ailoy_core::{
     agent::{AgentProvider, DEFAULT_PROJECT},
-    project::is_project_name,
+    project::{AppSignIn, is_project_name},
 };
 use ailoy_runner::{
     Jwt, Server, Tls,
@@ -128,9 +129,10 @@ fn email() -> String {
 #[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProjectConfig {
-    /// Who an app's user of the project is.
+    /// How an app's user of the project signs in, in place of how it was set
+    /// (`PUT /projects/{name}/app-sign-in`).
     #[serde(default)]
-    app_users: Option<AppUsersConfig>,
+    app_users: Option<AppSignIn>,
 }
 
 #[derive(Deserialize)]
@@ -153,18 +155,6 @@ struct VirtxConfig {
     /// The project they are made in: the credentials' user's own without one.
     #[serde(default)]
     project: Option<String>,
-}
-
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AppUsersConfig {
-    /// The issuer of their tokens, as the tokens' `iss` has it.
-    issuer: String,
-    /// What the tokens' `aud` is, or holds.
-    audience: String,
-    /// Where the issuer's keys are, as a JWK set, for an issuer with no discovery document.
-    #[serde(default)]
-    jwks_uri: Option<String>,
 }
 
 impl Config {
@@ -221,18 +211,28 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let membership = Arc::new(FileMembership::new(home.join("projects")));
-    for name in config.projects.keys() {
-        let project = ProjectRecord {
-            name: name.clone(),
-            members: Default::default(),
+    for (name, project) in config.projects {
+        let mut kept = match membership.project(&name).await? {
+            Some(kept) => kept,
+            None => {
+                let made = ProjectRecord {
+                    name,
+                    members: Default::default(),
+                    app_sign_in: None,
+                };
+                membership.create(&made).await?;
+                made
+            }
         };
-        membership.create(&project).await?;
+        if let Some(sign_in) = project.app_users {
+            kept.app_sign_in = Some(sign_in);
+            membership.update(&kept).await?;
+        }
     }
     let maker = ProjectsAt {
         home,
         virtx: virtx_client,
         models: config.models,
-        projects: config.projects,
     };
     let projects = Projects::new(membership, maker);
 
@@ -251,25 +251,19 @@ async fn main() -> anyhow::Result<()> {
     server.run(stopped()).await
 }
 
-/// Each project the built-in provider, with its files under `home/projects/<name>/`, the
-/// server's virtx and models, and as its config sets it up, where it is in the config.
+/// Each project the built-in provider, with its files under `home/projects/<name>/`, and the
+/// server's virtx and models; its app sign-in is its record's, which `Projects` sets.
 struct ProjectsAt {
     home: PathBuf,
     virtx: Option<virtx::Client>,
     models: BTreeMap<String, Backend>,
-    projects: BTreeMap<String, ProjectConfig>,
 }
 
 impl ProjectMaker for ProjectsAt {
     fn make(&self, name: &str) -> anyhow::Result<AgentProvider> {
-        let config = self.projects.get(name).cloned().unwrap_or_default();
         let mut provider = builtin_provider();
         provider.store = Arc::new(FileStore::new(self.home.join("projects").join(name)));
         provider.virtx = self.virtx.clone();
-        if let Some(users) = config.app_users {
-            let users = Jwt::new(users.issuer, users.audience, users.jwks_uri);
-            provider.app_users = Some(Arc::new(users));
-        }
         // A CLI runs as the login of this machine: the server's, which no project's is.
         for org in ["anthropic", "openai", "google"] {
             provider.models.set(org, Backend::Api);

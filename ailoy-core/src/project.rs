@@ -52,6 +52,35 @@ pub struct ProjectMemberSetArgs {
     pub role: Role,
 }
 
+/// How a project's app users sign in: `PUT /projects/{name}/app-sign-in`'s body, and as the
+/// server answers it. An app's user is one whose bearer token is a JSON Web Token `issuer`
+/// signed for `audience`, by its `sub`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AppSignIn {
+    /// The issuer, as its tokens' `iss` has it: an `https` URL, its keys found through the
+    /// OpenID Connect discovery document under it, unless `jwks_uri` is given.
+    pub issuer: String,
+
+    /// What the tokens' `aud` is, or holds.
+    pub audience: String,
+
+    /// Where the issuer's keys are, as a JWK set: an `https` URL, for an issuer with no
+    /// discovery document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwks_uri: Option<String>,
+}
+
+impl AppSignIn {
+    /// The users of `issuer` in tokens for `audience`.
+    pub fn new(issuer: impl Into<String>, audience: impl Into<String>) -> AppSignIn {
+        AppSignIn {
+            issuer: issuer.into(),
+            audience: audience.into(),
+            jwks_uri: None,
+        }
+    }
+}
+
 /// Whether `name` can name a project: lower-case letters, digits, `.`, `_` and `-`, at most 64,
 /// starting with neither `.` nor `-`.
 pub fn is_project_name(name: &str) -> bool {

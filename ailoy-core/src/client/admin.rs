@@ -15,7 +15,7 @@ use crate::{
     message::{Message, MessageDeltaOutput},
     model::{ModelKeyPutArgs, ModelListOutputItem},
     project::{
-        ProjectCreateArgs, ProjectListOutputItem, ProjectMemberListOutputItem,
+        AppSignIn, ProjectCreateArgs, ProjectListOutputItem, ProjectMemberListOutputItem,
         ProjectMemberSetArgs, Role,
     },
     tool::{MCPServerListOutputItem, MCPServerPutArgs, ToolDesc},
@@ -98,6 +98,30 @@ impl Client {
     /// owns it.
     pub async fn remove_project(&self, name: impl AsRef<str>) -> Result<(), Error> {
         let path = format!("/projects/{}", segment(name.as_ref()));
+        self.inner.delete(&path).await
+    }
+
+    /// How the app users of the project `name` sign in, where the caller is a member: none,
+    /// where it lets none in.
+    pub async fn get_app_sign_in(&self, name: impl AsRef<str>) -> Result<Option<AppSignIn>, Error> {
+        let path = format!("/projects/{}/app-sign-in", segment(name.as_ref()));
+        self.inner.get(&path).await
+    }
+
+    /// Let the app users of the project `name` sign in as `sign_in` says, where the caller owns
+    /// it. Refused for an issuer or a key set at no `https` URL.
+    pub async fn set_app_sign_in(
+        &self,
+        name: impl AsRef<str>,
+        sign_in: &AppSignIn,
+    ) -> Result<AppSignIn, Error> {
+        let path = format!("/projects/{}/app-sign-in", segment(name.as_ref()));
+        self.inner.put(&path, sign_in).await
+    }
+
+    /// Let no app's user of the project `name` in, where the caller owns it.
+    pub async fn remove_app_sign_in(&self, name: impl AsRef<str>) -> Result<(), Error> {
+        let path = format!("/projects/{}/app-sign-in", segment(name.as_ref()));
         self.inner.delete(&path).await
     }
 

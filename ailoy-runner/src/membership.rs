@@ -5,7 +5,7 @@
 
 use std::{collections::BTreeMap, sync::Mutex};
 
-use ailoy_core::project::Role;
+use ailoy_core::project::{AppSignIn, Role};
 use futures::future::{BoxFuture, FutureExt as _};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -29,13 +29,16 @@ impl Caller {
     }
 }
 
-/// A project as its server keeps it: its name, and each member's role, by user. One the admin
-/// made may have none.
+/// A project as its server keeps it: its name, each member's role, by user, and how its app
+/// users sign in. One the admin made may have no members.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectRecord {
     pub name: String,
     #[serde(default)]
     pub members: BTreeMap<String, Role>,
+    /// How its app users sign in: none lets no app's user in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_sign_in: Option<AppSignIn>,
 }
 
 /// The projects a server has, each with its members. An `Err` is the keeper's own failure, not
@@ -71,7 +74,12 @@ impl MemoryMembership {
         let projects = names.into_iter().map(|name| {
             let name = name.into();
             let members = BTreeMap::new();
-            (name.clone(), ProjectRecord { name, members })
+            let project = ProjectRecord {
+                name: name.clone(),
+                members,
+                app_sign_in: None,
+            };
+            (name, project)
         });
         MemoryMembership {
             projects: Mutex::new(projects.collect()),
