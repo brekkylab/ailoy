@@ -27,15 +27,38 @@ use jsonwebtoken::{DecodingKey, Validation, jwk::JwkSet};
 use serde_json::{Map, Value, json};
 use tokio::{net::TcpListener, sync::Mutex};
 
-use crate::{admin_router, project::Projects, router};
+use crate::{admin_router, membership::Caller, project::Projects, router};
 
 /// Projects served over TCP, their listeners bound, until they [`run`](Self::run).
 pub struct Server {
     projects: Arc<Projects>,
     app: TcpListener,
     admin: TcpListener,
-    admin_token: Arc<str>,
+    sign_in: AdminSignIn,
     tls: Option<Tls>,
+}
+
+/// Who a request to the admin's listener is from, by the bearer token it sends: the admin, for
+/// the admin token, or a user the members' sign-in names.
+#[derive(Clone)]
+struct AdminSignIn {
+    admin_token: Arc<str>,
+    /// Who the projects' members are: none lets in the admin alone.
+    members: Option<Arc<dyn AppUsers>>,
+}
+
+impl AdminSignIn {
+    /// The caller `token` names: none, for a token that is neither the admin's nor a member's.
+    /// An `Err` is the members' sign-in's own failure.
+    async fn caller(&self, token: &str) -> anyhow::Result<Option<Caller>> {
+        if same(token.as_bytes(), self.admin_token.as_bytes()) {
+            return Ok(Some(Caller::Admin));
+        }
+        match &self.members {
+            Some(members) => Ok(members.user(token).await?.map(Caller::User)),
+            None => Ok(None),
+        }
+    }
 }
 
 impl Server {
@@ -69,9 +92,19 @@ impl Server {
             projects,
             app: bind(listen).await?,
             admin: bind(admin_listen).await?,
-            admin_token: admin_token.into(),
+            sign_in: AdminSignIn {
+                admin_token: admin_token.into(),
+                members: None,
+            },
             tls,
         })
+    }
+
+    /// Let in to the admin's listener, beside the admin, each user `members` names by the bearer
+    /// token they send, to reach the projects they have a role in.
+    pub fn members(mut self, members: Arc<dyn AppUsers>) -> Server {
+        self.sign_in.members = Some(members);
+        self
     }
 
     /// Where an app's users reach it.
@@ -89,8 +122,8 @@ impl Server {
     /// TLS files, read as serving starts.
     pub async fn run(self, shutdown: impl Future<Output = ()>) -> anyhow::Result<()> {
         let app = router(self.projects.clone());
-        let admin = admin_router(self.projects)
-            .layer(middleware::from_fn_with_state(self.admin_token, authorize));
+        let identified = middleware::from_fn_with_state(self.sign_in, identify);
+        let admin = admin_router(self.projects).layer(identified);
         let served = async {
             tokio::try_join!(
                 serve(app, self.app, self.tls.as_ref()),
@@ -111,15 +144,34 @@ async fn serve(router: Router, listener: TcpListener, tls: Option<&Tls>) -> io::
     }
 }
 
-/// Let the request through where it sends `token` as its bearer token; `401` otherwise.
-async fn authorize(State(token): State<Arc<str>>, request: Request, next: Next) -> Response {
+/// Let the request through as the [`Caller`] its bearer token names: the admin, for the admin
+/// token, or the user the members' sign-in names; `401` for a token that is neither, `503`
+/// where the sign-in fails.
+async fn identify(
+    State(sign_in): State<AdminSignIn>,
+    mut request: Request,
+    next: Next,
+) -> Response {
     let sent = (request.headers().get(header::AUTHORIZATION))
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "));
-    if sent.is_some_and(|sent| same(sent.as_bytes(), token.as_bytes())) {
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(str::to_owned);
+    let caller = match sent {
+        Some(sent) => match sign_in.caller(&sent).await {
+            Ok(caller) => caller,
+            Err(e) => {
+                let why = format!("the members' sign-in: {e:#}");
+                let body = json!({"error": {"code": "sign_in", "message": why}});
+                return (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response();
+            }
+        },
+        None => None,
+    };
+    if let Some(caller) = caller {
+        request.extensions_mut().insert(caller);
         return next.run(request).await;
     }
-    let why = "the admin token is not sent";
+    let why = "neither the admin token nor a member's is sent";
     let body = json!({"error": {"code": "unauthorized", "message": why}});
     let challenge = [(header::WWW_AUTHENTICATE, "Bearer")];
     (StatusCode::UNAUTHORIZED, challenge, Json(body)).into_response()
@@ -131,8 +183,9 @@ fn same(sent: &[u8], token: &[u8]) -> bool {
     sent.len() == token.len() && differ == 0
 }
 
-/// The users of an issuer of JSON Web Tokens, an app's users' sign-in: a token the issuer
-/// signed for `audience`, and not expired, names its user by its `sub`.
+/// The users of an issuer of JSON Web Tokens, as a project's app users or a server's members
+/// sign in: a token the issuer signed for `audience`, and not expired, names its user by its
+/// `sub`, or by another claim it is told ([`claim`](Self::claim)).
 ///
 /// The issuer's keys are found through its OpenID Connect discovery document, or at the
 /// `jwks_uri` given, and kept; a token signed with a key not among them has them fetched again,
@@ -140,6 +193,8 @@ fn same(sent: &[u8], token: &[u8]) -> bool {
 pub struct Jwt {
     issuer: String,
     audience: String,
+    /// The claim that names the user.
+    claim: String,
     /// Where the keys are fetched from: the discovery document's, unless given; none, for keys
     /// given once.
     fetch: Option<Option<String>>,
@@ -155,6 +210,7 @@ impl Jwt {
         Jwt {
             issuer,
             audience,
+            claim: "sub".to_owned(),
             fetch: Some(jwks_uri),
             http: reqwest::Client::new(),
             keys: Mutex::new((JwkSet { keys: Vec::new() }, None)),
@@ -166,10 +222,18 @@ impl Jwt {
         Jwt {
             issuer,
             audience,
+            claim: "sub".to_owned(),
             fetch: None,
             http: reqwest::Client::new(),
             keys: Mutex::new((keys, None)),
         }
+    }
+
+    /// Name the user by `claim` in place of `sub`: `email` is taken only with `email_verified`
+    /// `true`, as the members of a project are given their roles by it.
+    pub fn claim(mut self, claim: impl Into<String>) -> Jwt {
+        self.claim = claim.into();
+        self
     }
 
     /// The key `kid` names, of the keys kept or, where they have it not, fetched again.
@@ -226,11 +290,16 @@ impl AppUsers for Jwt {
             validation.set_audience(&[&self.audience]);
             validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
             // A key decodes only tokens of its own family's algorithms: `none` is no algorithm.
-            let claims = jsonwebtoken::decode::<Map<String, Value>>(token, &key, &validation);
-            let sub = claims
-                .ok()
-                .and_then(|data| data.claims.get("sub")?.as_str().map(str::to_owned));
-            Ok(sub)
+            let Ok(data) = jsonwebtoken::decode::<Map<String, Value>>(token, &key, &validation)
+            else {
+                return Ok(None);
+            };
+            let verified = data.claims.get("email_verified") == Some(&Value::Bool(true));
+            if self.claim == "email" && !verified {
+                return Ok(None);
+            }
+            let user = data.claims.get(&self.claim).and_then(Value::as_str);
+            Ok(user.map(str::to_owned))
         }
         .boxed()
     }
@@ -255,9 +324,10 @@ mod tests {
 
     use std::sync::RwLock;
 
-    use ailoy_core::agent::AgentProvider;
+    use ailoy_core::agent::{AgentProvider, DEFAULT_PROJECT};
 
     use super::*;
+    use crate::membership::MemoryMembership;
 
     const TOKEN: &str = "admin-secret";
 
@@ -469,6 +539,78 @@ mod tests {
         for token in refused {
             assert_eq!(users.user(&token).await.unwrap(), None, "{token}");
         }
+    }
+
+    /// A member signs in to the admin's listener by the members' sign-in, by a verified email,
+    /// makes a project they own, and reaches it where another member does not; the admin
+    /// reaches every project.
+    #[tokio::test]
+    async fn test_a_member_reaches_the_projects_they_have_a_role_in() {
+        let membership = Arc::new(MemoryMembership::of([DEFAULT_PROJECT]));
+        let projects = Projects::new(membership, |_: &str| {
+            let mut provider = AgentProvider::new();
+            let parrot = |_: &str, _: Option<&str>| -> anyhow::Result<Arc<dyn InferLangModel>> {
+                Ok(Arc::new(Parrot))
+            };
+            provider.models.set("parrot", parrot);
+            Ok(provider)
+        });
+        let server = Server::bind(
+            Arc::new(projects),
+            loopback(),
+            loopback(),
+            TOKEN.into(),
+            None,
+        );
+        let server = server
+            .await
+            .unwrap()
+            .members(Arc::new(users().claim("email")));
+        let url = format!("http://{}", server.admin_addr().unwrap());
+        let (_stop, stopped) = oneshot::channel::<()>();
+        tokio::spawn(server.run(async move {
+            let _ = stopped.await;
+        }));
+        let member = |email: &str, verified: bool| {
+            let claims = json!({
+                "iss": ISSUER, "aud": "app", "sub": "s", "exp": later(),
+                "email": email, "email_verified": verified,
+            });
+            Client::connect(&url, Auth::bearer(jwt(claims)), HeaderMap::new()).unwrap()
+        };
+
+        let alice = member("alice@example.com", true);
+        alice.create_project("acme").await.unwrap();
+        let listed = alice.list_project().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].role, Some(ailoy_core::project::Role::Owner));
+        alice.set_project(Some("acme")).unwrap();
+        let spec = AgentSpec::new("parrot/x");
+        alice
+            .put_agent("a", &AgentPutArgs::new(spec))
+            .await
+            .unwrap();
+
+        let bob = member("bob@example.com", true);
+        bob.set_project(Some("acme")).unwrap();
+        assert_eq!(bob.list_agent().await.err().unwrap().status(), Some(403));
+        // Nor the default project, which the admin made and gave no one a role in.
+        let bob_default = member("bob@example.com", true);
+        assert_eq!(
+            bob_default.list_agent().await.err().unwrap().status(),
+            Some(403)
+        );
+
+        let names: Vec<_> = (admin(&url).list_project().await.unwrap().into_iter())
+            .map(|project| project.name)
+            .collect();
+        assert_eq!(names, ["acme", "default"]);
+
+        let unverified = member("carol@example.com", false);
+        assert_eq!(
+            unverified.list_project().await.err().unwrap().status(),
+            Some(401)
+        );
     }
 
     #[tokio::test]

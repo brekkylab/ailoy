@@ -1,6 +1,7 @@
-//! `ailoy-server serve --config <file>`: the projects of its config served as an
-//! [`ailoy_runner::Server`], its admin let in with `AILOY_ADMIN_TOKEN`, each project the
-//! built-in provider, keeping its agents and sessions in files ([`FileStore`]). What it keeps
+//! `ailoy-server serve --config <file>`: its projects served as an [`ailoy_runner::Server`], its
+//! admin let in with `AILOY_ADMIN_TOKEN` and the projects' members with the members' sign-in,
+//! each project the built-in provider, keeping it and its members ([`FileMembership`]), its
+//! agents and sessions ([`FileStore`]) in files. What it keeps
 //! outlives it: the agents and sessions in its store, and each session's sandbox on virtx,
 //! reached again as the session's next turn begins.
 //!
@@ -14,6 +15,7 @@
 //!   "tls": { "cert": "cert.pem", "key": "key.pem" },
 //!   "virtx": { "url": "https://virtx.example", "auth": { "type": "bearer", "token": "..." } },
 //!   "models": { "anthropic": "api" },
+//!   "members": { "issuer": "https://accounts.example", "audience": "ailoy-console" },
 //!   "projects": {
 //!     "default": {},
 //!     "acme": {
@@ -35,9 +37,15 @@
 //!   refused.
 //! - `models` runs an org's models on the backend it names, in place of the default's, in every
 //!   project.
-//! - `projects` are the projects here, by name, `default` among them whether or not it is given:
-//!   a request naming another is refused. A name is lower-case letters, digits, `.`, `_` and
-//!   `-`, starting with neither `.` nor `-`. A project's `app_users` is who an app's user of it
+//! - `members` is who a project's members are, signed in to the admin's listener: one whose
+//!   bearer token is a JSON Web Token `issuer` signed for `audience`, by its verified `email`,
+//!   or the `claim` given; the issuer's keys as `app_users`' below. A member makes projects,
+//!   which they own (`POST /projects/`), and reaches those they have a role in. Without it, the
+//!   admin alone is let in.
+//! - `projects` are the projects made as the server starts, where they are not here, with no
+//!   members, by name, `default` among them whether or not it is given; and how each is set up.
+//!   A project a member made is set up as one given `{}`. A name is lower-case letters, digits,
+//!   `.`, `_` and `-`, starting with neither `.` nor `-`. A project's `app_users` is who an app's user of it
 //!   is: one whose bearer token is a JSON Web Token `issuer` signed for `audience`, by its
 //!   `sub`, the issuer's keys found through its OpenID Connect discovery document, or at
 //!   `jwks_uri` where given. Without it, no app's user of the project is let in. Its
@@ -51,13 +59,24 @@ use std::{
     sync::Arc,
 };
 
-use ailoy_core::agent::DEFAULT_PROJECT;
-use ailoy_runner::{Jwt, Server, Tls, agent::builtin_provider, model::Backend, project::Projects};
+use ailoy_core::{
+    agent::{AgentProvider, DEFAULT_PROJECT},
+    project::is_project_name,
+};
+use ailoy_runner::{
+    Jwt, Server, Tls,
+    agent::builtin_provider,
+    membership::{Membership, ProjectRecord},
+    model::Backend,
+    project::{ProjectMaker, Projects},
+};
 use anyhow::Context as _;
 use clap::Parser;
 use serde::Deserialize;
 
+mod membership;
 mod store;
+use membership::FileMembership;
 use store::FileStore;
 
 /// The config file, as the crate's docs show it.
@@ -80,9 +99,31 @@ struct Config {
     /// The backend each org's models run on, in place of the default's.
     #[serde(default)]
     models: BTreeMap<String, Backend>,
-    /// The projects here, by name.
+    /// The projects made as the server starts, where they are not here, and set up so, by name.
     #[serde(default)]
     projects: BTreeMap<String, ProjectConfig>,
+    /// Who the projects' members are.
+    #[serde(default)]
+    members: Option<MembersConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MembersConfig {
+    /// The issuer of their tokens, as the tokens' `iss` has it.
+    issuer: String,
+    /// What the tokens' `aud` is, or holds.
+    audience: String,
+    /// Where the issuer's keys are, as a JWK set, for an issuer with no discovery document.
+    #[serde(default)]
+    jwks_uri: Option<String>,
+    /// The claim that names a member: `email`, taken only verified, unless given.
+    #[serde(default = "email")]
+    claim: String,
+}
+
+fn email() -> String {
+    "email".to_owned()
 }
 
 #[derive(Clone, Deserialize)]
@@ -153,13 +194,7 @@ impl Config {
                 .entry(DEFAULT_PROJECT.to_owned())
                 .or_default();
             for name in config.projects.keys() {
-                let named = !name.starts_with(['.', '-'])
-                    && (name.bytes())
-                        .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'));
-                anyhow::ensure!(
-                    named && !name.is_empty(),
-                    "{name:?} is not a project's name"
-                );
+                anyhow::ensure!(is_project_name(name), "{name:?} is not a project's name");
             }
             Ok(config)
         };
@@ -202,35 +237,72 @@ async fn main() -> anyhow::Result<()> {
         virtx_client = Some(client);
     }
 
-    // Each project the built-in provider, its own store and sign-in, and the server's virtx.
-    let (models, projects) = (config.models, config.projects);
-    let projects = Projects::new(move |name: &str| {
-        let Some(project) = projects.get(name) else {
-            return Ok(None);
+    let membership = Arc::new(FileMembership::new(home.join("projects")));
+    for name in config.projects.keys() {
+        let project = ProjectRecord {
+            name: name.clone(),
+            members: Default::default(),
         };
-        let mut provider = builtin_provider();
-        provider.store = Arc::new(FileStore::new(home.join("projects").join(name)));
-        provider.virtx = virtx_client.clone();
-        if let Some(users) = project.app_users.clone() {
-            let users = Jwt::new(users.issuer, users.audience, users.jwks_uri);
-            provider.app_users = Some(Arc::new(users));
-        }
-        for (org, backend) in &models {
-            provider.models.set(org.clone(), *backend);
-        }
-        provider.models.server_keys = project.server_model_keys;
-        Ok(Some(provider))
-    });
+        membership.create(&project).await?;
+    }
+    let maker = ProjectsAt {
+        home,
+        virtx: virtx_client,
+        models: config.models,
+        projects: config.projects,
+    };
+    let projects = Projects::new(membership, maker);
 
     let tls = (config.tls).map(|tls| Tls::new(tls.cert, tls.key));
     let (listen, admin_listen) = (config.listen, config.admin_listen);
-    let server = Server::bind(Arc::new(projects), listen, admin_listen, token, tls).await?;
+    let mut server = Server::bind(Arc::new(projects), listen, admin_listen, token, tls).await?;
+    if let Some(members) = config.members {
+        let jwt = Jwt::new(members.issuer, members.audience, members.jwks_uri);
+        server = server.members(Arc::new(jwt.claim(members.claim)));
+    }
     eprintln!(
         "serving apps on {} and the admin on {}",
         server.local_addr()?,
         server.admin_addr()?
     );
     server.run(stopped()).await
+}
+
+/// Each project the built-in provider, with its files under `home/projects/<name>/`, the
+/// server's virtx and models, and as its config sets it up, where it is in the config.
+struct ProjectsAt {
+    home: PathBuf,
+    virtx: Option<virtx::Client>,
+    models: BTreeMap<String, Backend>,
+    projects: BTreeMap<String, ProjectConfig>,
+}
+
+impl ProjectMaker for ProjectsAt {
+    fn make(&self, name: &str) -> anyhow::Result<AgentProvider> {
+        let config = self.projects.get(name).cloned().unwrap_or_default();
+        let mut provider = builtin_provider();
+        provider.store = Arc::new(FileStore::new(self.home.join("projects").join(name)));
+        provider.virtx = self.virtx.clone();
+        if let Some(users) = config.app_users {
+            let users = Jwt::new(users.issuer, users.audience, users.jwks_uri);
+            provider.app_users = Some(Arc::new(users));
+        }
+        for (org, backend) in &self.models {
+            provider.models.set(org.clone(), *backend);
+        }
+        provider.models.server_keys = config.server_model_keys;
+        Ok(provider)
+    }
+
+    fn remove(&self, name: &str) -> anyhow::Result<()> {
+        let dir = self.home.join("projects").join(name);
+        match std::fs::remove_dir_all(&dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(e).with_context(|| format!("removing {}", dir.display()))
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Completes on Ctrl-C, or on `SIGTERM` where there is one.

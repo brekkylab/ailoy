@@ -3,7 +3,8 @@
 //! ([`model`]). All of it is serde data that goes anywhere an agent runs; what builds a model
 //! from its name, and runs the agent, is the `ailoy-runner` crate. [`tool`] also holds what makes and
 //! runs a tool: its provider's trait and `ToolFunc`. An [`AgentProvider`](agent::AgentProvider)
-//! holds the tools a spec names, and the agents kept by name, each with its sessions.
+//! holds the tools a spec names, and the agents kept by name, each with its sessions: one
+//! [`project`]'s on a server, whose members reach it.
 //!
 //! The data is always built. `Client` and `AppClient`, which ask a server for what it keeps and
 //! runs, are the `client` feature; reaching a server in this process is `embed`.
@@ -14,6 +15,7 @@ mod client;
 pub mod datatype;
 pub mod message;
 pub mod model;
+pub mod project;
 pub mod tool;
 
 #[cfg(feature = "client")]

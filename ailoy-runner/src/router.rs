@@ -13,12 +13,16 @@ use ailoy_core::{
     },
     message::Message,
     model::{MODEL_KEY_HEADER, ModelKeyPutArgs, ModelListOutputItem},
+    project::{
+        ProjectCreateArgs, ProjectListOutputItem, ProjectMemberListOutputItem,
+        ProjectMemberSetArgs, Role,
+    },
     tool::{MCPServerListOutputItem, MCPServerPutArgs, ToolDesc},
 };
 use axum::{
     Json, Router,
     body::{Body, Bytes},
-    extract::{FromRequestParts, Path},
+    extract::{FromRequestParts, Path, State},
     http::{HeaderMap, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -26,7 +30,10 @@ use axum::{
 use futures::StreamExt as _;
 use serde_json::json;
 
-use crate::project::{Error, Project, Projects};
+use crate::{
+    membership::Caller,
+    project::{Error, Project, Projects},
+};
 
 /// What `projects` serve to an app, `ailoy_core::AppClient`: a session started of an agent a
 /// project keeps, as the user its sign-in names by the bearer token sent, with the sandbox its
@@ -44,11 +51,19 @@ pub fn router(projects: Arc<Projects>) -> Router {
         .with_state(projects)
 }
 
-/// What `projects` serve to the code that manages them, `ailoy_core::Client`: the tools and
+/// What `projects` serve to the code that manages them, `ailoy_core::Client`, as each request's
+/// [`Caller`] may: the projects and their members, and in a project the tools and
 /// models a project is provided, the keys its models are called with, the MCP servers it is given the tools of, the agents it keeps, and their sessions, each with the sandbox
 /// made for it on the project's virtx.
 pub fn admin_router(projects: Arc<Projects>) -> Router {
     Router::new()
+        .route("/projects/", get(list_projects).post(create_project))
+        .route("/projects/{name}", axum::routing::delete(remove_project))
+        .route("/projects/{name}/members/", get(list_members))
+        .route(
+            "/projects/{name}/members/{user}",
+            axum::routing::put(set_member).delete(remove_member),
+        )
         .route("/tools", get(list_tools))
         .route("/models", get(list_models))
         .route(
@@ -121,6 +136,9 @@ impl From<Error> for Refused {
             }
             Error::Unauthorized(_) => (StatusCode::UNAUTHORIZED, "unauthorized"),
             Error::InvalidName(_) => (StatusCode::BAD_REQUEST, "invalid_args"),
+            Error::Forbidden(_) => (StatusCode::FORBIDDEN, "forbidden"),
+            Error::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
+            Error::NoOwner(_) => (StatusCode::CONFLICT, "no_owner"),
             Error::MCP(_) => (StatusCode::BAD_GATEWAY, "mcp"),
             Error::SignIn(_) => (StatusCode::SERVICE_UNAVAILABLE, "sign_in"),
             Error::NoModelKey => (StatusCode::BAD_REQUEST, "no_model_key"),
@@ -144,8 +162,24 @@ impl From<Refusal> for Refused {
     }
 }
 
-/// The project a request's `ailoy-project` header names, the default project without one: `400`
-/// for a header no name is read from, `403` for a name no project here has.
+/// Who a request is from, as the server's admin listener told it: the admin, for a request
+/// with none told, as one served in this process.
+impl<S: Send + Sync> FromRequestParts<S> for Caller {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Caller, Infallible> {
+        Ok(parts
+            .extensions
+            .get::<Caller>()
+            .cloned()
+            .unwrap_or(Caller::Admin))
+    }
+}
+
+/// The project a request's `ailoy-project` header names, the default project without one, as
+/// its [`Caller`], where one is told, may reach it as a member; an app's request, whose user its
+/// handler asks the project's sign-in of, reaches any here. `400` for a header no name is read
+/// from, `403` for a project not here, or not the caller's.
 impl FromRequestParts<Arc<Projects>> for Project {
     type Rejection = Refused;
 
@@ -160,15 +194,71 @@ impl FromRequestParts<Arc<Projects>> for Project {
             })?,
             None => DEFAULT_PROJECT,
         };
-        let project = projects.get(name).await.map_err(|e| {
-            let why = format!("reaching the project {name:?}: {e:#}");
-            Refused::new(StatusCode::INTERNAL_SERVER_ERROR, "store", why)
-        })?;
-        project.ok_or_else(|| {
-            let why = format!("no project here is {name:?}");
-            Refused::new(StatusCode::FORBIDDEN, "forbidden", why)
-        })
+        if let Some(caller) = parts.extensions.get::<Caller>() {
+            return Ok(projects.get(caller, name, Role::Member).await?);
+        }
+        let project = projects.reach(name).await.map_err(Error::Store)?;
+        project.ok_or_else(|| Error::Forbidden(format!("no project here is {name:?}")).into())
     }
+}
+
+async fn list_projects(
+    State(projects): State<Arc<Projects>>,
+    caller: Caller,
+) -> Result<Json<Vec<ProjectListOutputItem>>, Refused> {
+    Ok(Json(projects.list(&caller).await?))
+}
+
+async fn create_project(
+    State(projects): State<Arc<Projects>>,
+    caller: Caller,
+    body: Bytes,
+) -> Result<Response, Refused> {
+    let args: ProjectCreateArgs = Refused::args(&body)?;
+    let made = projects.create(&caller, &args.name).await?;
+    Ok((StatusCode::CREATED, Json(made)).into_response())
+}
+
+async fn remove_project(
+    State(projects): State<Arc<Projects>>,
+    caller: Caller,
+    Path(name): Path<String>,
+) -> Result<StatusCode, Refused> {
+    projects.remove(&caller, &name).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_members(
+    State(projects): State<Arc<Projects>>,
+    caller: Caller,
+    Path(name): Path<String>,
+) -> Result<Json<Vec<ProjectMemberListOutputItem>>, Refused> {
+    Ok(Json(projects.members(&caller, &name).await?))
+}
+
+async fn set_member(
+    State(projects): State<Arc<Projects>>,
+    caller: Caller,
+    Path((name, user)): Path<(String, String)>,
+    body: Bytes,
+) -> Result<Json<ProjectMemberListOutputItem>, Refused> {
+    let args: ProjectMemberSetArgs = Refused::args(&body)?;
+    projects
+        .set_member(&caller, &name, &user, Some(args.role))
+        .await?;
+    Ok(Json(ProjectMemberListOutputItem {
+        user,
+        role: args.role,
+    }))
+}
+
+async fn remove_member(
+    State(projects): State<Arc<Projects>>,
+    caller: Caller,
+    Path((name, user)): Path<(String, String)>,
+) -> Result<StatusCode, Refused> {
+    projects.set_member(&caller, &name, &user, None).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn list_models(project: Project) -> Json<Vec<ModelListOutputItem>> {
@@ -386,6 +476,7 @@ mod tests {
     use ailoy_core::agent::AgentProvider;
 
     use super::*;
+    use crate::membership::MemoryMembership;
 
     /// `provider` as the default project alone.
     fn one(provider: Arc<RwLock<AgentProvider>>) -> Arc<Projects> {
@@ -1077,16 +1168,17 @@ mod tests {
     /// refused.
     #[tokio::test]
     async fn test_a_request_reaches_the_project_its_header_names() {
-        let projects = Arc::new(Projects::new(|name: &str| match name {
-            "default" => Ok(Some(parrot_provider(AgentSpec::new("parrot/x"), None))),
-            "other" => {
+        let membership = MemoryMembership::of(["default", "other"]);
+        let projects = Projects::new(Arc::new(membership), |name: &str| match name {
+            "default" => Ok(parrot_provider(AgentSpec::new("parrot/x"), None)),
+            _ => {
                 let mut provider = parrot_provider(AgentSpec::new("parrot/fails"), None);
                 let users = |token: &str| token.strip_prefix("other-").map(str::to_owned);
                 provider.app_users = Some(Arc::new(users));
-                Ok(Some(provider))
+                Ok(provider)
             }
-            _ => Ok(None),
-        }));
+        });
+        let projects = Arc::new(projects);
         let default = Client::embed(admin_router(projects.clone()));
         let other = Client::embed(admin_router(projects.clone()));
         other.set_project(Some("other")).unwrap();

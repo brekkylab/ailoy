@@ -1,6 +1,8 @@
 //! Projects: what a server keeps, each an [`AgentProvider`] of its own, with its own agents,
-//! sessions, tools, models and app users. [`Projects`] holds them, each made as it is first
-//! reached, and a request reaches the one it names in `ailoy-project`, as a [`Project`]: what
+//! sessions, tools, models and app users. [`Projects`] holds them, those its [`Membership`] has,
+//! each made as it is first reached; makes and removes them, and gives and takes their members'
+//! roles, as the caller's own role lets. A request reaches the one it names in `ailoy-project`,
+//! as a [`Project`]: what
 //! keeps its agents, the MCP servers it is given the tools of and the keys its models are called
 //! with, and starts, runs and removes their sessions, each with its sandbox.
 
@@ -16,12 +18,14 @@ use ailoy_core::{
     },
     message::{Message, MessageDeltaOutput},
     model::{ModelKeyProvider, ModelListOutputItem},
+    project::{ProjectListOutputItem, ProjectMemberListOutputItem, Role, is_project_name},
     tool::{MCPServerListOutputItem, MCPServerPutArgs, ToolDesc},
 };
 use futures::{Stream, StreamExt as _};
 
 use crate::{
     agent::AgentRuntime,
+    membership::{Caller, Membership, MemoryMembership, ProjectRecord},
     tool::{MCPServer, MCPTransport},
 };
 
@@ -36,9 +40,19 @@ pub enum Error {
     /// The project's sign-in failed, as its keys not fetched.
     #[error("the sign-in: {0:#}")]
     SignIn(anyhow::Error),
-    /// No MCP server may be kept under this name: it is letters, digits and `-` alone.
-    #[error("{0:?} is not an MCP server's name: letters, digits and '-' alone")]
+    /// A name nothing may be kept under, for the reason given.
+    #[error("{0}")]
     InvalidName(String),
+    /// The caller has no role in the project, or not the one asked for: a project that is not
+    /// here is refused so too, not told apart.
+    #[error("{0}")]
+    Forbidden(String),
+    /// A project of this name is here already.
+    #[error("a project named {0:?} is here already")]
+    Conflict(String),
+    /// The change would leave the project with no owner.
+    #[error("the project {0:?} would be left with no owner")]
+    NoOwner(String),
     /// The MCP server was not reached, or did not answer as one.
     #[error("the MCP server: {0:#}")]
     MCP(anyhow::Error),
@@ -57,21 +71,28 @@ pub enum Error {
 }
 
 /// What makes the provider of a project as it is first reached, as a server sets it up: its
-/// store, its sign-in, its tools and models. A function of the project's name is one.
+/// store, its sign-in, its tools and models; and removes what it kept, as the project is. A
+/// function of the project's name is one, which keeps nothing to remove.
 pub trait ProjectMaker: Send + Sync {
-    /// The provider of the project `name`: none, for a name no project here has.
-    fn make(&self, name: &str) -> anyhow::Result<Option<AgentProvider>>;
+    /// The provider of the project `name`, which its [`Membership`] has.
+    fn make(&self, name: &str) -> anyhow::Result<AgentProvider>;
+
+    /// Remove what the project `name` kept, as its store's files: it is no longer reached.
+    fn remove(&self, _name: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
-impl<F: Fn(&str) -> anyhow::Result<Option<AgentProvider>> + Send + Sync> ProjectMaker for F {
-    fn make(&self, name: &str) -> anyhow::Result<Option<AgentProvider>> {
+impl<F: Fn(&str) -> anyhow::Result<AgentProvider> + Send + Sync> ProjectMaker for F {
+    fn make(&self, name: &str) -> anyhow::Result<AgentProvider> {
         self(name)
     }
 }
 
-/// The projects a server keeps, each made by its [`ProjectMaker`] as it is first reached, and
-/// held from then on.
+/// The projects a server has, as its [`Membership`] keeps them, each made by its
+/// [`ProjectMaker`] as it is first reached, and held from then on.
 pub struct Projects {
+    membership: Arc<dyn Membership>,
     reached: Mutex<HashMap<String, Project>>,
     /// Held while a project is made, so that one is made once.
     making: tokio::sync::Mutex<()>,
@@ -79,31 +100,166 @@ pub struct Projects {
 }
 
 impl Projects {
-    /// The projects `maker` makes the provider of.
-    pub fn new(maker: impl ProjectMaker + 'static) -> Projects {
+    /// The projects `membership` has, whose providers `maker` makes.
+    pub fn new(membership: Arc<dyn Membership>, maker: impl ProjectMaker + 'static) -> Projects {
         Projects {
+            membership,
             reached: Mutex::new(HashMap::new()),
             making: tokio::sync::Mutex::new(()),
             maker: Box::new(maker),
         }
     }
 
-    /// The default project alone, of `provider`: what a program serves of its own provider.
+    /// The default project alone, of `provider`, with no members: what a program serves of its
+    /// own provider, to itself as the admin.
     pub fn one(provider: Arc<RwLock<AgentProvider>>) -> Projects {
         let project = Project {
             name: DEFAULT_PROJECT.into(),
             provider,
         };
         Projects {
+            membership: Arc::new(MemoryMembership::of([DEFAULT_PROJECT])),
             reached: Mutex::new(HashMap::from([(DEFAULT_PROJECT.to_owned(), project)])),
             making: tokio::sync::Mutex::new(()),
-            maker: Box::new(|_: &str| Ok(None)),
+            maker: Box::new(|name: &str| anyhow::bail!("no project {name:?} is made here")),
+        }
+    }
+
+    /// The project `name`, where `caller` may do there what takes `role`.
+    pub async fn get(&self, caller: &Caller, name: &str, role: Role) -> Result<Project, Error> {
+        self.record(caller, name, role).await?;
+        let project = self.reach(name).await.map_err(Error::Store)?;
+        project.ok_or_else(|| Error::Forbidden(format!("no project here is {name:?}")))
+    }
+
+    /// Every project `caller` has a role in, with that role; every one, for the admin.
+    pub async fn list(&self, caller: &Caller) -> Result<Vec<ProjectListOutputItem>, Error> {
+        let all = self.membership.projects().await.map_err(Error::Store)?;
+        let listed = all.into_iter().filter_map(|project| {
+            let role = match caller {
+                Caller::Admin => None,
+                Caller::User(user) => Some(*project.members.get(user)?),
+            };
+            Some(ProjectListOutputItem {
+                name: project.name,
+                role,
+            })
+        });
+        Ok(listed.collect())
+    }
+
+    /// Make the project `name`, `caller` its owner where they are a user: refused for a name
+    /// no project may have, or one here has.
+    pub async fn create(
+        &self,
+        caller: &Caller,
+        name: &str,
+    ) -> Result<ProjectListOutputItem, Error> {
+        if !is_project_name(name) {
+            let why = format!(
+                "{name:?} is not a project's name: lower-case letters, digits, '.', '_' and '-', \
+                 starting with neither '.' nor '-'"
+            );
+            return Err(Error::InvalidName(why));
+        }
+        let (members, role) = match caller {
+            Caller::Admin => (Default::default(), None),
+            Caller::User(user) => ([(user.clone(), Role::Owner)].into(), Some(Role::Owner)),
+        };
+        let project = ProjectRecord {
+            name: name.to_owned(),
+            members,
+        };
+        match self
+            .membership
+            .create(&project)
+            .await
+            .map_err(Error::Store)?
+        {
+            true => Ok(ProjectListOutputItem {
+                name: project.name,
+                role,
+            }),
+            false => Err(Error::Conflict(name.to_owned())),
+        }
+    }
+
+    /// Remove the project `name`, where `caller` owns it, with its agents, their sessions and
+    /// sandboxes, and what it kept.
+    pub async fn remove(&self, caller: &Caller, name: &str) -> Result<(), Error> {
+        self.record(caller, name, Role::Owner).await?;
+        if let Some(project) = self.reach(name).await.map_err(Error::Store)? {
+            for agent in project.list_agents().await? {
+                project.remove_agent(&agent.name).await?;
+            }
+        }
+        self.membership.remove(name).await.map_err(Error::Store)?;
+        self.reached.lock().unwrap().remove(name);
+        self.maker.remove(name).map_err(Error::Store)
+    }
+
+    /// The members of the project `name`, where `caller` is one.
+    pub async fn members(
+        &self,
+        caller: &Caller,
+        name: &str,
+    ) -> Result<Vec<ProjectMemberListOutputItem>, Error> {
+        let project = self.record(caller, name, Role::Member).await?;
+        let members = (project.members.into_iter())
+            .map(|(user, role)| ProjectMemberListOutputItem { user, role });
+        Ok(members.collect())
+    }
+
+    /// Give `user` `role` in the project `name`, or with `None` take theirs away, where
+    /// `caller` owns it: refused where it would leave a project that had an owner with none.
+    pub async fn set_member(
+        &self,
+        caller: &Caller,
+        name: &str,
+        user: &str,
+        role: Option<Role>,
+    ) -> Result<(), Error> {
+        let mut project = self.record(caller, name, Role::Owner).await?;
+        let owned = project.members.values().any(|had| *had == Role::Owner);
+        match role {
+            Some(role) => project.members.insert(user.to_owned(), role),
+            None => project.members.remove(user),
+        };
+        if owned && !project.members.values().any(|had| *had == Role::Owner) {
+            return Err(Error::NoOwner(name.to_owned()));
+        }
+        match self
+            .membership
+            .update(&project)
+            .await
+            .map_err(Error::Store)?
+        {
+            true => Ok(()),
+            false => Err(Error::Forbidden(format!("no project here is {name:?}"))),
+        }
+    }
+
+    /// The project `name` as the membership keeps it, where `caller` may do there what takes
+    /// `role`: one that is not here is refused as one they may not reach.
+    async fn record(
+        &self,
+        caller: &Caller,
+        name: &str,
+        role: Role,
+    ) -> Result<ProjectRecord, Error> {
+        let project = self.membership.project(name).await.map_err(Error::Store)?;
+        match project {
+            Some(project) if caller.may(&project, role) => Ok(project),
+            _ => Err(Error::Forbidden(format!(
+                "no project here is {name:?} that this caller may reach so"
+            ))),
         }
     }
 
     /// The project `name`, made as it is first reached, the model keys and MCP servers it keeps
-    /// set and reached again then: none, for a name no project here has.
-    pub async fn get(&self, name: &str) -> anyhow::Result<Option<Project>> {
+    /// set and reached again then: none, for a name the membership has no project of. An app's
+    /// request reaches it so, its user signed in by the project.
+    pub async fn reach(&self, name: &str) -> anyhow::Result<Option<Project>> {
         if let Some(project) = self.reached.lock().unwrap().get(name) {
             return Ok(Some(project.clone()));
         }
@@ -111,9 +267,10 @@ impl Projects {
         if let Some(project) = self.reached.lock().unwrap().get(name) {
             return Ok(Some(project.clone()));
         }
-        let Some(provider) = self.maker.make(name)? else {
+        if self.membership.project(name).await?.is_none() {
             return Ok(None);
-        };
+        }
+        let provider = self.maker.make(name)?;
         let project = Project {
             name: name.into(),
             provider: Arc::new(RwLock::new(provider)),
@@ -266,7 +423,9 @@ impl Project {
         let named =
             !name.is_empty() && (name.bytes()).all(|b| b.is_ascii_alphanumeric() || b == b'-');
         if !named {
-            return Err(Error::InvalidName(name.to_owned()));
+            let why =
+                format!("{name:?} is not an MCP server's name: letters, digits and '-' alone");
+            return Err(Error::InvalidName(why));
         }
         let tools = self
             .connect_mcp_server(name, args)
@@ -572,13 +731,20 @@ mod tests {
     use super::*;
     use crate::tool::r#impl::mcp::tests::served_over_http;
 
-    /// Projects whose `default` keeps what it keeps in `store`.
+    /// Projects whose `default`, its one, keeps what it keeps in `store`.
     fn over(store: Arc<MemoryStore>) -> Projects {
-        Projects::new(move |name: &str| {
+        let membership = Arc::new(MemoryMembership::of([DEFAULT_PROJECT]));
+        Projects::new(membership, move |_: &str| {
             let mut provider = AgentProvider::new();
             provider.store = store.clone();
-            Ok((name == DEFAULT_PROJECT).then_some(provider))
+            Ok(provider)
         })
+    }
+
+    /// The default project of `projects`, as the admin reaches it.
+    async fn default(projects: &Projects) -> Project {
+        let got = projects.get(&Caller::Admin, DEFAULT_PROJECT, Role::Member);
+        got.await.unwrap()
     }
 
     /// An MCP server put to a project gives it its tools, sent its headers, and is reached again
@@ -587,11 +753,7 @@ mod tests {
     async fn test_a_project_is_given_the_tools_of_an_mcp_server_put_to_it() {
         let url = served_over_http("k").await;
         let store = Arc::new(MemoryStore::default());
-        let project = over(store.clone())
-            .get(DEFAULT_PROJECT)
-            .await
-            .unwrap()
-            .unwrap();
+        let project = default(&over(store.clone())).await;
         let args = MCPServerPutArgs::new(&url).header("x-key", "k");
         let put = project.put_mcp_server("search", &args).await.unwrap();
         assert!(
@@ -601,7 +763,7 @@ mod tests {
         );
 
         // Another process over the same store reaches it again.
-        let again = over(store).get(DEFAULT_PROJECT).await.unwrap().unwrap();
+        let again = default(&over(store)).await;
         let listed = again.list_mcp_servers().await.unwrap();
         assert_eq!(listed, [put]);
         assert!(
@@ -630,11 +792,7 @@ mod tests {
     #[tokio::test]
     async fn test_an_mcp_server_is_refused_a_bad_name_and_where_it_is_not_reached() {
         let url = served_over_http("k").await;
-        let project = over(Arc::default())
-            .get(DEFAULT_PROJECT)
-            .await
-            .unwrap()
-            .unwrap();
+        let project = default(&over(Arc::default())).await;
         let args = MCPServerPutArgs::new(&url).header("x-key", "k");
         let refused = project.put_mcp_server("a__b", &args).await.err().unwrap();
         assert!(matches!(refused, Error::InvalidName(_)), "{refused}");
@@ -647,5 +805,61 @@ mod tests {
             .unwrap();
         assert!(matches!(refused, Error::MCP(_)), "{refused}");
         assert!(project.list_mcp_servers().await.unwrap().is_empty());
+    }
+
+    /// A user makes a project they then own, and reach as no one else does until they give
+    /// others roles there; a member reaches it, an owner alone changes its members, and its last
+    /// owner stays.
+    #[tokio::test]
+    async fn test_a_project_is_reached_by_whom_it_gives_a_role() {
+        let projects = over(Arc::default());
+        let (alice, bob) = (Caller::User("alice".into()), Caller::User("bob".into()));
+        let made = projects.create(&alice, "acme").await.unwrap();
+        assert_eq!(made.role, Some(Role::Owner));
+        let refused = projects.create(&bob, "acme").await.err().unwrap();
+        assert!(matches!(refused, Error::Conflict(_)), "{refused}");
+        let refused = projects.create(&bob, "Acme").await.err().unwrap();
+        assert!(matches!(refused, Error::InvalidName(_)), "{refused}");
+
+        let refused = projects
+            .get(&bob, "acme", Role::Member)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(refused, Error::Forbidden(_)), "{refused}");
+        assert!(projects.list(&bob).await.unwrap().is_empty());
+
+        projects
+            .set_member(&alice, "acme", "bob", Some(Role::Member))
+            .await
+            .unwrap();
+        assert!(projects.get(&bob, "acme", Role::Member).await.is_ok());
+        let listed = projects.list(&bob).await.unwrap();
+        assert_eq!(
+            (listed[0].name.as_str(), listed[0].role),
+            ("acme", Some(Role::Member))
+        );
+        let refused = projects
+            .set_member(&bob, "acme", "carol", Some(Role::Member))
+            .await;
+        assert!(matches!(refused, Err(Error::Forbidden(_))));
+        let refused = projects.remove(&bob, "acme").await;
+        assert!(matches!(refused, Err(Error::Forbidden(_))));
+
+        let refused = projects.set_member(&alice, "acme", "alice", None).await;
+        assert!(matches!(refused, Err(Error::NoOwner(_))));
+        let members = projects.members(&bob, "acme").await.unwrap();
+        assert_eq!(members.len(), 2);
+
+        // The admin reaches every project, with no role of its own.
+        let all = projects.list(&Caller::Admin).await.unwrap();
+        let names: Vec<_> = all
+            .iter()
+            .map(|project| (project.name.as_str(), project.role))
+            .collect();
+        assert_eq!(names, [("acme", None), ("default", None)]);
+
+        projects.remove(&alice, "acme").await.unwrap();
+        assert!(projects.get(&alice, "acme", Role::Member).await.is_err());
     }
 }

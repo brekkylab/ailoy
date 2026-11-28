@@ -10,6 +10,7 @@
 pub mod agent;
 pub mod console;
 mod macros;
+pub mod membership;
 pub mod model;
 pub mod project;
 mod router;

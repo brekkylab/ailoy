@@ -14,6 +14,10 @@ use crate::{
     },
     message::{Message, MessageDeltaOutput},
     model::{ModelKeyPutArgs, ModelListOutputItem},
+    project::{
+        ProjectCreateArgs, ProjectListOutputItem, ProjectMemberListOutputItem,
+        ProjectMemberSetArgs, Role,
+    },
     tool::{MCPServerListOutputItem, MCPServerPutArgs, ToolDesc},
 };
 
@@ -72,6 +76,63 @@ impl Client {
         let name = HeaderName::from_static(PROJECT_HEADER);
         self.inner.set_header(name, value);
         Ok(())
+    }
+
+    /// Every project this client's caller has a role in, with that role; every project, for the
+    /// server's admin.
+    pub async fn list_project(&self) -> Result<Vec<ProjectListOutputItem>, Error> {
+        self.inner.get("/projects/").await
+    }
+
+    /// Make the project `name`, its owner the caller, where they are a member's sign-in's user.
+    /// Refused for a name a project here has.
+    pub async fn create_project(
+        &self,
+        name: impl Into<String>,
+    ) -> Result<ProjectListOutputItem, Error> {
+        let args = ProjectCreateArgs { name: name.into() };
+        self.inner.post("/projects/", &args).await
+    }
+
+    /// Remove the project `name`, its agents and their sessions and sandboxes, where the caller
+    /// owns it.
+    pub async fn remove_project(&self, name: impl AsRef<str>) -> Result<(), Error> {
+        let path = format!("/projects/{}", segment(name.as_ref()));
+        self.inner.delete(&path).await
+    }
+
+    /// The members of the project `name`, where the caller is one.
+    pub async fn list_project_member(
+        &self,
+        name: impl AsRef<str>,
+    ) -> Result<Vec<ProjectMemberListOutputItem>, Error> {
+        let path = format!("/projects/{}/members/", segment(name.as_ref()));
+        self.inner.get(&path).await
+    }
+
+    /// Give `user` `role` in the project `name`, where the caller owns it.
+    pub async fn set_project_member(
+        &self,
+        name: impl AsRef<str>,
+        user: impl AsRef<str>,
+        role: Role,
+    ) -> Result<ProjectMemberListOutputItem, Error> {
+        let (name, user) = (segment(name.as_ref()), segment(user.as_ref()));
+        let path = format!("/projects/{name}/members/{user}");
+        self.inner.put(&path, &ProjectMemberSetArgs { role }).await
+    }
+
+    /// Take `user`'s role in the project `name` away, where the caller owns it: refused where
+    /// it would leave the project with no owner.
+    pub async fn remove_project_member(
+        &self,
+        name: impl AsRef<str>,
+        user: impl AsRef<str>,
+    ) -> Result<(), Error> {
+        let (name, user) = (segment(name.as_ref()), segment(user.as_ref()));
+        self.inner
+            .delete(&format!("/projects/{name}/members/{user}"))
+            .await
     }
 
     /// Every tool the server provides, as it describes each to a model. A spec names the ones
