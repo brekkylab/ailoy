@@ -1,7 +1,8 @@
 //! Projects: what a server keeps, each an [`AgentProvider`] of its own, with its own agents,
 //! sessions, tools, models and app users. [`Projects`] holds them, each made as it is first
 //! reached, and a request reaches the one it names in `ailoy-project`, as a [`Project`]: what
-//! keeps its agents, and starts, runs and removes their sessions, each with its sandbox.
+//! keeps its agents and the MCP servers it is given the tools of, and starts, runs and removes
+//! their sessions, each with its sandbox.
 
 use std::{
     collections::HashMap,
@@ -15,10 +16,14 @@ use ailoy_core::{
     },
     message::{Message, MessageDeltaOutput},
     model::ModelKeyProvider,
+    tool::{MCPServerListOutputItem, MCPServerPutArgs},
 };
 use futures::{Stream, StreamExt as _};
 
-use crate::agent::AgentRuntime;
+use crate::{
+    agent::AgentRuntime,
+    tool::{MCPServer, MCPTransport},
+};
 
 /// Why a [`Project`] did not do what was asked.
 #[derive(Debug, thiserror::Error)]
@@ -31,6 +36,12 @@ pub enum Error {
     /// The project's sign-in failed, as its keys not fetched.
     #[error("the sign-in: {0:#}")]
     SignIn(anyhow::Error),
+    /// No MCP server may be kept under this name: it is letters, digits and `-` alone.
+    #[error("{0:?} is not an MCP server's name: letters, digits and '-' alone")]
+    InvalidName(String),
+    /// The MCP server was not reached, or did not answer as one.
+    #[error("the MCP server: {0:#}")]
+    MCP(anyhow::Error),
     /// The agent's model is called with the client's key, and none is given.
     #[error("the agent's model is called with the client's key, and none is sent")]
     NoModelKey,
@@ -62,6 +73,8 @@ impl<F: Fn(&str) -> anyhow::Result<Option<AgentProvider>> + Send + Sync> Project
 /// held from then on.
 pub struct Projects {
     reached: Mutex<HashMap<String, Project>>,
+    /// Held while a project is made, so that one is made once.
+    making: tokio::sync::Mutex<()>,
     maker: Box<dyn ProjectMaker>,
 }
 
@@ -70,6 +83,7 @@ impl Projects {
     pub fn new(maker: impl ProjectMaker + 'static) -> Projects {
         Projects {
             reached: Mutex::new(HashMap::new()),
+            making: tokio::sync::Mutex::new(()),
             maker: Box::new(maker),
         }
     }
@@ -82,14 +96,19 @@ impl Projects {
         };
         Projects {
             reached: Mutex::new(HashMap::from([(DEFAULT_PROJECT.to_owned(), project)])),
+            making: tokio::sync::Mutex::new(()),
             maker: Box::new(|_: &str| Ok(None)),
         }
     }
 
-    /// The project `name`, made as it is first reached: none, for a name no project here has.
-    pub fn get(&self, name: &str) -> anyhow::Result<Option<Project>> {
-        let mut reached = self.reached.lock().unwrap();
-        if let Some(project) = reached.get(name) {
+    /// The project `name`, made as it is first reached, the MCP servers it keeps reached again
+    /// then: none, for a name no project here has.
+    pub async fn get(&self, name: &str) -> anyhow::Result<Option<Project>> {
+        if let Some(project) = self.reached.lock().unwrap().get(name) {
+            return Ok(Some(project.clone()));
+        }
+        let _making = self.making.lock().await;
+        if let Some(project) = self.reached.lock().unwrap().get(name) {
             return Ok(Some(project.clone()));
         }
         let Some(provider) = self.maker.make(name)? else {
@@ -99,6 +118,12 @@ impl Projects {
             name: name.into(),
             provider: Arc::new(RwLock::new(provider)),
         };
+        for (server, args) in project.store().list_mcp_servers().await? {
+            if let Err(e) = project.connect_mcp_server(&server, &args).await {
+                log::warn!("reaching the MCP server '{server}' of the project '{name}': {e:#}");
+            }
+        }
+        let mut reached = self.reached.lock().unwrap();
         reached.insert(name.to_owned(), project.clone());
         Ok(Some(project))
     }
@@ -156,6 +181,70 @@ impl Project {
         for session in sessions {
             self.remove_sandbox(&session).await;
         }
+        Ok(())
+    }
+
+    /// Every MCP server it is given the tools of.
+    pub async fn list_mcp_servers(&self) -> Result<Vec<MCPServerListOutputItem>, Error> {
+        let servers = self
+            .store()
+            .list_mcp_servers()
+            .await
+            .map_err(Error::Store)?;
+        let descs = self.provider.read().unwrap().tools.descs();
+        let listed = servers.into_iter().map(|(name, args)| {
+            let prefix = MCPServer::name_prefix(&name);
+            let tools = (descs.iter())
+                .filter(|desc| desc.name.starts_with(&prefix))
+                .map(|desc| desc.name.clone());
+            MCPServerListOutputItem {
+                tools: tools.collect(),
+                url: args.url,
+                name,
+            }
+        });
+        Ok(listed.collect())
+    }
+
+    /// Be given the tools of the MCP server `args` describes, as `{name}__{tool}`, in place of
+    /// one kept under `name`; and keep it, to reach it again as the project is.
+    pub async fn put_mcp_server(
+        &self,
+        name: &str,
+        args: &MCPServerPutArgs,
+    ) -> Result<MCPServerListOutputItem, Error> {
+        let named =
+            !name.is_empty() && (name.bytes()).all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        if !named {
+            return Err(Error::InvalidName(name.to_owned()));
+        }
+        let tools = self
+            .connect_mcp_server(name, args)
+            .await
+            .map_err(Error::MCP)?;
+        self.store()
+            .put_mcp_server(name, args)
+            .await
+            .map_err(Error::Store)?;
+        Ok(MCPServerListOutputItem {
+            name: name.to_owned(),
+            url: args.url.clone(),
+            tools,
+        })
+    }
+
+    /// Be given the tools of the MCP server `name` no longer, nor keep it.
+    pub async fn remove_mcp_server(&self, name: &str) -> Result<(), Error> {
+        self.store()
+            .remove_mcp_server(name)
+            .await
+            .map_err(Error::Store)?;
+        let prefix = MCPServer::name_prefix(name);
+        self.provider
+            .write()
+            .unwrap()
+            .tools
+            .remove_by_prefix(&prefix);
         Ok(())
     }
 
@@ -352,6 +441,25 @@ impl Project {
         Ok((runtime, session))
     }
 
+    /// Connect to the MCP server `args` describes, and provide its tools as `{name}__{tool}`, in
+    /// place of those under `name`: answers with their names.
+    async fn connect_mcp_server(
+        &self,
+        name: &str,
+        args: &MCPServerPutArgs,
+    ) -> anyhow::Result<Vec<String>> {
+        let transport = MCPTransport::StreamableHTTP {
+            url: args.url.clone(),
+            headers: args.headers.clone(),
+        };
+        let server = MCPServer::connect(name, transport).await?;
+        let mut provider = self.provider.write().unwrap();
+        provider
+            .tools
+            .remove_by_prefix(&MCPServer::name_prefix(name));
+        Ok(provider.tools.set(server))
+    }
+
     /// Where its agents and sessions are kept, taken out of the lock to be awaited.
     fn store(&self) -> Arc<dyn AgentStore> {
         self.provider.read().unwrap().store.clone()
@@ -404,5 +512,90 @@ impl Project {
         if let Some(sandbox) = sandbox {
             let _ = sandbox.remove().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ailoy_core::agent::MemoryStore;
+
+    use super::*;
+    use crate::tool::r#impl::mcp::tests::served_over_http;
+
+    /// Projects whose `default` keeps what it keeps in `store`.
+    fn over(store: Arc<MemoryStore>) -> Projects {
+        Projects::new(move |name: &str| {
+            let mut provider = AgentProvider::new();
+            provider.store = store.clone();
+            Ok((name == DEFAULT_PROJECT).then_some(provider))
+        })
+    }
+
+    /// An MCP server put to a project gives it its tools, sent its headers, and is reached again
+    /// as the project is, until removed.
+    #[tokio::test]
+    async fn test_a_project_is_given_the_tools_of_an_mcp_server_put_to_it() {
+        let url = served_over_http("k").await;
+        let store = Arc::new(MemoryStore::default());
+        let project = over(store.clone())
+            .get(DEFAULT_PROJECT)
+            .await
+            .unwrap()
+            .unwrap();
+        let args = MCPServerPutArgs::new(&url).header("x-key", "k");
+        let put = project.put_mcp_server("search", &args).await.unwrap();
+        assert!(
+            put.tools.contains(&"search__echo".to_owned()),
+            "{:?}",
+            put.tools
+        );
+
+        // Another process over the same store reaches it again.
+        let again = over(store).get(DEFAULT_PROJECT).await.unwrap().unwrap();
+        let listed = again.list_mcp_servers().await.unwrap();
+        assert_eq!(listed, [put]);
+        assert!(
+            again
+                .provider()
+                .read()
+                .unwrap()
+                .tools
+                .contains("search__echo")
+        );
+
+        again.remove_mcp_server("search").await.unwrap();
+        assert!(again.list_mcp_servers().await.unwrap().is_empty());
+        assert!(
+            !again
+                .provider()
+                .read()
+                .unwrap()
+                .tools
+                .contains("search__echo")
+        );
+    }
+
+    /// An MCP server is refused a name its tools' names would not tell apart, and as it is not
+    /// reached, and nothing of it is kept.
+    #[tokio::test]
+    async fn test_an_mcp_server_is_refused_a_bad_name_and_where_it_is_not_reached() {
+        let url = served_over_http("k").await;
+        let project = over(Arc::default())
+            .get(DEFAULT_PROJECT)
+            .await
+            .unwrap()
+            .unwrap();
+        let args = MCPServerPutArgs::new(&url).header("x-key", "k");
+        let refused = project.put_mcp_server("a__b", &args).await.err().unwrap();
+        assert!(matches!(refused, Error::InvalidName(_)), "{refused}");
+
+        let unkeyed = MCPServerPutArgs::new(&url);
+        let refused = project
+            .put_mcp_server("search", &unkeyed)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(refused, Error::MCP(_)), "{refused}");
+        assert!(project.list_mcp_servers().await.unwrap().is_empty());
     }
 }

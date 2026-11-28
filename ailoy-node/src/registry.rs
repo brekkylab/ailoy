@@ -4,6 +4,8 @@
 //! The registering functions return the names of the tools they provide, to list in a spec's
 //! `tools`.
 
+use std::collections::HashMap;
+
 use ailoy::{
     agent::default_provider,
     tool::{
@@ -76,16 +78,19 @@ pub fn register_mcp_stdio<'env>(
     })
 }
 
-/// Connect to the streamable-HTTP MCP server at `url` and provide each of its tools as
-/// `{prefix}__{name}`, in place of a server there under it, settling with their names.
+/// Connect to the streamable-HTTP MCP server at `url`, sending `headers` with each request,
+/// and provide each of its tools as `{prefix}__{name}`, in place of a server there under it,
+/// settling with their names.
 #[napi(ts_return_type = "Promise<Array<string>>")]
 pub fn register_mcp_streamable_http<'env>(
     env: &'env Env,
     prefix: String,
     url: String,
+    headers: Option<HashMap<String, String>>,
 ) -> napi::Result<PromiseRaw<'env, Vec<String>>> {
     promise(env, async move {
-        let transport = MCPTransport::StreamableHTTP { url };
+        let headers = headers.unwrap_or_default().into_iter().collect();
+        let transport = MCPTransport::StreamableHTTP { url, headers };
         let server = MCPServer::connect(&prefix, transport)
             .await
             .map_err(error::anyhow)?;

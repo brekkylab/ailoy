@@ -14,7 +14,7 @@ use crate::{
     },
     message::{Message, MessageDeltaOutput},
     model::ModelListOutputItem,
-    tool::ToolDesc,
+    tool::{MCPServerListOutputItem, MCPServerPutArgs, ToolDesc},
 };
 
 /// What the code that manages a server talks to it with: the tools and models a project is
@@ -83,6 +83,29 @@ impl Client {
     /// Every org whose models the server makes. A spec names one of their models.
     pub async fn list_model(&self) -> Result<Vec<ModelListOutputItem>, Error> {
         self.inner.get("/models").await
+    }
+
+    /// Every MCP server the project is given the tools of.
+    pub async fn list_mcp_server(&self) -> Result<Vec<MCPServerListOutputItem>, Error> {
+        self.inner.get("/mcp-servers/").await
+    }
+
+    /// Give the project the tools of the MCP server `args` describes, as `{name}__{tool}`, in
+    /// place of one under `name`, kept and reached again as the server is. Refused as the
+    /// server is not reached, or does not answer as an MCP server.
+    pub async fn put_mcp_server(
+        &self,
+        name: impl AsRef<str>,
+        args: &MCPServerPutArgs,
+    ) -> Result<MCPServerListOutputItem, Error> {
+        let path = format!("/mcp-servers/{}", segment(name.as_ref()));
+        self.inner.put(&path, args).await
+    }
+
+    /// Give the project the tools of the MCP server `name` no longer.
+    pub async fn remove_mcp_server(&self, name: impl AsRef<str>) -> Result<(), Error> {
+        let path = format!("/mcp-servers/{}", segment(name.as_ref()));
+        self.inner.delete(&path).await
     }
 
     /// Every agent the server keeps.

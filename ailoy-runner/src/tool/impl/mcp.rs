@@ -36,14 +36,21 @@
 //! # }
 //! ```
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
+use anyhow::Context as _;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use rmcp::{
     RoleClient, ServiceExt as _,
     model::{CallToolRequestParams, CallToolResult, ContentBlock, ResourceContents},
     service::RunningService,
-    transport::{StreamableHttpClientTransport, TokioChildProcess},
+    transport::{
+        StreamableHttpClientTransport, TokioChildProcess,
+        streamable_http_client::StreamableHttpClientTransportConfig,
+    },
 };
 
 use crate::{
@@ -102,12 +109,21 @@ impl MCPConnection {
         Self::serve(transport).await
     }
 
-    /// Connect to a remote MCP server over streamable HTTP.
-    pub async fn streamable_http(url: impl AsRef<str>) -> anyhow::Result<Self> {
-        Self::serve(StreamableHttpClientTransport::from_uri(
-            url.as_ref().to_string(),
-        ))
-        .await
+    /// Connect to a remote MCP server over streamable HTTP, sending `headers` with each request.
+    pub async fn streamable_http(
+        url: impl AsRef<str>,
+        headers: &BTreeMap<String, String>,
+    ) -> anyhow::Result<Self> {
+        let mut sent = HashMap::with_capacity(headers.len());
+        for (name, value) in headers {
+            let header = || format!("the header {name:?}");
+            let name = reqwest::header::HeaderName::try_from(name.as_str()).with_context(header)?;
+            let value = reqwest::header::HeaderValue::try_from(value).with_context(header)?;
+            sent.insert(name, value);
+        }
+        let config =
+            StreamableHttpClientTransportConfig::with_uri(url.as_ref()).custom_headers(sent);
+        Self::serve(StreamableHttpClientTransport::from_config(config)).await
     }
 
     /// Drive `initialize` and the paginated `tools/list` that follows it.
@@ -151,8 +167,12 @@ pub enum MCPTransport {
     /// process has: connect only to servers the caller trusts.
     Stdio { command: String, args: Vec<String> },
 
-    /// Connects to a remote MCP server over HTTP streaming, at `url`.
-    StreamableHTTP { url: String },
+    /// Connects to a remote MCP server over HTTP streaming, at `url`, sending `headers` with
+    /// each request.
+    StreamableHTTP {
+        url: String,
+        headers: BTreeMap<String, String>,
+    },
 }
 
 // ── Registry entry ────────────────────────────────────────────────────────────
@@ -242,7 +262,9 @@ impl MCPServer {
     pub async fn connect(prefix: &str, transport: MCPTransport) -> anyhow::Result<Self> {
         let conn = match transport {
             MCPTransport::Stdio { command, args } => MCPConnection::stdio(command, args).await?,
-            MCPTransport::StreamableHTTP { url } => MCPConnection::streamable_http(url).await?,
+            MCPTransport::StreamableHTTP { url, headers } => {
+                MCPConnection::streamable_http(url, &headers).await?
+            }
         };
         Ok(Self::new(prefix, conn))
     }
@@ -442,7 +464,7 @@ fn content_block_to_part(block: ContentBlock) -> Part {
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use futures::StreamExt as _;
     use rmcp::{
         ServerHandler,
@@ -461,7 +483,7 @@ mod tests {
     /// `echo` returns plain content (an error for "boom"); `odd.name/tool` returns
     /// `structuredContent` under a name the model APIs refuse.
     #[derive(Clone)]
-    struct TestServer;
+    pub(crate) struct TestServer;
 
     fn schema(json: serde_json::Value) -> Arc<rmcp::model::JsonObject> {
         Arc::new(json.as_object().expect("schema must be an object").clone())
@@ -550,6 +572,54 @@ mod tests {
         MCPConnection::serve(client_io)
             .await
             .expect("connecting to the test server")
+    }
+
+    /// [`TestServer`] served over streamable HTTP on this machine's loopback, letting in a
+    /// request whose `x-key` header is `key` alone: its URL.
+    pub(crate) async fn served_over_http(key: &'static str) -> String {
+        use axum::{extract::Request, http::StatusCode, middleware::Next, response::IntoResponse};
+        use rmcp::transport::streamable_http_server::{
+            StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+        };
+
+        let config = StreamableHttpServerConfig::default()
+            .with_json_response(true)
+            .with_sse_keep_alive(None);
+        let service: StreamableHttpService<TestServer, LocalSessionManager> =
+            StreamableHttpService::new(|| Ok(TestServer), Default::default(), config);
+        let keyed = axum::middleware::from_fn(move |request: Request, next: Next| async move {
+            match request
+                .headers()
+                .get("x-key")
+                .is_some_and(|sent| sent == key)
+            {
+                true => next.run(request).await,
+                false => StatusCode::UNAUTHORIZED.into_response(),
+            }
+        });
+        let router = axum::Router::new()
+            .nest_service("/mcp", service)
+            .layer(keyed);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        url
+    }
+
+    /// A server over streamable HTTP is sent the headers given with each request.
+    #[tokio::test]
+    async fn test_a_streamable_http_server_is_sent_the_headers_given() {
+        let url = served_over_http("k").await;
+        let headers = BTreeMap::from([("x-key".to_owned(), "k".to_owned())]);
+        let conn = MCPConnection::streamable_http(&url, &headers)
+            .await
+            .unwrap();
+        assert!(conn.tools().iter().any(|tool| tool.name == "echo"));
+        assert!(
+            MCPConnection::streamable_http(&url, &BTreeMap::new())
+                .await
+                .is_err()
+        );
     }
 
     // ── Names ─────────────────────────────────────────────────────────────────

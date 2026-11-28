@@ -4,6 +4,8 @@
 //! The registering functions return the names of the tools they provide, to list in a spec's
 //! `tools`.
 
+use std::collections::BTreeMap;
+
 use ailoy::{
     agent::default_provider,
     tool::{
@@ -77,16 +79,20 @@ fn register_mcp_stdio(
     })
 }
 
-/// Connect to the streamable-HTTP MCP server at `url` and provide each of its tools as
-/// `{prefix}__{name}`, in place of a server there under it. Awaitable; answers with their names.
+/// Connect to the streamable-HTTP MCP server at `url`, sending `headers` with each request,
+/// and provide each of its tools as `{prefix}__{name}`, in place of a server there under it.
+/// Awaitable; answers with their names.
 #[pyfunction]
+#[pyo3(signature = (prefix, url, headers = None))]
 fn register_mcp_streamable_http(
     py: Python<'_>,
     prefix: String,
     url: String,
+    headers: Option<BTreeMap<String, String>>,
 ) -> PyResult<Bound<'_, PyAny>> {
     future_into_py(py, async move {
-        let transport = MCPTransport::StreamableHTTP { url };
+        let headers = headers.unwrap_or_default();
+        let transport = MCPTransport::StreamableHTTP { url, headers };
         let server = MCPServer::connect(&prefix, transport)
             .await
             .map_err(error::anyhow)?;

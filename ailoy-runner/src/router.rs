@@ -13,7 +13,7 @@ use ailoy_core::{
     },
     message::Message,
     model::{MODEL_KEY_HEADER, ModelListOutputItem},
-    tool::ToolDesc,
+    tool::{MCPServerListOutputItem, MCPServerPutArgs, ToolDesc},
 };
 use axum::{
     Json, Router,
@@ -45,12 +45,17 @@ pub fn router(projects: Arc<Projects>) -> Router {
 }
 
 /// What `projects` serve to the code that manages them, `ailoy_core::Client`: the tools and
-/// models a project is provided, the agents it keeps, and their sessions, each with the sandbox
+/// models a project is provided, the MCP servers it is given the tools of, the agents it keeps, and their sessions, each with the sandbox
 /// made for it on the project's virtx.
 pub fn admin_router(projects: Arc<Projects>) -> Router {
     Router::new()
         .route("/tools", get(list_tools))
         .route("/models", get(list_models))
+        .route("/mcp-servers/", get(list_mcp_servers))
+        .route(
+            "/mcp-servers/{name}",
+            axum::routing::put(put_mcp_server).delete(remove_mcp_server),
+        )
         .route("/agents/", get(list_agents))
         .route(
             "/agents/{name}",
@@ -111,6 +116,8 @@ impl From<Error> for Refused {
                 (StatusCode::UNPROCESSABLE_ENTITY, "unusable")
             }
             Error::Unauthorized(_) => (StatusCode::UNAUTHORIZED, "unauthorized"),
+            Error::InvalidName(_) => (StatusCode::BAD_REQUEST, "invalid_args"),
+            Error::MCP(_) => (StatusCode::BAD_GATEWAY, "mcp"),
             Error::SignIn(_) => (StatusCode::SERVICE_UNAVAILABLE, "sign_in"),
             Error::NoModelKey => (StatusCode::BAD_REQUEST, "no_model_key"),
             Error::Store(_) => (StatusCode::INTERNAL_SERVER_ERROR, "store"),
@@ -149,7 +156,7 @@ impl FromRequestParts<Arc<Projects>> for Project {
             })?,
             None => DEFAULT_PROJECT,
         };
-        let project = projects.get(name).map_err(|e| {
+        let project = projects.get(name).await.map_err(|e| {
             let why = format!("reaching the project {name:?}: {e:#}");
             Refused::new(StatusCode::INTERNAL_SERVER_ERROR, "store", why)
         })?;
@@ -172,6 +179,27 @@ async fn list_models(project: Project) -> Json<Vec<ModelListOutputItem>> {
 
 async fn list_tools(project: Project) -> Json<Vec<ToolDesc>> {
     Json(project.provider().read().unwrap().tools.descs())
+}
+
+async fn list_mcp_servers(project: Project) -> Result<Json<Vec<MCPServerListOutputItem>>, Refused> {
+    Ok(Json(project.list_mcp_servers().await?))
+}
+
+async fn put_mcp_server(
+    project: Project,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> Result<Json<MCPServerListOutputItem>, Refused> {
+    let args: MCPServerPutArgs = Refused::args(&body)?;
+    Ok(Json(project.put_mcp_server(&name, &args).await?))
+}
+
+async fn remove_mcp_server(
+    project: Project,
+    Path(name): Path<String>,
+) -> Result<StatusCode, Refused> {
+    project.remove_mcp_server(&name).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn list_agents(project: Project) -> Result<Json<Vec<AgentListOutputItem>>, Refused> {

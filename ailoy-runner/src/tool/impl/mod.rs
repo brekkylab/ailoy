@@ -4,7 +4,7 @@
 
 mod browser;
 mod console;
-mod mcp;
+pub(crate) mod mcp;
 mod web;
 
 pub use browser::*;

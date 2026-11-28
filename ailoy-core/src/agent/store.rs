@@ -4,7 +4,10 @@ use futures::future::{BoxFuture, FutureExt as _};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
-use crate::agent::{AgentPutArgs, AgentState};
+use crate::{
+    agent::{AgentPutArgs, AgentState},
+    tool::MCPServerPutArgs,
+};
 
 /// A session as it is kept: its state, and who it is of.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -25,7 +28,7 @@ impl SessionRecord {
 }
 
 /// Where an [`AgentProvider`](crate::agent::AgentProvider) keeps the agents put to it, by name,
-/// and each one's sessions, by id: in memory ([`MemoryStore`]), in files, or in a database, as
+/// each one's sessions, by id, and the MCP servers it is given the tools of, by name: in memory ([`MemoryStore`]), in files, or in a database, as
 /// the server chooses. An `Err` is the store's own failure, not a refusal: what is not there is
 /// `None`, or `false`.
 pub trait AgentStore: Send + Sync {
@@ -86,14 +89,28 @@ pub trait AgentStore: Send + Sync {
         &'a self,
         id: &'a str,
     ) -> BoxFuture<'a, Result<Option<(String, SessionRecord)>>>;
+
+    /// Keep the MCP server `args` describes under `name`, in place of one already there.
+    fn put_mcp_server<'a>(
+        &'a self,
+        name: &'a str,
+        args: &'a MCPServerPutArgs,
+    ) -> BoxFuture<'a, Result<()>>;
+
+    /// Every MCP server kept, by name, in the order each name was first put.
+    fn list_mcp_servers(&self) -> BoxFuture<'_, Result<Vec<(String, MCPServerPutArgs)>>>;
+
+    /// Keep the MCP server `name` no longer: `false` where none is kept under it.
+    fn remove_mcp_server<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<bool>>;
 }
 
 type Result<T> = anyhow::Result<T>;
 
-/// Agents and sessions kept in memory, gone with the process.
+/// Agents, sessions and MCP servers kept in memory, gone with the process.
 #[derive(Default)]
 pub struct MemoryStore {
     agents: Mutex<IndexMap<String, Kept>>,
+    mcp_servers: Mutex<IndexMap<String, MCPServerPutArgs>>,
 }
 
 /// An agent kept in memory, and its sessions by id.
@@ -215,5 +232,28 @@ impl AgentStore for MemoryStore {
                 Some((name.clone(), session.clone()))
             })
         })
+    }
+
+    fn put_mcp_server<'a>(
+        &'a self,
+        name: &'a str,
+        args: &'a MCPServerPutArgs,
+    ) -> BoxFuture<'a, Result<()>> {
+        let mut servers = self.mcp_servers.lock().unwrap();
+        servers.insert(name.to_owned(), args.clone());
+        futures::future::ready(Ok(())).boxed()
+    }
+
+    fn list_mcp_servers(&self) -> BoxFuture<'_, Result<Vec<(String, MCPServerPutArgs)>>> {
+        let servers = self.mcp_servers.lock().unwrap();
+        let listed = servers
+            .iter()
+            .map(|(name, args)| (name.clone(), args.clone()));
+        futures::future::ready(Ok(listed.collect())).boxed()
+    }
+
+    fn remove_mcp_server<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<bool>> {
+        let removed = self.mcp_servers.lock().unwrap().shift_remove(name);
+        futures::future::ready(Ok(removed.is_some())).boxed()
     }
 }

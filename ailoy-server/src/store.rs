@@ -3,6 +3,7 @@
 //! ```text
 //! <root>/agents/<name>/agent.json
 //! <root>/agents/<name>/sessions/<id>.json
+//! <root>/mcp-servers/<name>.json
 //! ```
 //!
 //! A name or an id is a path segment as it is, but for each byte other than an ASCII letter, a
@@ -15,7 +16,10 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use ailoy_core::agent::{AgentPutArgs, AgentStore, SessionRecord};
+use ailoy_core::{
+    agent::{AgentPutArgs, AgentStore, SessionRecord},
+    tool::MCPServerPutArgs,
+};
 use anyhow::Context as _;
 use futures::future::{BoxFuture, FutureExt as _};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -36,6 +40,15 @@ struct AgentFile {
     /// When it was first put, in nanoseconds since the Unix epoch: the agents are listed so.
     created: u128,
     args: AgentPutArgs,
+}
+
+/// An MCP server as its file holds it.
+#[derive(Serialize, Deserialize)]
+struct MCPServerFile {
+    name: String,
+    /// When it was first put, as [`AgentFile::created`]: the servers are listed so.
+    created: u128,
+    args: MCPServerPutArgs,
 }
 
 /// A session as its file holds it.
@@ -99,6 +112,11 @@ fn sessions_dir(root: &Path, agent: &str) -> PathBuf {
 
 fn session_path(root: &Path, agent: &str, id: &str) -> PathBuf {
     sessions_dir(root, agent).join(format!("{}.json", encode(id)))
+}
+
+fn mcp_server_path(root: &Path, name: &str) -> PathBuf {
+    root.join("mcp-servers")
+        .join(format!("{}.json", encode(name)))
 }
 
 fn now() -> u128 {
@@ -325,6 +343,46 @@ impl AgentStore for FileStore {
             Ok(None)
         })
     }
+
+    fn put_mcp_server<'a>(
+        &'a self,
+        name: &'a str,
+        args: &'a MCPServerPutArgs,
+    ) -> BoxFuture<'a, anyhow::Result<()>> {
+        let path = mcp_server_path(&self.root, name);
+        let (name, args) = (name.to_owned(), args.clone());
+        self.run(true, move |_| {
+            let created = read::<MCPServerFile>(&path)?.map_or_else(now, |kept| kept.created);
+            write(
+                &path,
+                &MCPServerFile {
+                    name,
+                    created,
+                    args,
+                },
+            )
+        })
+    }
+
+    fn list_mcp_servers(&self) -> BoxFuture<'_, anyhow::Result<Vec<(String, MCPServerPutArgs)>>> {
+        self.run(false, |root| {
+            let mut files: Vec<MCPServerFile> = read_all(&root.join("mcp-servers"))?;
+            files.sort_by_key(|file| file.created);
+            Ok(files
+                .into_iter()
+                .map(|file| (file.name, file.args))
+                .collect())
+        })
+    }
+
+    fn remove_mcp_server<'a>(&'a self, name: &'a str) -> BoxFuture<'a, anyhow::Result<bool>> {
+        let path = mcp_server_path(&self.root, name);
+        self.run(true, move |_| match std::fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e).with_context(|| format!("removing {}", path.display())),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -358,6 +416,26 @@ mod tests {
         assert_eq!(removed[0].state.id, session.state.id);
         assert!(store.get_agent("a/../x").await.unwrap().is_none());
         assert!(store.list_sessions("a/../x").await.unwrap().is_none());
+    }
+
+    /// An MCP server is kept with its headers, in place of one under its name, until removed.
+    #[tokio::test]
+    async fn test_an_mcp_server_is_kept_until_removed() {
+        let (_dir, store) = store();
+        let first = MCPServerPutArgs::new("https://a.example/mcp");
+        let second = MCPServerPutArgs::new("https://b.example/mcp").header("x-key", "k");
+        store.put_mcp_server("a", &first).await.unwrap();
+        store.put_mcp_server("b/../c", &first).await.unwrap();
+        store.put_mcp_server("a", &second).await.unwrap();
+        let listed = store.list_mcp_servers().await.unwrap();
+        assert_eq!(
+            listed,
+            [("a".to_owned(), second), ("b/../c".to_owned(), first)]
+        );
+
+        assert!(store.remove_mcp_server("a").await.unwrap());
+        assert!(!store.remove_mcp_server("a").await.unwrap());
+        assert_eq!(store.list_mcp_servers().await.unwrap().len(), 1);
     }
 
     #[tokio::test]

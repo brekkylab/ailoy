@@ -148,7 +148,10 @@ use ailoy::{
     tool::{MCPServer, MCPTransport},
 };
 
-let transport = MCPTransport::StreamableHTTP { url: "https://mcp.deepwiki.com/mcp".into() };
+let transport = MCPTransport::StreamableHTTP {
+    url: "https://mcp.deepwiki.com/mcp".into(),
+    headers: Default::default(),
+};
 let server = MCPServer::connect("deepwiki", transport).await?;
 let tools = default_provider().write().unwrap().tools.set(server);
 ```
@@ -157,7 +160,7 @@ let tools = default_provider().write().unwrap().tools.set(server);
 </TabItem>
 </Tabs>
 
-List `tools` in the agent's spec as above.
+List `tools` in the agent's spec as above. A server that asks for credentials is sent them as headers with each request: `headers={"Authorization": "Bearer ..."}` in Python, `{ Authorization: 'Bearer ...' }` as the third argument in Node.js, and `headers` in Rust.
 
 ## Unregistering
 
