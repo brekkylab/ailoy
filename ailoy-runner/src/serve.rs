@@ -1,18 +1,18 @@
-//! [`Server`]: an [`AgentProvider`] served over TCP to a program elsewhere, [`router`] to an
-//! app's users on one listener and [`admin_router`] to the code that manages it on another, let
-//! in with the admin token alone. What the provider keeps is its store's: a server keeps it in
-//! files, or a database, by the [`AgentStore`](ailoy_core::agent::AgentStore) it sets. An app's
-//! user is who the provider's [`AppUsers`] says, such as [`Jwt`]'s.
+//! [`Server`]: [`Projects`] served over TCP to a program elsewhere, [`router`] to an app's users
+//! on one listener and [`admin_router`] to the code that manages them on another, let in with
+//! the admin token alone. What a project keeps is its provider's store's: a server keeps it in
+//! files, or a database, by the [`AgentStore`](ailoy_core::agent::AgentStore) it sets each
+//! project's provider. An app's user is who the project's [`AppUsers`] says, such as [`Jwt`]'s.
 
 use std::{
     future::Future,
     io,
     net::SocketAddr,
-    sync::{Arc, RwLock},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
-use ailoy_core::agent::{AgentProvider, AppUsers};
+use ailoy_core::agent::AppUsers;
 use anyhow::{Context as _, bail};
 use axum::{
     Json, Router,
@@ -27,11 +27,11 @@ use jsonwebtoken::{DecodingKey, Validation, jwk::JwkSet};
 use serde_json::{Map, Value, json};
 use tokio::{net::TcpListener, sync::Mutex};
 
-use crate::{admin_router, router};
+use crate::{admin_router, project::Projects, router};
 
-/// A provider served over TCP, its listeners bound, until it [`run`](Self::run)s.
+/// Projects served over TCP, their listeners bound, until they [`run`](Self::run).
 pub struct Server {
-    provider: Arc<RwLock<AgentProvider>>,
+    projects: Arc<Projects>,
     app: TcpListener,
     admin: TcpListener,
     admin_token: Arc<str>,
@@ -40,11 +40,11 @@ pub struct Server {
 
 impl Server {
     /// Bind `listen`, where an app's users reach the sessions they start, and `admin_listen`,
-    /// where the code that manages `provider` reaches it with `admin_token` alone; both over
+    /// where the code that manages `projects` reaches them with `admin_token` alone; both over
     /// `tls` where it is given. Refused for an empty token, and for a listener off this
     /// machine's loopback without TLS, as a client sends a token in the clear to no other host.
     pub async fn bind(
-        provider: Arc<RwLock<AgentProvider>>,
+        projects: Arc<Projects>,
         listen: SocketAddr,
         admin_listen: SocketAddr,
         admin_token: String,
@@ -66,7 +66,7 @@ impl Server {
                 .with_context(|| format!("listening on {addr}"))
         };
         Ok(Server {
-            provider,
+            projects,
             app: bind(listen).await?,
             admin: bind(admin_listen).await?,
             admin_token: admin_token.into(),
@@ -88,8 +88,8 @@ impl Server {
     /// server started again on its store to go on with. An `Err` is a listener's, or of the
     /// TLS files, read as serving starts.
     pub async fn run(self, shutdown: impl Future<Output = ()>) -> anyhow::Result<()> {
-        let app = router(self.provider.clone());
-        let admin = admin_router(self.provider)
+        let app = router(self.projects.clone());
+        let admin = admin_router(self.projects)
             .layer(middleware::from_fn_with_state(self.admin_token, authorize));
         let served = async {
             tokio::try_join!(
@@ -253,6 +253,10 @@ mod tests {
     use http_over_x::http::HeaderMap;
     use tokio::sync::oneshot;
 
+    use std::sync::RwLock;
+
+    use ailoy_core::agent::AgentProvider;
+
     use super::*;
 
     const TOKEN: &str = "admin-secret";
@@ -311,7 +315,8 @@ mod tests {
     /// the base URLs of its app's and its admin's listeners.
     async fn served(provider: Arc<RwLock<AgentProvider>>) -> (oneshot::Sender<()>, String, String) {
         let token = TOKEN.to_owned();
-        let server = Server::bind(provider, loopback(), loopback(), token, None)
+        let projects = Arc::new(Projects::one(provider));
+        let server = Server::bind(projects, loopback(), loopback(), token, None)
             .await
             .unwrap();
         let url = |addr: SocketAddr| format!("http://{addr}");
@@ -470,13 +475,27 @@ mod tests {
     async fn test_a_listener_off_the_loopback_needs_tls() {
         let anywhere = "0.0.0.0:0".parse().unwrap();
         let token = TOKEN.to_owned();
-        let bound = Server::bind(parrots(), anywhere, loopback(), token, None).await;
+        let bound = Server::bind(
+            Arc::new(Projects::one(parrots())),
+            anywhere,
+            loopback(),
+            token,
+            None,
+        )
+        .await;
         assert!(bound.err().unwrap().to_string().contains("TLS"));
     }
 
     #[tokio::test]
     async fn test_an_empty_admin_token_is_refused() {
-        let bound = Server::bind(parrots(), loopback(), loopback(), String::new(), None).await;
+        let bound = Server::bind(
+            Arc::new(Projects::one(parrots())),
+            loopback(),
+            loopback(),
+            String::new(),
+            None,
+        )
+        .await;
         assert!(bound.is_err());
     }
 }

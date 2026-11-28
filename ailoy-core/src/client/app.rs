@@ -6,8 +6,9 @@ use crate::{
     message::{Message, MessageDeltaOutput},
 };
 
-/// One session an app's user starts of an agent a server keeps, as the user, whose credentials
-/// it sends with each request: the turns run in it, and its state, through this; and removed,
+/// One session an app's user starts of an agent a server keeps in a project, as the user, whose
+/// credentials it sends with each request, and in the project the `ailoy-project` header among
+/// the headers given names, the default project without one: the turns run in it, and its state, through this; and removed,
 /// with its sandbox, by [`close`](Self::close), or on a task of its own as this drops. The
 /// server lets the user reach their own sessions alone.
 pub struct AppClient {

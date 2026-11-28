@@ -53,6 +53,13 @@ impl fmt::Display for Refusal {
 
 impl std::error::Error for Refusal {}
 
+/// The header a request names its project in: each project is an [`AgentProvider`] of its own
+/// on a server.
+pub const PROJECT_HEADER: &str = "ailoy-project";
+
+/// The project a request that names none is of.
+pub const DEFAULT_PROJECT: &str = "default";
+
 /// Who an app's user is, by the bearer token their requests send: the sign-in of the server,
 /// such as an issuer of JSON Web Tokens. A function of the token is one, for a sign-in that
 /// needs no waiting.
@@ -68,9 +75,9 @@ impl<F: Fn(&str) -> Option<String> + Send + Sync> AppUsers for F {
     }
 }
 
-/// What an agent runs with where it runs: the providers of the models and tools a spec names,
-/// the virtx server its sessions' sandboxes are made on, who its apps' users are, and the store
-/// the agents put to it and their sessions are kept in. What is not kept, as which session has a turn running, is this
+/// What an agent runs with where it runs, one project's on a server: the providers of the models
+/// and tools a spec names, the virtx server its sessions' sandboxes are made on, who its apps'
+/// users are, and the store the agents put to it and their sessions are kept in. What is not kept, as which session has a turn running, is this
 /// process's alone.
 pub struct AgentProvider {
     pub tools: ToolProvider,

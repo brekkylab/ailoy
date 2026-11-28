@@ -1,19 +1,26 @@
 use std::{io, process::Command};
 
 use futures::Stream;
-use http_over_x::{Auth, Error, http::HeaderMap, segment};
+use http_over_x::{
+    Auth, Error,
+    http::{HeaderMap, HeaderName, HeaderValue},
+    segment,
+};
 
 use crate::{
     agent::{
-        AgentListOutputItem, AgentPutArgs, AgentState, SessionCreateArgs, SessionListOutputItem,
+        AgentListOutputItem, AgentPutArgs, AgentState, PROJECT_HEADER, SessionCreateArgs,
+        SessionListOutputItem,
     },
     message::{Message, MessageDeltaOutput},
     model::ModelListOutputItem,
     tool::ToolDesc,
 };
 
-/// What the code that manages a server talks to it with: the tools it provides, the agents it
-/// keeps, and their sessions, each with the sandbox the server makes for it.
+/// What the code that manages a server talks to it with: the tools and models a project is
+/// provided, the agents it keeps, and their sessions, each with the sandbox the server makes for
+/// it. The project is the one the `ailoy-project` header names, among the headers given or as
+/// [`set_project`](Self::set_project) sets it; the default project without one.
 pub struct Client {
     inner: http_over_x::Client,
 }
@@ -54,6 +61,17 @@ impl Client {
     pub fn connect(url: &str, auth: Auth, headers: HeaderMap) -> Result<Client, Error> {
         let inner = http_over_x::Client::connect(url, auth, headers)?;
         Ok(Client { inner })
+    }
+
+    /// Name `project` in each request from now on, in place of an `ailoy-project` among the
+    /// headers given; with `None`, the one among those headers, or the default project. Refused
+    /// for a name no header carries.
+    pub fn set_project(&self, project: Option<&str>) -> Result<(), Error> {
+        let value = project.map(HeaderValue::from_str).transpose();
+        let value = value.map_err(|e| Error::Client(format!("not a project's name: {e}")))?;
+        let name = HeaderName::from_static(PROJECT_HEADER);
+        self.inner.set_header(name, value);
+        Ok(())
     }
 
     /// Every tool the server provides, as it describes each to a model. A spec names the ones
