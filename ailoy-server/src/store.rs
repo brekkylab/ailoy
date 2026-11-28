@@ -4,6 +4,7 @@
 //! <root>/agents/<name>/agent.json
 //! <root>/agents/<name>/sessions/<id>.json
 //! <root>/mcp-servers/<name>.json
+//! <root>/model-keys/<org>.json
 //! ```
 //!
 //! A name or an id is a path segment as it is, but for each byte other than an ASCII letter, a
@@ -49,6 +50,13 @@ struct MCPServerFile {
     /// When it was first put, as [`AgentFile::created`]: the servers are listed so.
     created: u128,
     args: MCPServerPutArgs,
+}
+
+/// A model key as its file holds it.
+#[derive(Serialize, Deserialize)]
+struct ModelKeyFile {
+    org: String,
+    key: String,
 }
 
 /// A session as its file holds it.
@@ -119,6 +127,11 @@ fn mcp_server_path(root: &Path, name: &str) -> PathBuf {
         .join(format!("{}.json", encode(name)))
 }
 
+fn model_key_path(root: &Path, org: &str) -> PathBuf {
+    root.join("model-keys")
+        .join(format!("{}.json", encode(org)))
+}
+
 fn now() -> u128 {
     let since = SystemTime::now().duration_since(UNIX_EPOCH);
     since.map_or(0, |since| since.as_nanos())
@@ -152,6 +165,15 @@ fn write(path: &Path, value: &impl Serialize) -> anyhow::Result<()> {
         std::fs::rename(&beside, path)
     };
     written().with_context(|| format!("writing {}", path.display()))
+}
+
+/// Remove the file at `path`: `false` where there is none.
+fn remove(path: &Path) -> anyhow::Result<bool> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("removing {}", path.display())),
+    }
 }
 
 /// What each `.json` file in `dir` holds; none, where there is no `dir`.
@@ -377,11 +399,32 @@ impl AgentStore for FileStore {
 
     fn remove_mcp_server<'a>(&'a self, name: &'a str) -> BoxFuture<'a, anyhow::Result<bool>> {
         let path = mcp_server_path(&self.root, name);
-        self.run(true, move |_| match std::fs::remove_file(&path) {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e).with_context(|| format!("removing {}", path.display())),
+        self.run(true, move |_| remove(&path))
+    }
+
+    fn put_model_key<'a>(
+        &'a self,
+        org: &'a str,
+        key: &'a str,
+    ) -> BoxFuture<'a, anyhow::Result<()>> {
+        let path = model_key_path(&self.root, org);
+        let file = ModelKeyFile {
+            org: org.to_owned(),
+            key: key.to_owned(),
+        };
+        self.run(true, move |_| write(&path, &file))
+    }
+
+    fn list_model_keys(&self) -> BoxFuture<'_, anyhow::Result<Vec<(String, String)>>> {
+        self.run(false, |root| {
+            let files: Vec<ModelKeyFile> = read_all(&root.join("model-keys"))?;
+            Ok(files.into_iter().map(|file| (file.org, file.key)).collect())
         })
+    }
+
+    fn remove_model_key<'a>(&'a self, org: &'a str) -> BoxFuture<'a, anyhow::Result<bool>> {
+        let path = model_key_path(&self.root, org);
+        self.run(true, move |_| remove(&path))
     }
 }
 
@@ -436,6 +479,18 @@ mod tests {
         assert!(store.remove_mcp_server("a").await.unwrap());
         assert!(!store.remove_mcp_server("a").await.unwrap());
         assert_eq!(store.list_mcp_servers().await.unwrap().len(), 1);
+    }
+
+    /// A model key is kept by its org, in place of one there, until removed.
+    #[tokio::test]
+    async fn test_a_model_key_is_kept_until_removed() {
+        let (_dir, store) = store();
+        store.put_model_key("anthropic", "sk-1").await.unwrap();
+        store.put_model_key("anthropic", "sk-2").await.unwrap();
+        let listed = store.list_model_keys().await.unwrap();
+        assert_eq!(listed, [("anthropic".to_owned(), "sk-2".to_owned())]);
+        assert!(store.remove_model_key("anthropic").await.unwrap());
+        assert!(!store.remove_model_key("anthropic").await.unwrap());
     }
 
     #[tokio::test]

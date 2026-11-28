@@ -16,7 +16,10 @@
 //!   "models": { "anthropic": "api" },
 //!   "projects": {
 //!     "default": {},
-//!     "acme": { "app_users": { "issuer": "https://accounts.example", "audience": "my-app" } }
+//!     "acme": {
+//!       "app_users": { "issuer": "https://accounts.example", "audience": "my-app" },
+//!       "server_model_keys": false
+//!     }
 //!   }
 //! }
 //! ```
@@ -37,7 +40,9 @@
 //!   `-`, starting with neither `.` nor `-`. A project's `app_users` is who an app's user of it
 //!   is: one whose bearer token is a JSON Web Token `issuer` signed for `audience`, by its
 //!   `sub`, the issuer's keys found through its OpenID Connect discovery document, or at
-//!   `jwks_uri` where given. Without it, no app's user of the project is let in.
+//!   `jwks_uri` where given. Without it, no app's user of the project is let in. Its
+//!   `server_model_keys`, `true` unless given, is whether its models of an org it has set no key
+//!   for (`PUT /models/{org}/key`) are called with the server's: without it, they are refused.
 
 use std::{
     collections::BTreeMap,
@@ -80,12 +85,28 @@ struct Config {
     projects: BTreeMap<String, ProjectConfig>,
 }
 
-#[derive(Clone, Default, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProjectConfig {
     /// Who an app's user of the project is.
     #[serde(default)]
     app_users: Option<AppUsersConfig>,
+    /// Whether its models with no key of its own are called with the server's.
+    #[serde(default = "yes")]
+    server_model_keys: bool,
+}
+
+impl Default for ProjectConfig {
+    fn default() -> Self {
+        ProjectConfig {
+            app_users: None,
+            server_model_keys: true,
+        }
+    }
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Deserialize)]
@@ -197,6 +218,7 @@ async fn main() -> anyhow::Result<()> {
         for (org, backend) in &models {
             provider.models.set(org.clone(), *backend);
         }
+        provider.models.server_keys = project.server_model_keys;
         Ok(Some(provider))
     });
 

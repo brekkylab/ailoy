@@ -1,8 +1,8 @@
 //! Projects: what a server keeps, each an [`AgentProvider`] of its own, with its own agents,
 //! sessions, tools, models and app users. [`Projects`] holds them, each made as it is first
 //! reached, and a request reaches the one it names in `ailoy-project`, as a [`Project`]: what
-//! keeps its agents and the MCP servers it is given the tools of, and starts, runs and removes
-//! their sessions, each with its sandbox.
+//! keeps its agents, the MCP servers it is given the tools of and the keys its models are called
+//! with, and starts, runs and removes their sessions, each with its sandbox.
 
 use std::{
     collections::HashMap,
@@ -15,8 +15,8 @@ use ailoy_core::{
         Refusal, SessionListOutputItem, SessionRecord,
     },
     message::{Message, MessageDeltaOutput},
-    model::ModelKeyProvider,
-    tool::{MCPServerListOutputItem, MCPServerPutArgs},
+    model::{ModelKeyProvider, ModelListOutputItem},
+    tool::{MCPServerListOutputItem, MCPServerPutArgs, ToolDesc},
 };
 use futures::{Stream, StreamExt as _};
 
@@ -101,8 +101,8 @@ impl Projects {
         }
     }
 
-    /// The project `name`, made as it is first reached, the MCP servers it keeps reached again
-    /// then: none, for a name no project here has.
+    /// The project `name`, made as it is first reached, the model keys and MCP servers it keeps
+    /// set and reached again then: none, for a name no project here has.
     pub async fn get(&self, name: &str) -> anyhow::Result<Option<Project>> {
         if let Some(project) = self.reached.lock().unwrap().get(name) {
             return Ok(Some(project.clone()));
@@ -118,6 +118,11 @@ impl Projects {
             name: name.into(),
             provider: Arc::new(RwLock::new(provider)),
         };
+        for (org, key) in project.store().list_model_keys().await? {
+            if let Err(e) = project.provider.write().unwrap().models.set_key(&org, key) {
+                log::warn!("setting the key of '{org}' of the project '{name}': {e:#}");
+            }
+        }
         for (server, args) in project.store().list_mcp_servers().await? {
             if let Err(e) = project.connect_mcp_server(&server, &args).await {
                 log::warn!("reaching the MCP server '{server}' of the project '{name}': {e:#}");
@@ -181,6 +186,51 @@ impl Project {
         for session in sessions {
             self.remove_sandbox(&session).await;
         }
+        Ok(())
+    }
+
+    /// Every tool it is provided, as each is described to a model.
+    pub fn list_tools(&self) -> Vec<ToolDesc> {
+        self.provider.read().unwrap().tools.descs()
+    }
+
+    /// Every org whose models it is provided.
+    pub fn list_models(&self) -> Vec<ModelListOutputItem> {
+        let provider = self.provider.read().unwrap();
+        let models = (provider.models.list()).map(|(org, set)| ModelListOutputItem {
+            org: org.to_owned(),
+            backend: set.name(),
+            takes_key: set.takes_key(org),
+            key_set: provider.models.has_key(org),
+        });
+        models.collect()
+    }
+
+    /// Call its models of `org` with `key`, in place of the server's, and keep it, to set it again
+    /// as the project is reached: refused where they are not made with a key given them.
+    /// Answers with the org, as [`list_models`](Self::list_models) does.
+    pub async fn put_model_key(&self, org: &str, key: &str) -> Result<ModelListOutputItem, Error> {
+        let set = self.provider.write().unwrap().models.set_key(org, key);
+        set.map_err(|_| Refusal::NoClientKey(org.to_owned()))?;
+        self.store()
+            .put_model_key(org, key)
+            .await
+            .map_err(Error::Store)?;
+        let listed = self
+            .list_models()
+            .into_iter()
+            .find(|model| model.org == org);
+        Ok(listed.expect("an org a key is set for is listed"))
+    }
+
+    /// Call its models of `org` with the server's key again, where the project lets it, nor keep
+    /// its own.
+    pub async fn remove_model_key(&self, org: &str) -> Result<(), Error> {
+        self.store()
+            .remove_model_key(org)
+            .await
+            .map_err(Error::Store)?;
+        self.provider.write().unwrap().models.remove_key(org);
         Ok(())
     }
 

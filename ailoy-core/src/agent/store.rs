@@ -28,7 +28,8 @@ impl SessionRecord {
 }
 
 /// Where an [`AgentProvider`](crate::agent::AgentProvider) keeps the agents put to it, by name,
-/// each one's sessions, by id, and the MCP servers it is given the tools of, by name: in memory ([`MemoryStore`]), in files, or in a database, as
+/// each one's sessions, by id, the MCP servers it is given the tools of, by name, and the key
+/// its models of each org are called with, by the org: in memory ([`MemoryStore`]), in files, or in a database, as
 /// the server chooses. An `Err` is the store's own failure, not a refusal: what is not there is
 /// `None`, or `false`.
 pub trait AgentStore: Send + Sync {
@@ -102,15 +103,25 @@ pub trait AgentStore: Send + Sync {
 
     /// Keep the MCP server `name` no longer: `false` where none is kept under it.
     fn remove_mcp_server<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<bool>>;
+
+    /// Keep `key` as the one the models of `org` are called with, in place of one there.
+    fn put_model_key<'a>(&'a self, org: &'a str, key: &'a str) -> BoxFuture<'a, Result<()>>;
+
+    /// Every model key kept, by its org.
+    fn list_model_keys(&self) -> BoxFuture<'_, Result<Vec<(String, String)>>>;
+
+    /// Keep the model key of `org` no longer: `false` where none is kept for it.
+    fn remove_model_key<'a>(&'a self, org: &'a str) -> BoxFuture<'a, Result<bool>>;
 }
 
 type Result<T> = anyhow::Result<T>;
 
-/// Agents, sessions and MCP servers kept in memory, gone with the process.
+/// Agents, sessions, MCP servers and model keys kept in memory, gone with the process.
 #[derive(Default)]
 pub struct MemoryStore {
     agents: Mutex<IndexMap<String, Kept>>,
     mcp_servers: Mutex<IndexMap<String, MCPServerPutArgs>>,
+    model_keys: Mutex<IndexMap<String, String>>,
 }
 
 /// An agent kept in memory, and its sessions by id.
@@ -254,6 +265,23 @@ impl AgentStore for MemoryStore {
 
     fn remove_mcp_server<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<bool>> {
         let removed = self.mcp_servers.lock().unwrap().shift_remove(name);
+        futures::future::ready(Ok(removed.is_some())).boxed()
+    }
+
+    fn put_model_key<'a>(&'a self, org: &'a str, key: &'a str) -> BoxFuture<'a, Result<()>> {
+        let mut keys = self.model_keys.lock().unwrap();
+        keys.insert(org.to_owned(), key.to_owned());
+        futures::future::ready(Ok(())).boxed()
+    }
+
+    fn list_model_keys(&self) -> BoxFuture<'_, Result<Vec<(String, String)>>> {
+        let keys = self.model_keys.lock().unwrap();
+        let listed = keys.iter().map(|(org, key)| (org.clone(), key.clone()));
+        futures::future::ready(Ok(listed.collect())).boxed()
+    }
+
+    fn remove_model_key<'a>(&'a self, org: &'a str) -> BoxFuture<'a, Result<bool>> {
+        let removed = self.model_keys.lock().unwrap().shift_remove(org);
         futures::future::ready(Ok(removed.is_some())).boxed()
     }
 }

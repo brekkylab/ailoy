@@ -13,7 +13,7 @@ use crate::{
         SessionListOutputItem,
     },
     message::{Message, MessageDeltaOutput},
-    model::ModelListOutputItem,
+    model::{ModelKeyPutArgs, ModelListOutputItem},
     tool::{MCPServerListOutputItem, MCPServerPutArgs, ToolDesc},
 };
 
@@ -83,6 +83,25 @@ impl Client {
     /// Every org whose models the server makes. A spec names one of their models.
     pub async fn list_model(&self) -> Result<Vec<ModelListOutputItem>, Error> {
         self.inner.get("/models").await
+    }
+
+    /// Call the project's models of `org` with `key`, in place of the server's. Refused where
+    /// the server makes them with no key given them.
+    pub async fn put_model_key(
+        &self,
+        org: impl AsRef<str>,
+        key: impl Into<String>,
+    ) -> Result<ModelListOutputItem, Error> {
+        let path = format!("/models/{}/key", segment(org.as_ref()));
+        let args = ModelKeyPutArgs { key: key.into() };
+        self.inner.put(&path, &args).await
+    }
+
+    /// Call the project's models of `org` with the server's key again, where the project is let
+    /// use it.
+    pub async fn remove_model_key(&self, org: impl AsRef<str>) -> Result<(), Error> {
+        let path = format!("/models/{}/key", segment(org.as_ref()));
+        self.inner.delete(&path).await
     }
 
     /// Every MCP server the project is given the tools of.

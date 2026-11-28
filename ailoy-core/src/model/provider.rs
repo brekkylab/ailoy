@@ -57,16 +57,54 @@ where
     }
 }
 
-/// The models a spec may name, by the set each org's models are made through.
-#[derive(Default)]
+/// The models a spec may name, by the set each org's models are made through, and the key each
+/// org's models are called with: a caller's, given with a run, else the one set here for the
+/// org, else the set's own, where [`server_keys`](Self::server_keys) lets it.
 pub struct LangModelProvider {
     /// The set each org's models are made through, by the org.
     models: IndexMap<String, Arc<dyn LangModelSet>>,
+    /// The key each org's models are called with, by the org, in place of the set's own.
+    keys: IndexMap<String, String>,
+    /// Whether an org's models with no key set here are called with the set's own key, as the
+    /// environment of the process gives it; `true` unless set. Without it, they are refused.
+    pub server_keys: bool,
+}
+
+impl Default for LangModelProvider {
+    fn default() -> Self {
+        LangModelProvider {
+            models: IndexMap::new(),
+            keys: IndexMap::new(),
+            server_keys: true,
+        }
+    }
 }
 
 impl LangModelProvider {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Call the models of `org` with `key`, in place of the set's own: refused where the set
+    /// for `org` [takes](LangModelSet::takes_key) no key, or there is none.
+    pub fn set_key(&mut self, org: &str, key: impl Into<String>) -> anyhow::Result<()> {
+        let takes = self.models.get(org).is_some_and(|set| set.takes_key(org));
+        anyhow::ensure!(
+            takes,
+            "the models of '{org}' are not made with a key given them"
+        );
+        self.keys.insert(org.to_owned(), key.into());
+        Ok(())
+    }
+
+    /// Call the models of `org` with the set's own key again. Answers whether one was set.
+    pub fn remove_key(&mut self, org: &str) -> bool {
+        self.keys.shift_remove(org).is_some()
+    }
+
+    /// Whether a key is set for the models of `org`.
+    pub fn has_key(&self, org: &str) -> bool {
+        self.keys.contains_key(org)
     }
 
     /// Make the models of `org` through `set`, in place of the set it had.
@@ -96,8 +134,10 @@ impl LangModelProvider {
     /// its org. The answer is a future of its own, so a lock held on this provider need not be
     /// held while it is made.
     ///
-    /// With `key`, a caller's, the model is called with it in place of the key the set is set up
-    /// with: refused by a set that [takes](LangModelSet::takes_key) none.
+    /// With `key`, a caller's, the model is called with it, and else with the key set for its
+    /// org, in place of the key the set is set up with: refused by a set that
+    /// [takes](LangModelSet::takes_key) none. With neither, refused unless
+    /// [`server_keys`](Self::server_keys).
     pub fn create(
         &self,
         desc: &str,
@@ -111,9 +151,10 @@ impl LangModelProvider {
             .models
             .get(org)
             .ok_or_else(|| anyhow::anyhow!("no provider set for lang model org '{org}'"))?;
-        Ok(match key {
+        Ok(match key.or(self.keys.get(org).map(String::as_str)) {
             Some(key) => set.make_with_key(org, name, key),
-            None => set.make(org, name),
+            None if self.server_keys => set.make(org, name),
+            None => anyhow::bail!("no key is set for the models of '{org}'"),
         })
     }
 }

@@ -12,7 +12,7 @@ use ailoy_core::{
         PROJECT_HEADER, Refusal, SessionCreateArgs, SessionListOutputItem,
     },
     message::Message,
-    model::{MODEL_KEY_HEADER, ModelListOutputItem},
+    model::{MODEL_KEY_HEADER, ModelKeyPutArgs, ModelListOutputItem},
     tool::{MCPServerListOutputItem, MCPServerPutArgs, ToolDesc},
 };
 use axum::{
@@ -45,12 +45,16 @@ pub fn router(projects: Arc<Projects>) -> Router {
 }
 
 /// What `projects` serve to the code that manages them, `ailoy_core::Client`: the tools and
-/// models a project is provided, the MCP servers it is given the tools of, the agents it keeps, and their sessions, each with the sandbox
+/// models a project is provided, the keys its models are called with, the MCP servers it is given the tools of, the agents it keeps, and their sessions, each with the sandbox
 /// made for it on the project's virtx.
 pub fn admin_router(projects: Arc<Projects>) -> Router {
     Router::new()
         .route("/tools", get(list_tools))
         .route("/models", get(list_models))
+        .route(
+            "/models/{org}/key",
+            axum::routing::put(put_model_key).delete(remove_model_key),
+        )
         .route("/mcp-servers/", get(list_mcp_servers))
         .route(
             "/mcp-servers/{name}",
@@ -168,17 +172,28 @@ impl FromRequestParts<Arc<Projects>> for Project {
 }
 
 async fn list_models(project: Project) -> Json<Vec<ModelListOutputItem>> {
-    let provider = project.provider().read().unwrap();
-    let models = (provider.models.list()).map(|(org, set)| ModelListOutputItem {
-        org: org.to_owned(),
-        backend: set.name(),
-        takes_key: set.takes_key(org),
-    });
-    Json(models.collect())
+    Json(project.list_models())
+}
+
+async fn put_model_key(
+    project: Project,
+    Path(org): Path<String>,
+    body: Bytes,
+) -> Result<Json<ModelListOutputItem>, Refused> {
+    let args: ModelKeyPutArgs = Refused::args(&body)?;
+    Ok(Json(project.put_model_key(&org, &args.key).await?))
+}
+
+async fn remove_model_key(
+    project: Project,
+    Path(org): Path<String>,
+) -> Result<StatusCode, Refused> {
+    project.remove_model_key(&org).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn list_tools(project: Project) -> Json<Vec<ToolDesc>> {
-    Json(project.provider().read().unwrap().tools.descs())
+    Json(project.list_tools())
 }
 
 async fn list_mcp_servers(project: Project) -> Result<Json<Vec<MCPServerListOutputItem>>, Refused> {
@@ -759,6 +774,46 @@ mod tests {
         let store = provider.read().unwrap().store.clone();
         futures::executor::block_on(store.put_agent("k", &args)).unwrap();
         provider
+    }
+
+    /// A project's model key is what its models are called with, in place of the server's own,
+    /// until removed; with the server's keys not let, a model with no key of the project's is
+    /// refused.
+    #[tokio::test]
+    async fn test_a_project_s_model_key_calls_its_models_in_place_of_the_server_s() {
+        let provider = keyed();
+        let args = AgentPutArgs::new(AgentSpec::new("keyed/x"));
+        let store = provider.read().unwrap().store.clone();
+        store.put_agent("own", &args).await.unwrap();
+        let client = Client::embed(admin_router(one(provider.clone())));
+        /// What the model of a new session of `own` says, or why it failed.
+        async fn said(client: &Client) -> Result<String, String> {
+            let id = client
+                .create_session("own", &SessionCreateArgs::new())
+                .await;
+            let deltas = client.run_stream("own", &id.unwrap().id, &ping());
+            let deltas = deltas.map(|delta| delta.map_err(anyhow::Error::from));
+            let messages: Vec<_> = into_messages(deltas).collect().await;
+            match &messages[0] {
+                Ok(output) => Ok(output.message.contents[0].as_text().unwrap().to_owned()),
+                Err(e) => Err(format!("{e:#}")),
+            }
+        }
+
+        // The server's own: `Keyed` has none.
+        let error = said(&client).await.err().unwrap();
+        assert!(error.contains("no key of its own"), "{error}");
+
+        let put = client.put_model_key("keyed", "sk-project").await.unwrap();
+        assert!(put.key_set);
+        assert_eq!(said(&client).await.unwrap(), "sk-project");
+        let error = client.put_model_key("parrot", "sk").await.err().unwrap();
+        assert_eq!(error.code(), Some("no_client_key"));
+
+        client.remove_model_key("keyed").await.unwrap();
+        provider.write().unwrap().models.server_keys = false;
+        let error = said(&client).await.err().unwrap();
+        assert!(error.contains("no key is set"), "{error}");
     }
 
     #[tokio::test]

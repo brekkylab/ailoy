@@ -54,9 +54,20 @@ pub struct ModelListOutputItem {
     /// `"self-hosted"` or `"custom"`.
     pub backend: String,
 
-    /// Whether its models are called with a key the client sends, for an agent put with
-    /// [`ModelKeyProvider::Client`].
+    /// Whether its models are called with a key given them: the client's, for an agent put with
+    /// [`ModelKeyProvider::Client`], or the project's own ([`ModelKeyPutArgs`]).
     pub takes_key: bool,
+
+    /// Whether the project has a key of its own for its models.
+    #[serde(default)]
+    pub key_set: bool,
+}
+
+/// What `PUT /models/{org}/key` takes: the key a project's models of the org are called with,
+/// in place of the server's.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ModelKeyPutArgs {
+    pub key: String,
 }
 
 /// The header a client sends its key for an agent's model in, with each run of an agent put
