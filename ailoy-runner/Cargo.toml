@@ -38,6 +38,7 @@ html-to-markdown-rs = { version = "3.4", features = ["metadata"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 indexmap = { version = "2", features = ["serde"] }
 infer = "0.22"
+jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
 log = "0.4"
 parking_lot = "0.13"
 png = "0.18"

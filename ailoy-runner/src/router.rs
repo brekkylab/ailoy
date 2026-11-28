@@ -6,8 +6,7 @@ use std::{
 use ailoy_core::{
     agent::{
         AgentListOutputItem, AgentProvider, AgentPutArgs, AgentState, AgentStore,
-        AppSessionCreateArgs, AppSessionCreateOutput, Refusal, SessionCreateArgs,
-        SessionListOutputItem, SessionRecord,
+        AppSessionCreateArgs, Refusal, SessionCreateArgs, SessionListOutputItem, SessionRecord,
     },
     message::Message,
     model::{MODEL_KEY_HEADER, ModelKeyProvider, ModelListOutputItem},
@@ -28,8 +27,8 @@ use serde_json::json;
 use crate::agent::AgentRuntime;
 
 /// What `provider` serves to an app, `ailoy_core::AppClient`: a session started of an agent
-/// kept, with the sandbox its spec names, and that session alone reached with the grant it is
-/// given. Its paths are none of [`admin_router`]'s,
+/// kept, as the user `app_users` names by the bearer token sent, with the sandbox its spec
+/// names; and the user's own sessions alone reached. Its paths are none of [`admin_router`]'s,
 /// so one server may serve both merged, or each to its own listener.
 pub fn router(provider: Arc<RwLock<AgentProvider>>) -> Router {
     Router::new()
@@ -290,11 +289,15 @@ async fn keep_session(
     }
 }
 
-/// A new session's record, starting with `history` and working in `sandbox`.
-fn new_session(history: Vec<Message>, sandbox: Option<&virtx::Sandbox>) -> SessionRecord {
+/// A new session's record, of `user`, starting with `history` and working in `sandbox`.
+fn new_session(
+    history: Vec<Message>,
+    sandbox: Option<&virtx::Sandbox>,
+    user: Option<String>,
+) -> SessionRecord {
     let mut state = AgentState::new().with_history(history);
     state.sandbox_id = sandbox.map(|sandbox| sandbox.id().to_owned());
-    SessionRecord::new(state)
+    SessionRecord::new(state, user)
 }
 
 async fn create_session(
@@ -304,51 +307,60 @@ async fn create_session(
 ) -> Result<Response, Refused> {
     let args: SessionCreateArgs = args(&body)?;
     let sandbox = make_sandbox(&provider, &agent, args.user.as_deref()).await?;
-    let session = new_session(args.history, sandbox.as_ref());
+    let session = new_session(args.history, sandbox.as_ref(), args.user);
     keep_session(&provider, &agent, &session, sandbox).await?;
     Ok((StatusCode::CREATED, Json(session.state)).into_response())
 }
 
 async fn create_app_session(
     State(provider): State<Arc<RwLock<AgentProvider>>>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Refused> {
+    let user = app_user(&provider, &headers).await?;
     let args: AppSessionCreateArgs = args(&body)?;
-    let sandbox = make_sandbox(&provider, &args.agent, None).await?;
-    let mut session = new_session(args.history, sandbox.as_ref());
-    let grant = session.grant();
+    let sandbox = make_sandbox(&provider, &args.agent, Some(&user)).await?;
+    let session = new_session(args.history, sandbox.as_ref(), Some(user));
     keep_session(&provider, &args.agent, &session, sandbox).await?;
-    let made = AppSessionCreateOutput {
-        session: session.state,
-        grant,
-    };
-    Ok((StatusCode::CREATED, Json(made)).into_response())
+    Ok((StatusCode::CREATED, Json(session.state)).into_response())
 }
 
-/// The agent of the session `id`, where `headers` carry its grant: `401` without a grant this
-/// server gave, `403` with another session's.
-async fn granted(
+/// The app's user the bearer token `headers` carry names, by the provider's `app_users`:
+/// `401` without a token it names a user by, `503` where the sign-in fails.
+async fn app_user(
+    provider: &RwLock<AgentProvider>,
+    headers: &HeaderMap,
+) -> Result<String, Refused> {
+    let unauthorized =
+        |why: &str| Refused::new(StatusCode::UNAUTHORIZED, "unauthorized", why.into());
+    let users = provider.read().unwrap().app_users.clone();
+    let users = users.ok_or_else(|| unauthorized("this server lets no app's user in"))?;
+    let token = bearer(headers).ok_or_else(|| unauthorized("no bearer token is sent"))?;
+    match users.user(token).await {
+        Ok(Some(user)) => Ok(user),
+        Ok(None) => Err(unauthorized("the token names no user of this server")),
+        Err(e) => {
+            let why = format!("the sign-in: {e:#}");
+            Err(Refused::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "sign_in",
+                why,
+            ))
+        }
+    }
+}
+
+/// The agent of the session `id`, where it is of the app's user `headers` name: `401` as
+/// [`app_user`] refuses, `404` for a session of anyone else, as for one not kept.
+async fn owned(
     provider: &RwLock<AgentProvider>,
     headers: &HeaderMap,
     id: &str,
 ) -> Result<String, Refused> {
-    let found = match bearer(headers) {
-        Some(grant) => {
-            let hash = SessionRecord::hash_grant(grant);
-            store(provider).find_grant(&hash).await?
-        }
-        None => None,
-    };
-    match found {
-        Some((agent, session)) if session == id => Ok(agent),
-        Some(_) => {
-            let why = format!("the grant does not reach the session '{id}'");
-            Err(Refused::new(StatusCode::FORBIDDEN, "forbidden", why))
-        }
-        None => {
-            let why = "no grant this server gave is sent".to_owned();
-            Err(Refused::new(StatusCode::UNAUTHORIZED, "unauthorized", why))
-        }
+    let user = app_user(provider, headers).await?;
+    match store(provider).find_session(id).await? {
+        Some((agent, session)) if session.user.as_deref() == Some(&user) => Ok(agent),
+        _ => Err(Refusal::NoSession(id.to_owned()).into()),
     }
 }
 
@@ -387,7 +399,7 @@ async fn get_app_session(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<AgentState>, Refused> {
-    let agent = granted(&provider, &headers, &id).await?;
+    let agent = owned(&provider, &headers, &id).await?;
     Ok(Json(session(&provider, &agent, &id).await?.state))
 }
 
@@ -415,7 +427,7 @@ async fn remove_app_session(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<StatusCode, Refused> {
-    let agent = granted(&provider, &headers, &id).await?;
+    let agent = owned(&provider, &headers, &id).await?;
     remove(&provider, &agent, &id).await
 }
 
@@ -434,7 +446,7 @@ async fn run_app(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Result<Response, Refused> {
-    let agent = granted(&provider, &headers, &id).await?;
+    let agent = owned(&provider, &headers, &id).await?;
     turn(provider, &headers, agent, id, body).await
 }
 
@@ -842,8 +854,8 @@ mod tests {
     }
 
     /// A provider whose `parrot` org's models are [`Parrot`]s, failing ones under
-    /// `parrot/fails` and slow ones under `parrot/slow`, whose agent `p` is of `spec`, and whose
-    /// sandboxes are made through `virtx`.
+    /// `parrot/fails` and slow ones under `parrot/slow`, whose agent `p` is of `spec`, whose
+    /// sandboxes are made through `virtx`, and whose apps' users are [`as_user`]'s.
     fn parrots(spec: AgentSpec, virtx: Option<virtx::Client>) -> Arc<RwLock<AgentProvider>> {
         let mut provider = AgentProvider::new();
         provider.models.set(
@@ -859,9 +871,24 @@ mod tests {
         // The tools a sandbox brings.
         provider.tools.set(crate::tool::Console);
         provider.virtx = virtx;
+        provider.app_users = Some(Arc::new(as_user));
         futures::executor::block_on(provider.store.put_agent("p", &AgentPutArgs::new(spec)))
             .unwrap();
         Arc::new(RwLock::new(provider))
+    }
+
+    /// The user `as-<user>` names: a sign-in for tests.
+    fn as_user(token: &str) -> Option<String> {
+        token.strip_prefix("as-").map(str::to_owned)
+    }
+
+    /// A client of `service`, served in this process, sending `token` as its bearer token,
+    /// where given.
+    fn signed_in(service: Router, token: Option<&str>) -> http_over_x::Client {
+        let client = http_over_x::Client::embed(service);
+        let value = token.map(|token| format!("Bearer {token}").parse().unwrap());
+        client.set_header(header::AUTHORIZATION, value);
+        client
     }
 
     /// A client of [`parrots`] whose agent `p` runs `model`, with a session started.
@@ -968,7 +995,7 @@ mod tests {
     async fn test_a_turn_on_the_client_s_key_calls_the_model_with_the_key_sent() {
         let provider = keyed();
         let args = AppSessionCreateArgs::new("k");
-        let bare = AppClient::embed(router(provider.clone()), &args)
+        let bare = AppClient::over(signed_in(router(provider.clone()), Some("as-a")), &args)
             .await
             .unwrap();
         let outcomes: Vec<_> = bare.run_stream(&ping()).collect().await;
@@ -976,7 +1003,7 @@ mod tests {
         assert_eq!(error.status(), Some(400));
         assert_eq!(error.code(), Some("no_model_key"));
 
-        let raw = http_over_x::Client::embed(router(provider.clone()));
+        let raw = signed_in(router(provider.clone()), Some("as-a"));
         let key = header::HeaderValue::from_static("sk-secret");
         raw.set_header(header::HeaderName::from_static(MODEL_KEY_HEADER), Some(key));
         let keyed = AppClient::over(raw, &args).await.unwrap();
@@ -1011,32 +1038,6 @@ mod tests {
         client.remove_session("p", &session.id).await.unwrap();
         let gone = virtx.get_sandbox(&sandbox).await.err().unwrap();
         assert_eq!(gone.status(), Some(404));
-    }
-
-    /// What is kept of an app's grant is its hash, which reaches no session as a grant.
-    #[tokio::test]
-    async fn test_a_grant_is_kept_as_its_hash_alone() {
-        let provider = parrots(AgentSpec::new("parrot/x"), None);
-        let served = router(provider.clone());
-        let raw = http_over_x::Client::embed(served);
-        let args = AppSessionCreateArgs::new("p");
-        let made: AppSessionCreateOutput = raw.post("/sessions/", &args).await.unwrap();
-
-        let store = provider.read().unwrap().store.clone();
-        let kept = store
-            .get_session("p", &made.session.id)
-            .await
-            .unwrap()
-            .unwrap();
-        let hash = kept.grant_hash.unwrap();
-        assert_ne!(hash, made.grant);
-        assert_eq!(hash, SessionRecord::hash_grant(&made.grant));
-
-        let path = format!("/sessions/{}", made.session.id);
-        let as_grant = format!("Bearer {hash}").parse().unwrap();
-        raw.set_header(header::AUTHORIZATION, Some(as_grant));
-        let error = raw.get::<AgentState>(&path).await.err().unwrap();
-        assert_eq!(error.status(), Some(401));
     }
 
     /// A session's sandbox is made for it on the provider's virtx, its turns work in it, and it
@@ -1139,13 +1140,15 @@ mod tests {
         assert_eq!(outcomes[0].as_ref().err().unwrap().code(), Some("unusable"));
     }
 
-    /// An app's session runs its turns and goes with its grant alone.
+    /// An app's session runs its turns, is kept as its user's, and goes as they close it.
     #[tokio::test]
     async fn test_an_app_reaches_its_session_and_removes_it() {
         let provider = parrots(AgentSpec::new("parrot/x"), None);
         let client = Client::embed(admin_router(provider.clone()));
         let args = AppSessionCreateArgs::new("p");
-        let app = AppClient::embed(router(provider), &args).await.unwrap();
+        let app = AppClient::over(signed_in(router(provider.clone()), Some("as-a")), &args)
+            .await
+            .unwrap();
 
         let outcomes: Vec<_> = app.run_stream(&ping()).collect().await;
         assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
@@ -1161,43 +1164,57 @@ mod tests {
             2
         );
 
+        let store = provider.read().unwrap().store.clone();
+        let kept = store.get_session("p", app.id()).await.unwrap().unwrap();
+        assert_eq!(kept.user.as_deref(), Some("a"));
+
         let id = app.id().to_owned();
         app.close().await.unwrap();
         let error = client.get_session("p", &id).await.err().unwrap();
         assert_eq!(error.status(), Some(404));
     }
 
-    /// A session is reached with its own grant, and with none or another's is refused.
+    /// An app's user reaches their own sessions alone: another's is as one not kept, and
+    /// without a token the sign-in names them by they are refused.
     #[tokio::test]
-    async fn test_an_app_session_is_reached_with_its_own_grant_alone() {
+    async fn test_an_app_s_user_reaches_their_own_sessions_alone() {
         let served = router(parrots(AgentSpec::new("parrot/x"), None));
-        let raw = http_over_x::Client::embed(served);
         let args = AppSessionCreateArgs::new("p");
-        let mine: AppSessionCreateOutput = raw.post("/sessions/", &args).await.unwrap();
-        let theirs: AppSessionCreateOutput = raw.post("/sessions/", &args).await.unwrap();
+        let as_b = signed_in(served.clone(), Some("as-b"));
+        let theirs: AgentState = as_b.post("/sessions/", &args).await.unwrap();
+        let raw = signed_in(served.clone(), Some("as-a"));
+        let mine: AgentState = raw.post("/sessions/", &args).await.unwrap();
 
-        let path = format!("/sessions/{}", theirs.session.id);
+        let path = format!("/sessions/{}", theirs.id);
         let error = raw.get::<AgentState>(&path).await.err().unwrap();
-        assert_eq!(error.status(), Some(401));
-        let grant = format!("Bearer {}", mine.grant).parse().unwrap();
-        raw.set_header(header::AUTHORIZATION, Some(grant));
-        let error = raw.get::<AgentState>(&path).await.err().unwrap();
-        assert_eq!(error.status(), Some(403));
-        let path = format!("/sessions/{}", mine.session.id);
+        assert_eq!(error.status(), Some(404));
+        let path = format!("/sessions/{}", mine.id);
         let state: AgentState = raw.get(&path).await.unwrap();
-        assert_eq!(state.id, mine.session.id);
+        assert_eq!(state.id, mine.id);
+
+        for token in [None, Some("someone")] {
+            let raw = signed_in(served.clone(), token);
+            let error = raw.get::<AgentState>(&path).await.err().unwrap();
+            assert_eq!(error.status(), Some(401));
+            let error = raw
+                .post::<AgentState>("/sessions/", &args)
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(error.status(), Some(401));
+        }
     }
 
-    /// An app's session has no user, so of an agent whose sandbox mounts a volume of its user
-    /// it is refused.
+    /// A provider without a sign-in lets no app's user in.
     #[tokio::test]
-    async fn test_an_app_session_is_refused_a_volume_of_its_user() {
-        let spec = AgentSpec::new("parrot/x").sandbox(sandbox_args(Some("home")));
+    async fn test_no_app_s_user_is_let_in_without_a_sign_in() {
+        let provider = parrots(AgentSpec::new("parrot/x"), None);
+        provider.write().unwrap().app_users = None;
         let args = AppSessionCreateArgs::new("p");
-        let error = AppClient::embed(router(parrots(spec, None)), &args).await;
+        let error = AppClient::over(signed_in(router(provider), Some("as-a")), &args).await;
         let error = error.err().unwrap();
-        assert_eq!(error.status(), Some(422));
-        assert!(error.to_string().contains("of its user"), "{error}");
+        assert_eq!(error.status(), Some(401));
+        assert!(error.to_string().contains("no app's user"), "{error}");
     }
 
     /// Each router serves its own client's paths and none of the other's.

@@ -310,17 +310,16 @@ impl AgentStore for FileStore {
         })
     }
 
-    fn find_grant<'a>(
+    fn find_session<'a>(
         &'a self,
-        grant_hash: &'a str,
-    ) -> BoxFuture<'a, anyhow::Result<Option<(String, String)>>> {
-        let grant_hash = grant_hash.to_owned();
+        id: &'a str,
+    ) -> BoxFuture<'a, anyhow::Result<Option<(String, SessionRecord)>>> {
+        let id = id.to_owned();
         self.run(false, move |root| {
             for agent in agents(root)? {
-                for session in sessions(root, &agent.name)? {
-                    if session.grant_hash.as_deref() == Some(&grant_hash) {
-                        return Ok(Some((agent.name, session.state.id)));
-                    }
+                let path = session_path(root, &agent.name, &id);
+                if let Some(kept) = read::<SessionFile>(&path)? {
+                    return Ok(Some((agent.name, kept.session)));
                 }
             }
             Ok(None)
@@ -353,7 +352,7 @@ mod tests {
             .collect();
         assert_eq!(listed, [("b", "google"), ("a/../x", "anthropic")]);
 
-        let session = SessionRecord::new(AgentState::new());
+        let session = SessionRecord::new(AgentState::new(), None);
         assert!(store.create_session("a/../x", &session).await.unwrap());
         let removed = store.remove_agent("a/../x").await.unwrap();
         assert_eq!(removed[0].state.id, session.state.id);
@@ -364,22 +363,20 @@ mod tests {
     #[tokio::test]
     async fn test_a_session_is_kept_only_where_its_agent_and_it_are() {
         let (_dir, store) = store();
-        let mut session = SessionRecord::new(AgentState::new());
+        let session = SessionRecord::new(AgentState::new(), Some("u1".to_owned()));
         assert!(!store.create_session("a", &session).await.unwrap());
         assert!(!store.update_session("a", &session).await.unwrap());
 
         let args = AgentPutArgs::new(AgentSpec::new("openai"));
         store.put_agent("a", &args).await.unwrap();
         assert!(store.create_session("a", &session).await.unwrap());
-        let grant = session.grant();
         assert!(store.update_session("a", &session).await.unwrap());
 
-        let hash = SessionRecord::hash_grant(&grant);
-        let found = store.find_grant(&hash).await.unwrap();
-        assert_eq!(found, Some(("a".to_owned(), session.state.id.clone())));
         let id = session.state.id.clone();
+        let (agent, found) = store.find_session(&id).await.unwrap().unwrap();
+        assert_eq!((agent.as_str(), found.user.as_deref()), ("a", Some("u1")));
         assert!(store.remove_session("a", &id).await.unwrap().is_some());
         assert!(!store.update_session("a", &session).await.unwrap());
-        assert!(store.find_grant(&hash).await.unwrap().is_none());
+        assert!(store.find_session(&id).await.unwrap().is_none());
     }
 }

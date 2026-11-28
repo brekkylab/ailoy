@@ -108,7 +108,9 @@ impl AgentSpec {
     }
 
     /// The args of the sandbox a session of `user` works in, `{user}` in its volumes' names
-    /// replaced: refused where a volume's name has it and there is no user.
+    /// replaced by the user, each byte but an ASCII letter or digit spelled `_xx` in hex, so
+    /// any user makes a name virtx takes and no two users make one name: refused where a
+    /// volume's name has it and there is no user.
     pub fn sandbox_of(
         &self,
         user: Option<&str>,
@@ -119,7 +121,13 @@ impl AgentSpec {
         for volume in &mut args.volumes {
             if volume.volume.contains("{user}") {
                 let user = user.ok_or(Refusal::NoUser)?;
-                volume.volume = volume.volume.replace("{user}", user);
+                let spelled: String = (user.bytes())
+                    .map(|b| match b.is_ascii_alphanumeric() {
+                        true => (b as char).to_string(),
+                        false => format!("_{b:02x}"),
+                    })
+                    .collect();
+                volume.volume = volume.volume.replace("{user}", &spelled);
             }
         }
         Ok(Some(args))
@@ -298,6 +306,8 @@ mod tests {
         let made = spec.sandbox_of(Some("u1")).unwrap().unwrap();
         let names: Vec<&str> = made.volumes.iter().map(|v| v.volume.as_str()).collect();
         assert_eq!(names, ["shared", "home-u1"]);
+        let made = spec.sandbox_of(Some("auth0|a_b")).unwrap().unwrap();
+        assert_eq!(made.volumes[1].volume, "home-auth0_7ca_5fb");
         assert_eq!(spec.sandbox_of(None).err(), Some(Refusal::NoUser));
         assert!(
             AgentSpec::new("anthropic")

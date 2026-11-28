@@ -16,7 +16,7 @@ pub mod tool;
 
 pub use ailoy_core::{datatype, message, to_value, tool_func};
 pub use router::{admin_router, router};
-pub use serve::{Server, Tls};
+pub use serve::{Jwt, Server, Tls};
 
 /// A sandbox of its own, for tests, on one virtx server per test process.
 ///

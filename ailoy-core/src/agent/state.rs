@@ -102,16 +102,6 @@ impl AppSessionCreateArgs {
     }
 }
 
-/// A session an app started: `POST /sessions/`'s answer.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-pub struct AppSessionCreateOutput {
-    /// Its state, whose id, made by the server, the session is known by.
-    pub session: AgentState,
-
-    /// The token that reaches this session alone, sent as `Authorization: Bearer <grant>`.
-    pub grant: String,
-}
-
 /// A session of an agent, as the server lists it.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SessionListOutputItem {

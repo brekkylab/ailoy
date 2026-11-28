@@ -1,16 +1,18 @@
 //! [`Server`]: an [`AgentProvider`] served over TCP to a program elsewhere, [`router`] to an
 //! app's users on one listener and [`admin_router`] to the code that manages it on another, let
 //! in with the admin token alone. What the provider keeps is its store's: a server keeps it in
-//! files, or a database, by the [`AgentStore`](ailoy_core::agent::AgentStore) it sets.
+//! files, or a database, by the [`AgentStore`](ailoy_core::agent::AgentStore) it sets. An app's
+//! user is who the provider's [`AppUsers`] says, such as [`Jwt`]'s.
 
 use std::{
     future::Future,
     io,
     net::SocketAddr,
     sync::{Arc, RwLock},
+    time::{Duration, Instant},
 };
 
-use ailoy_core::agent::AgentProvider;
+use ailoy_core::agent::{AgentProvider, AppUsers};
 use anyhow::{Context as _, bail};
 use axum::{
     Json, Router,
@@ -19,9 +21,11 @@ use axum::{
     middleware::{self, Next},
     response::{IntoResponse, Response},
 };
+use futures::future::{BoxFuture, FutureExt as _};
 pub use http_over_x::Tls;
-use serde_json::json;
-use tokio::net::TcpListener;
+use jsonwebtoken::{DecodingKey, Validation, jwk::JwkSet};
+use serde_json::{Map, Value, json};
+use tokio::{net::TcpListener, sync::Mutex};
 
 use crate::{admin_router, router};
 
@@ -127,6 +131,111 @@ fn same(sent: &[u8], token: &[u8]) -> bool {
     sent.len() == token.len() && differ == 0
 }
 
+/// The users of an issuer of JSON Web Tokens, an app's users' sign-in: a token the issuer
+/// signed for `audience`, and not expired, names its user by its `sub`.
+///
+/// The issuer's keys are found through its OpenID Connect discovery document, or at the
+/// `jwks_uri` given, and kept; a token signed with a key not among them has them fetched again,
+/// at most once a minute.
+pub struct Jwt {
+    issuer: String,
+    audience: String,
+    /// Where the keys are fetched from: the discovery document's, unless given; none, for keys
+    /// given once.
+    fetch: Option<Option<String>>,
+    http: reqwest::Client,
+    /// The keys, and when they were last fetched.
+    keys: Mutex<(JwkSet, Option<Instant>)>,
+}
+
+impl Jwt {
+    /// The users of `issuer`, as its tokens' `iss` has it, in tokens for `audience`, their
+    /// `aud`; its keys at `jwks_uri`, or found through its discovery document without one.
+    pub fn new(issuer: String, audience: String, jwks_uri: Option<String>) -> Jwt {
+        Jwt {
+            issuer,
+            audience,
+            fetch: Some(jwks_uri),
+            http: reqwest::Client::new(),
+            keys: Mutex::new((JwkSet { keys: Vec::new() }, None)),
+        }
+    }
+
+    /// The users of `issuer` in tokens for `audience`, signed with one of `keys` alone.
+    pub fn with_keys(issuer: String, audience: String, keys: JwkSet) -> Jwt {
+        Jwt {
+            issuer,
+            audience,
+            fetch: None,
+            http: reqwest::Client::new(),
+            keys: Mutex::new((keys, None)),
+        }
+    }
+
+    /// The key `kid` names, of the keys kept or, where they have it not, fetched again.
+    async fn key(&self, kid: Option<&str>) -> anyhow::Result<Option<DecodingKey>> {
+        const REFETCH_AFTER: Duration = Duration::from_secs(60);
+        let mut keys = self.keys.lock().await;
+        let find = |set: &JwkSet| match kid {
+            Some(kid) => set.find(kid).cloned(),
+            None if set.keys.len() == 1 => set.keys.first().cloned(),
+            None => None,
+        };
+        let mut found = find(&keys.0);
+        let stale = keys
+            .1
+            .is_none_or(|fetched| fetched.elapsed() >= REFETCH_AFTER);
+        if let (None, Some(jwks_uri), true) = (&found, &self.fetch, stale) {
+            keys.1 = Some(Instant::now());
+            let uri = match jwks_uri {
+                Some(uri) => uri.clone(),
+                None => {
+                    let issuer = self.issuer.trim_end_matches('/');
+                    let discovery = format!("{issuer}/.well-known/openid-configuration");
+                    let document: Value = self.http.get(&discovery).send().await?.json().await?;
+                    let uri = document["jwks_uri"].as_str();
+                    let uri = uri.with_context(|| format!("{discovery} names no jwks_uri"))?;
+                    uri.to_owned()
+                }
+            };
+            keys.0 = self
+                .http
+                .get(&uri)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            found = find(&keys.0);
+        }
+        Ok(found.map(|jwk| DecodingKey::from_jwk(&jwk)).transpose()?)
+    }
+}
+
+impl AppUsers for Jwt {
+    fn user<'a>(&'a self, token: &'a str) -> BoxFuture<'a, anyhow::Result<Option<String>>> {
+        async move {
+            let Ok(header) = jsonwebtoken::decode_header(token) else {
+                return Ok(None);
+            };
+            let Some(key) = self.key(header.kid.as_deref()).await? else {
+                return Ok(None);
+            };
+            let mut validation = Validation::new(header.alg);
+            validation.set_issuer(&[&self.issuer]);
+            validation.set_audience(&[&self.audience]);
+            validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
+            // A key decodes only tokens of its own family's algorithms: `none` is no algorithm.
+            let claims = jsonwebtoken::decode::<Map<String, Value>>(token, &key, &validation);
+            let sub = claims
+                .ok()
+                .and_then(|data| data.claims.get("sub")?.as_str().map(str::to_owned));
+            Ok(sub)
+        }
+        .boxed()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use ailoy_core::{
@@ -180,9 +289,11 @@ mod tests {
         Message::new(Role::User).with_contents([Part::text("ping")])
     }
 
-    /// A provider whose `parrot` org's models are [`Parrot`]s.
+    /// A provider whose `parrot` org's models are [`Parrot`]s, and whose apps' users are those
+    /// [`jwt`] signs for.
     fn parrots() -> Arc<RwLock<AgentProvider>> {
         let mut provider = AgentProvider::new();
+        provider.app_users = Some(Arc::new(users()));
         provider.models.set(
             "parrot",
             |_: &str, _: Option<&str>| -> anyhow::Result<Arc<dyn InferLangModel>> {
@@ -261,7 +372,8 @@ mod tests {
             .unwrap();
 
         let args = AppSessionCreateArgs::new("b");
-        let session = AppClient::connect(&app, Auth::None, HeaderMap::new(), &args)
+        let token = jwt(json!({"iss": ISSUER, "aud": "app", "sub": "u1", "exp": later()}));
+        let session = AppClient::connect(&app, Auth::bearer(token), HeaderMap::new(), &args)
             .await
             .unwrap();
         let deltas: Vec<_> = session.run_stream(&ping()).collect().await;
@@ -294,6 +406,64 @@ mod tests {
             .collect()
             .await;
         assert!(deltas.iter().all(Result::is_ok), "{deltas:?}");
+    }
+
+    const ISSUER: &str = "https://issuer.example";
+    const SECRET: &[u8] = b"a secret long enough for HS256 to take";
+
+    /// [`Jwt`]'s users of [`ISSUER`] for the audience `app`, signed with [`SECRET`] as the key
+    /// `k1`.
+    fn users() -> Jwt {
+        let key = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, SECRET);
+        let keys = json!({"keys": [{"kty": "oct", "kid": "k1", "alg": "HS256", "k": key}]});
+        let keys = serde_json::from_value(keys).unwrap();
+        Jwt::with_keys(ISSUER.to_owned(), "app".to_owned(), keys)
+    }
+
+    /// `claims`, signed with [`SECRET`] as the key `k1`.
+    fn jwt(claims: Value) -> String {
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
+        header.kid = Some("k1".to_owned());
+        let key = jsonwebtoken::EncodingKey::from_secret(SECRET);
+        jsonwebtoken::encode(&header, &claims, &key).unwrap()
+    }
+
+    /// An hour from now, as a token's `exp`.
+    fn later() -> u64 {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        now.unwrap().as_secs() + 3600
+    }
+
+    /// A token the issuer signed for the audience, unexpired, names its `sub`; any other names
+    /// no one.
+    #[tokio::test]
+    async fn test_a_jwt_names_its_sub_where_the_issuer_signed_it_for_the_audience() {
+        let users = users();
+        let claims = json!({"iss": ISSUER, "aud": "app", "sub": "u1", "exp": later()});
+        let user = users.user(&jwt(claims.clone())).await.unwrap();
+        assert_eq!(user.as_deref(), Some("u1"));
+
+        let mut refused = Vec::new();
+        for (key, value) in [
+            ("iss", json!("https://other.example")),
+            ("aud", json!("another app")),
+            ("exp", json!(1)),
+        ] {
+            let mut claims = claims.clone();
+            claims[key] = value;
+            refused.push(jwt(claims));
+        }
+        let mut no_sub = claims.clone();
+        no_sub.as_object_mut().unwrap().remove("sub");
+        refused.push(jwt(no_sub));
+        let mut other_key = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
+        other_key.kid = Some("k1".to_owned());
+        let key = jsonwebtoken::EncodingKey::from_secret(b"not the secret, though as long");
+        refused.push(jsonwebtoken::encode(&other_key, &claims, &key).unwrap());
+        refused.push("not a token".to_owned());
+        for token in refused {
+            assert_eq!(users.user(&token).await.unwrap(), None, "{token}");
+        }
     }
 
     #[tokio::test]

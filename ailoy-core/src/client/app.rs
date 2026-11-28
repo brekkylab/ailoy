@@ -1,21 +1,17 @@
 use futures::Stream;
-use http_over_x::{
-    Auth, Error,
-    http::{HeaderMap, HeaderValue, header},
-    segment,
-};
+use http_over_x::{Auth, Error, http::HeaderMap, segment};
 
 use crate::{
-    agent::{AgentState, AppSessionCreateArgs, AppSessionCreateOutput},
+    agent::{AgentState, AppSessionCreateArgs},
     message::{Message, MessageDeltaOutput},
 };
 
-/// One session an app's user starts of an agent a server keeps, and reaches with its grant
-/// alone: the turns run in it, and its state, through this; and removed, with its sandbox, by
-/// [`close`](Self::close), or on a task of its own as this drops. The grant reaches nothing else,
-/// so neither does this.
+/// One session an app's user starts of an agent a server keeps, as the user, whose credentials
+/// it sends with each request: the turns run in it, and its state, through this; and removed,
+/// with its sandbox, by [`close`](Self::close), or on a task of its own as this drops. The
+/// server lets the user reach their own sessions alone.
 pub struct AppClient {
-    /// The client of the server, sending the grant; until the session is removed.
+    /// The client of the server, sending the user's credentials; until the session is removed.
     inner: Option<http_over_x::Client>,
     /// The session's id.
     id: String,
@@ -24,9 +20,10 @@ pub struct AppClient {
 impl AppClient {
     /// Start a session on the server at `url`, its base `http` or `https` URL, as `args` says,
     /// sending `auth`, the app's user's credentials, and `headers`, whatever else it asks of
-    /// each request; and reach it with its grant from then on. Its sandbox is the one the
-    /// agent's spec names, made on the server's virtx: refused as virtx refuses making it.
-    /// Must be called inside a tokio runtime.
+    /// each request. Its sandbox is the one the agent's spec names, made on the server's virtx,
+    /// mounting the user's own volumes: refused, `401`, for credentials the server's sign-in
+    /// names no user by, and as virtx refuses making the sandbox. Must be called inside a tokio
+    /// runtime.
     pub async fn connect(
         url: &str,
         auth: Auth,
@@ -38,8 +35,9 @@ impl AppClient {
     }
 
     /// Serve `service` in this process, and start a session on it as `args` says, talking to
-    /// it over an in-memory pipe: `service` is the server's router. No credentials are sent but
-    /// the grant. Must be called inside a tokio runtime.
+    /// it over an in-memory pipe: `service` is the server's router. No credentials are sent, as
+    /// over stdio: a header set on a client given to [`over`](Self::over) is. Must be called
+    /// inside a tokio runtime.
     #[cfg(feature = "embed")]
     pub async fn embed<S, B>(service: S, args: &AppSessionCreateArgs) -> Result<AppClient, Error>
     where
@@ -57,21 +55,16 @@ impl AppClient {
         AppClient::over(http_over_x::Client::embed(service), args).await
     }
 
-    /// Start a session as `args` says on the server `inner` reaches, however it was made, and
-    /// reach it with its grant from then on, over either transport.
+    /// Start a session as `args` says on the server `inner` reaches, however it was made, with
+    /// the credentials it sends, over either transport.
     pub async fn over(
         inner: http_over_x::Client,
         args: &AppSessionCreateArgs,
     ) -> Result<AppClient, Error> {
-        let made: AppSessionCreateOutput = inner.post("/sessions/", args).await?;
-        let grant = HeaderValue::from_str(&format!("Bearer {}", made.grant)).map_err(|e| {
-            Error::Client(format!("the server gave a grant no header carries: {e}"))
-        })?;
-        // From here on, the grant alone: what started it reaches nothing more through this client.
-        inner.set_header(header::AUTHORIZATION, Some(grant));
+        let made: AgentState = inner.post("/sessions/", args).await?;
         Ok(AppClient {
             inner: Some(inner),
-            id: made.session.id,
+            id: made.id,
         })
     }
 
@@ -95,7 +88,7 @@ impl AppClient {
         super::run_stream(self.inner(), self.path(), query)
     }
 
-    /// Remove the session, and with it its sandbox and its grant, answering once they are.
+    /// Remove the session, and with it its sandbox, answering once they are.
     pub async fn close(mut self) -> Result<(), Error> {
         let inner = self
             .inner

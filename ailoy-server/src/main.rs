@@ -12,6 +12,7 @@
 //!   "home": "/var/lib/ailoy",
 //!   "tls": { "cert": "cert.pem", "key": "key.pem" },
 //!   "virtx": { "url": "https://virtx.example", "auth": { "type": "bearer", "token": "..." } },
+//!   "app_users": { "issuer": "https://accounts.example", "audience": "my-app" },
 //!   "models": { "anthropic": "api" }
 //! }
 //! ```
@@ -25,6 +26,9 @@
 //! - `virtx` is the server sessions' sandboxes, and the volumes they mount, are made on, as
 //!   `auth` and `project` let in. Without it, a session of an agent that uses a sandbox is
 //!   refused.
+//! - `app_users` is who an app's user is: one whose bearer token is a JSON Web Token `issuer`
+//!   signed for `audience`, by its `sub`, the issuer's keys found through its OpenID Connect
+//!   discovery document, or at `jwks_uri` where given. Without it, no app's user is let in.
 //! - `models` runs an org's models on the backend it names, in place of the default's.
 
 use std::{
@@ -34,7 +38,7 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-use ailoy_runner::{Server, Tls, agent::builtin_provider, model::Backend};
+use ailoy_runner::{Jwt, Server, Tls, agent::builtin_provider, model::Backend};
 use anyhow::Context as _;
 use clap::Parser;
 use serde::Deserialize;
@@ -59,6 +63,9 @@ struct Config {
     /// The virtx server sessions' sandboxes are made on.
     #[serde(default)]
     virtx: Option<VirtxConfig>,
+    /// Who an app's user is.
+    #[serde(default)]
+    app_users: Option<AppUsersConfig>,
     /// The backend each org's models run on, in place of the default's.
     #[serde(default)]
     models: BTreeMap<String, Backend>,
@@ -84,6 +91,18 @@ struct VirtxConfig {
     /// The project they are made in: the credentials' user's own without one.
     #[serde(default)]
     project: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppUsersConfig {
+    /// The issuer of their tokens, as the tokens' `iss` has it.
+    issuer: String,
+    /// What the tokens' `aud` is, or holds.
+    audience: String,
+    /// Where the issuer's keys are, as a JWK set, for an issuer with no discovery document.
+    #[serde(default)]
+    jwks_uri: Option<String>,
 }
 
 impl Config {
@@ -129,6 +148,10 @@ async fn main() -> anyhow::Result<()> {
         .await?
         .with_context(|| format!("reaching virtx at {url}"))?;
         provider.virtx = Some(client);
+    }
+    if let Some(users) = config.app_users {
+        let users = Jwt::new(users.issuer, users.audience, users.jwks_uri);
+        provider.app_users = Some(Arc::new(users));
     }
     for (org, backend) in config.models {
         provider.models.set(org, backend);

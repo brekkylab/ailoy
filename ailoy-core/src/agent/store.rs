@@ -3,40 +3,24 @@ use std::sync::Mutex;
 use futures::future::{BoxFuture, FutureExt as _};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 
 use crate::agent::{AgentPutArgs, AgentState};
 
-/// A session as it is kept: its state, and what reaches it.
+/// A session as it is kept: its state, and who it is of.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionRecord {
     pub state: AgentState,
 
-    /// The grant an app reaches the session with, as its [`hash`](Self::hash_grant): the grant
-    /// itself is kept nowhere, so what is kept reaches no session.
+    /// The user the session is of, who alone reaches it as an app's user; none for one the
+    /// code managing the server started without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub grant_hash: Option<String>,
+    pub user: Option<String>,
 }
 
 impl SessionRecord {
-    pub fn new(state: AgentState) -> Self {
-        SessionRecord {
-            state,
-            grant_hash: None,
-        }
-    }
-
-    /// Give out a new grant that reaches this session, in place of one given before.
-    pub fn grant(&mut self) -> String {
-        let grant = uuid::Uuid::new_v4().simple().to_string();
-        self.grant_hash = Some(Self::hash_grant(&grant));
-        grant
-    }
-
-    /// What `grant` is kept and found as: its SHA-256, in hex.
-    pub fn hash_grant(grant: &str) -> String {
-        let digest = Sha256::digest(grant.as_bytes());
-        digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    /// A session working from `state`, of `user`.
+    pub fn new(state: AgentState, user: Option<String>) -> Self {
+        SessionRecord { state, user }
     }
 }
 
@@ -97,11 +81,11 @@ pub trait AgentStore: Send + Sync {
         id: &'a str,
     ) -> BoxFuture<'a, Result<Option<SessionRecord>>>;
 
-    /// The session whose grant has the hash `grant_hash`, as its agent and id.
-    fn find_grant<'a>(
+    /// The session `id`, of whichever agent, with the name of its agent.
+    fn find_session<'a>(
         &'a self,
-        grant_hash: &'a str,
-    ) -> BoxFuture<'a, Result<Option<(String, String)>>>;
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<(String, SessionRecord)>>>;
 }
 
 type Result<T> = anyhow::Result<T>;
@@ -221,15 +205,14 @@ impl AgentStore for MemoryStore {
         self.with(|agents| agents.get_mut(agent)?.sessions.shift_remove(id))
     }
 
-    fn find_grant<'a>(
+    fn find_session<'a>(
         &'a self,
-        grant_hash: &'a str,
-    ) -> BoxFuture<'a, Result<Option<(String, String)>>> {
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<(String, SessionRecord)>>> {
         self.with(|agents| {
             agents.iter().find_map(|(name, kept)| {
-                let (id, _) = (kept.sessions.iter())
-                    .find(|(_, session)| session.grant_hash.as_deref() == Some(grant_hash))?;
-                Some((name.clone(), id.clone()))
+                let session = kept.sessions.get(id)?;
+                Some((name.clone(), session.clone()))
             })
         })
     }
