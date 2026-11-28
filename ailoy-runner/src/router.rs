@@ -867,11 +867,11 @@ mod tests {
         provider
     }
 
-    /// A project's model key is what its models are called with, in place of the server's own,
-    /// until removed; with the server's keys not let, a model with no key of the project's is
-    /// refused.
+    /// A project's model key is what its models are called with, in place of the environment's,
+    /// until removed; with no environment's keys, as on a server, a model with no key of the
+    /// project's is refused.
     #[tokio::test]
-    async fn test_a_project_s_model_key_calls_its_models_in_place_of_the_server_s() {
+    async fn test_a_project_s_model_key_calls_its_models() {
         let provider = keyed();
         let args = AgentPutArgs::new(AgentSpec::new("keyed/x"));
         let store = provider.read().unwrap().store.clone();
@@ -891,7 +891,7 @@ mod tests {
             }
         }
 
-        // The server's own: `Keyed` has none.
+        // The environment's: `Keyed` finds none.
         let error = said(&client).await.err().unwrap();
         assert!(error.contains("no key of its own"), "{error}");
 
@@ -902,7 +902,7 @@ mod tests {
         assert_eq!(error.code(), Some("no_client_key"));
 
         client.remove_model_key("keyed").await.unwrap();
-        provider.write().unwrap().models.server_keys = false;
+        provider.write().unwrap().models.env_keys = false;
         let error = said(&client).await.err().unwrap();
         assert!(error.contains("no key is set"), "{error}");
     }

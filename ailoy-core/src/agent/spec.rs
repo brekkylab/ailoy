@@ -179,7 +179,7 @@ pub struct AgentPutArgs {
 }
 
 impl AgentPutArgs {
-    /// `spec`, its model called with the server's key.
+    /// `spec`, its model called with its project's key.
     pub fn new(spec: AgentSpec) -> Self {
         Self {
             spec,
@@ -271,10 +271,14 @@ mod tests {
     }
 
     #[test]
-    fn test_the_key_is_the_server_s_unless_said() {
+    fn test_the_key_is_the_project_s_unless_said() {
         let args: AgentPutArgs =
             serde_json::from_str(r#"{"spec": {"model": "anthropic"}}"#).unwrap();
-        assert_eq!(args.model_key_provider, ModelKeyProvider::Server);
+        assert_eq!(args.model_key_provider, ModelKeyProvider::Project);
+        // As it was spelled before projects had keys of their own.
+        let args = r#"{"spec": {"model": "anthropic"}, "model_key_provider": "server"}"#;
+        let args: AgentPutArgs = serde_json::from_str(args).unwrap();
+        assert_eq!(args.model_key_provider, ModelKeyProvider::Project);
     }
 
     #[test]

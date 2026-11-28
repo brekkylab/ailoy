@@ -363,7 +363,7 @@ impl Project {
         models.collect()
     }
 
-    /// Call its models of `org` with `key`, in place of the server's, and keep it, to set it again
+    /// Call its models of `org` with `key`, in place of one it had, and keep it, to set it again
     /// as the project is reached: refused where they are not made with a key given them.
     /// Answers with the org, as [`list_models`](Self::list_models) does.
     pub async fn put_model_key(&self, org: &str, key: &str) -> Result<ModelListOutputItem, Error> {
@@ -380,8 +380,7 @@ impl Project {
         Ok(listed.expect("an org a key is set for is listed"))
     }
 
-    /// Call its models of `org` with the server's key again, where the project lets it, nor keep
-    /// its own.
+    /// Keep no key for its models of `org`, nor call them with one.
     pub async fn remove_model_key(&self, org: &str) -> Result<(), Error> {
         self.store()
             .remove_model_key(org)
@@ -639,7 +638,7 @@ impl Project {
     ) -> Result<(AgentRuntime, SessionRecord), Error> {
         let args = self.get_agent(agent).await?;
         let model_key = match args.model_key_provider {
-            ModelKeyProvider::Server => None,
+            ModelKeyProvider::Project => None,
             ModelKeyProvider::Client => Some(model_key.ok_or(Error::NoModelKey)?),
         };
         let session = self.get_session(agent, id).await?;

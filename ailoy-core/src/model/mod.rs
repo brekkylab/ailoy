@@ -37,9 +37,11 @@ pub struct LangModelOptions {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum ModelKeyProvider {
-    /// The server, with the key it was set up with.
+    /// The agent's project, with the key it keeps for the model's org
+    /// ([`ModelKeyPutArgs`]); in a program running agents for itself, its environment's.
     #[default]
-    Server,
+    #[serde(alias = "server")]
+    Project,
     /// The client, which sends its key with each run, in [`MODEL_KEY_HEADER`].
     Client,
 }
@@ -63,8 +65,7 @@ pub struct ModelListOutputItem {
     pub key_set: bool,
 }
 
-/// What `PUT /models/{org}/key` takes: the key a project's models of the org are called with,
-/// in place of the server's.
+/// What `PUT /models/{org}/key` takes: the key a project's models of the org are called with.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ModelKeyPutArgs {
     pub key: String,

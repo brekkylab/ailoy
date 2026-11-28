@@ -18,10 +18,7 @@
 //!   "members": { "issuer": "https://accounts.example", "audience": "ailoy-console" },
 //!   "projects": {
 //!     "default": {},
-//!     "acme": {
-//!       "app_users": { "issuer": "https://accounts.example", "audience": "my-app" },
-//!       "server_model_keys": false
-//!     }
+//!     "acme": { "app_users": { "issuer": "https://accounts.example", "audience": "my-app" } }
 //!   }
 //! }
 //! ```
@@ -48,9 +45,11 @@
 //!   `.`, `_` and `-`, starting with neither `.` nor `-`. A project's `app_users` is who an app's user of it
 //!   is: one whose bearer token is a JSON Web Token `issuer` signed for `audience`, by its
 //!   `sub`, the issuer's keys found through its OpenID Connect discovery document, or at
-//!   `jwks_uri` where given. Without it, no app's user of the project is let in. Its
-//!   `server_model_keys`, `true` unless given, is whether its models of an org it has set no key
-//!   for (`PUT /models/{org}/key`) are called with the server's: without it, they are refused.
+//!   `jwks_uri` where given. Without it, no app's user of the project is let in.
+//!
+//! A project's models are called with its own keys (`PUT /models/{org}/key`), or a client's, sent
+//! with a run: never with a key of the server's environment, nor a CLI's login, so the
+//! `anthropic`, `openai` and `google` models run on their APIs unless `models` says otherwise.
 
 use std::{
     collections::BTreeMap,
@@ -126,28 +125,12 @@ fn email() -> String {
     "email".to_owned()
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProjectConfig {
     /// Who an app's user of the project is.
     #[serde(default)]
     app_users: Option<AppUsersConfig>,
-    /// Whether its models with no key of its own are called with the server's.
-    #[serde(default = "yes")]
-    server_model_keys: bool,
-}
-
-impl Default for ProjectConfig {
-    fn default() -> Self {
-        ProjectConfig {
-            app_users: None,
-            server_model_keys: true,
-        }
-    }
-}
-
-fn yes() -> bool {
-    true
 }
 
 #[derive(Deserialize)]
@@ -287,10 +270,14 @@ impl ProjectMaker for ProjectsAt {
             let users = Jwt::new(users.issuer, users.audience, users.jwks_uri);
             provider.app_users = Some(Arc::new(users));
         }
+        // A CLI runs as the login of this machine: the server's, which no project's is.
+        for org in ["anthropic", "openai", "google"] {
+            provider.models.set(org, Backend::Api);
+        }
         for (org, backend) in &self.models {
             provider.models.set(org.clone(), *backend);
         }
-        provider.models.server_keys = config.server_model_keys;
+        provider.models.env_keys = false;
         Ok(provider)
     }
 

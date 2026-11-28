@@ -146,7 +146,7 @@ impl Client {
         self.inner.get("/models").await
     }
 
-    /// Call the project's models of `org` with `key`, in place of the server's. Refused where
+    /// Call the project's models of `org` with `key`, in place of one it had. Refused where
     /// the server makes them with no key given them.
     pub async fn put_model_key(
         &self,
@@ -158,8 +158,7 @@ impl Client {
         self.inner.put(&path, &args).await
     }
 
-    /// Call the project's models of `org` with the server's key again, where the project is let
-    /// use it.
+    /// Keep no key for the project's models of `org`, which are then refused.
     pub async fn remove_model_key(&self, org: impl AsRef<str>) -> Result<(), Error> {
         let path = format!("/models/{}/key", segment(org.as_ref()));
         self.inner.delete(&path).await

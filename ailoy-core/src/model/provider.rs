@@ -59,15 +59,17 @@ where
 
 /// The models a spec may name, by the set each org's models are made through, and the key each
 /// org's models are called with: a caller's, given with a run, else the one set here for the
-/// org, else the set's own, where [`server_keys`](Self::server_keys) lets it.
+/// org, else, where [`env_keys`](Self::env_keys) lets it, the one the set finds in this
+/// process's environment, as a program running agents for itself has.
 pub struct LangModelProvider {
     /// The set each org's models are made through, by the org.
     models: IndexMap<String, Arc<dyn LangModelSet>>,
     /// The key each org's models are called with, by the org, in place of the set's own.
     keys: IndexMap<String, String>,
-    /// Whether an org's models with no key set here are called with the set's own key, as the
-    /// environment of the process gives it; `true` unless set. Without it, they are refused.
-    pub server_keys: bool,
+    /// Whether an org's models with no key given are called with the key this process's
+    /// environment gives their set, or, for a CLI, its login; `true` unless set. A server's
+    /// projects have none of the server's: there, a model with no key given is refused.
+    pub env_keys: bool,
 }
 
 impl Default for LangModelProvider {
@@ -75,7 +77,7 @@ impl Default for LangModelProvider {
         LangModelProvider {
             models: IndexMap::new(),
             keys: IndexMap::new(),
-            server_keys: true,
+            env_keys: true,
         }
     }
 }
@@ -137,7 +139,7 @@ impl LangModelProvider {
     /// With `key`, a caller's, the model is called with it, and else with the key set for its
     /// org, in place of the key the set is set up with: refused by a set that
     /// [takes](LangModelSet::takes_key) none. With neither, refused unless
-    /// [`server_keys`](Self::server_keys).
+    /// [`env_keys`](Self::env_keys).
     pub fn create(
         &self,
         desc: &str,
@@ -153,7 +155,7 @@ impl LangModelProvider {
             .ok_or_else(|| anyhow::anyhow!("no provider set for lang model org '{org}'"))?;
         Ok(match key.or(self.keys.get(org).map(String::as_str)) {
             Some(key) => set.make_with_key(org, name, key),
-            None if self.server_keys => set.make(org, name),
+            None if self.env_keys => set.make(org, name),
             None => anyhow::bail!("no key is set for the models of '{org}'"),
         })
     }
