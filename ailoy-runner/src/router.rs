@@ -7,7 +7,7 @@ use ailoy_core::{
     agent::{
         AgentListOutputItem, AgentProvider, AgentPutArgs, AgentState, AgentStore,
         AppSessionCreateArgs, AppSessionCreateOutput, Refusal, SessionCreateArgs,
-        SessionListOutputItem, SessionRecord, SessionSandbox,
+        SessionListOutputItem, SessionRecord,
     },
     message::Message,
     model::{MODEL_KEY_HEADER, ModelKeyProvider, ModelListOutputItem},
@@ -28,8 +28,8 @@ use serde_json::json;
 use crate::agent::AgentRuntime;
 
 /// What `provider` serves to an app, `ailoy_core::AppClient`: a session started of an agent
-/// kept, its sandbox made of a virtx package as the app's own credentials let in, and that
-/// session alone reached with the grant it is given. Its paths are none of [`admin_router`]'s,
+/// kept, with the sandbox its spec names, and that session alone reached with the grant it is
+/// given. Its paths are none of [`admin_router`]'s,
 /// so one server may serve both merged, or each to its own listener.
 pub fn router(provider: Arc<RwLock<AgentProvider>>) -> Router {
     Router::new()
@@ -45,7 +45,7 @@ pub fn router(provider: Arc<RwLock<AgentProvider>>) -> Router {
 
 /// What `provider` serves to the code that manages it, `ailoy_core::Client`: the tools
 /// provided, the agents kept, and their sessions, each with the sandbox made for it on the
-/// provider's virtx, as one of its members.
+/// provider's virtx.
 pub fn admin_router(provider: Arc<RwLock<AgentProvider>>) -> Router {
     Router::new()
         .route("/tools", get(list_tools))
@@ -91,7 +91,7 @@ impl From<Refusal> for Refused {
             Refusal::NoModel(_) => (StatusCode::UNPROCESSABLE_ENTITY, "unknown_model"),
             Refusal::NoClientKey(_) => (StatusCode::UNPROCESSABLE_ENTITY, "no_client_key"),
             Refusal::Busy(_) => (StatusCode::CONFLICT, "busy"),
-            Refusal::Sandbox(_) => (StatusCode::UNPROCESSABLE_ENTITY, "unusable"),
+            Refusal::NoUser => (StatusCode::UNPROCESSABLE_ENTITY, "unusable"),
         };
         Refused::new(status, code, refusal.to_string())
     }
@@ -193,8 +193,17 @@ async fn remove_agent(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// The virtx client of `provider`, refused where it has none.
+fn virtx(provider: &RwLock<AgentProvider>) -> Result<virtx::Client, Refused> {
+    let virtx = provider.read().unwrap().virtx.clone();
+    virtx.ok_or_else(|| {
+        let why = "this server has no virtx to make or reach a sandbox on".to_owned();
+        Refused::new(StatusCode::UNPROCESSABLE_ENTITY, "unusable", why)
+    })
+}
+
 /// The sandbox of `session`, if it has one: the one held for it, or, since this process began
-/// without it, reached again on virtx, with the session's sandbox grant where it has one.
+/// without it, reached again on virtx.
 async fn reach_sandbox(
     provider: &RwLock<AgentProvider>,
     session: &SessionRecord,
@@ -206,23 +215,7 @@ async fn reach_sandbox(
     if let Some(held) = provider.read().unwrap().sandbox(id) {
         return Ok(Some(held));
     }
-    let unusable =
-        |why: &str| Refused::new(StatusCode::UNPROCESSABLE_ENTITY, "unusable", why.into());
-    let client = match &session.sandbox_grant {
-        Some(grant) => {
-            let url = provider.read().unwrap().virtx_url.clone();
-            let url = url.ok_or_else(|| unusable("this server reaches no app's sandbox"))?;
-            let auth = virtx::Auth::Bearer {
-                token: grant.clone(),
-            };
-            virtx::Client::connect(&url, auth, None)?
-        }
-        None => {
-            let virtx = provider.read().unwrap().virtx.clone();
-            virtx.ok_or_else(|| unusable("this server has no virtx to reach a sandbox on"))?
-        }
-    };
-    let sandbox = client.get_sandbox(sandbox_id).await?;
+    let sandbox = virtx(provider)?.get_sandbox(sandbox_id).await?;
     provider.write().unwrap().hold_sandbox(id, sandbox.clone());
     Ok(Some(sandbox))
 }
@@ -241,18 +234,36 @@ async fn remove_sandbox(provider: &RwLock<AgentProvider>, session: &SessionRecor
     }
 }
 
-/// Refused unless the agent `agent` is kept, and uses a sandbox exactly when `given` one.
-async fn check_sandbox(
+/// The sandbox a new session of the agent `agent` of `user` works in, made on the provider's
+/// virtx as the spec says, each volume it mounts made first where virtx has none; none, for an
+/// agent whose spec names none.
+async fn make_sandbox(
     provider: &RwLock<AgentProvider>,
     agent: &str,
-    given: bool,
-) -> Result<(), Refused> {
+    user: Option<&str>,
+) -> Result<Option<virtx::Sandbox>, Refused> {
     let args = store(provider).get_agent(agent).await?;
     let args = args.ok_or_else(|| Refusal::NoAgent(agent.to_owned()))?;
-    match args.spec.use_sandbox == given {
-        true => Ok(()),
-        false => Err(Refusal::Sandbox(args.spec.use_sandbox).into()),
+    let Some(sandbox) = args.spec.sandbox_of(user)? else {
+        return Ok(None);
+    };
+    let virtx = virtx(provider)?;
+    for volume in &sandbox.volumes {
+        let Err(missing) = virtx.get_volume(&volume.volume).await else {
+            continue;
+        };
+        if missing.status() != Some(404) {
+            return Err(missing.into());
+        }
+        match virtx.create_volume(Some(&volume.volume)).await {
+            // Made by another session meanwhile.
+            Err(e) if e.status() == Some(409) => {}
+            made => {
+                made?;
+            }
+        }
     }
+    Ok(Some(virtx.create_sandbox(&sandbox).await?))
 }
 
 /// Keep `session` as a new session of the agent `agent`, working in `sandbox`; or remove the
@@ -292,86 +303,19 @@ async fn create_session(
     body: Bytes,
 ) -> Result<Response, Refused> {
     let args: SessionCreateArgs = args(&body)?;
-    check_sandbox(&provider, &agent, args.sandbox.is_some()).await?;
-    let sandbox = match args.sandbox {
-        None => None,
-        Some(how) => {
-            let virtx = provider.read().unwrap().virtx.clone();
-            let Some(virtx) = virtx else {
-                let why = "this server has no virtx to make a sandbox on".to_owned();
-                return Err(Refused::new(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "unusable",
-                    why,
-                ));
-            };
-            Some(match how {
-                SessionSandbox::Package(id) => {
-                    let args = virtx::PackageSandboxCreateArgs::default();
-                    virtx.create_package_sandbox(id, &args).await?.sandbox
-                }
-                SessionSandbox::Create(args) => virtx.create_sandbox(&args).await?,
-            })
-        }
-    };
+    let sandbox = make_sandbox(&provider, &agent, args.user.as_deref()).await?;
     let session = new_session(args.history, sandbox.as_ref());
     keep_session(&provider, &agent, &session, sandbox).await?;
     Ok((StatusCode::CREATED, Json(session.state)).into_response())
 }
 
-/// A sandbox made of the package `package` on the virtx server at `url`, as `auth`, an app's own
-/// credentials, lets in; reached with its grant from then on, which reaches nothing else, and
-/// which is answered beside it.
-async fn app_sandbox(
-    url: &str,
-    package: &str,
-    auth: virtx::Auth,
-) -> Result<(virtx::Sandbox, String), virtx::Error> {
-    let client = virtx::Client::connect(url, auth, None)?;
-    let args = virtx::PackageSandboxCreateArgs::default();
-    let made = client.create_package_sandbox(package, &args).await?;
-    let Some(token) = made.grant else {
-        let why = "the server gave the sandbox no grant to reach it with";
-        return Err(virtx::Error::Call(virtx::Source::Server, why.into()));
-    };
-    client.set_auth(virtx::Auth::Bearer {
-        token: token.clone(),
-    })?;
-    Ok((made.sandbox, token))
-}
-
 async fn create_app_session(
     State(provider): State<Arc<RwLock<AgentProvider>>>,
-    headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Refused> {
     let args: AppSessionCreateArgs = args(&body)?;
-    check_sandbox(&provider, &args.agent, args.package.is_some()).await?;
-    let made = match &args.package {
-        None => None,
-        Some(package) => {
-            let url = provider.read().unwrap().virtx_url.clone();
-            let Some(url) = url else {
-                let why = "this server makes no sandbox for an app".to_owned();
-                return Err(Refused::new(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "unusable",
-                    why,
-                ));
-            };
-            // The app's own credentials, which virtx lets in, or not, to the package.
-            let auth = match bearer(&headers) {
-                Some(token) => virtx::Auth::Bearer {
-                    token: token.to_owned(),
-                },
-                None => virtx::Auth::None,
-            };
-            Some(app_sandbox(&url, package, auth).await?)
-        }
-    };
-    let (sandbox, sandbox_grant) = made.unzip();
+    let sandbox = make_sandbox(&provider, &args.agent, None).await?;
     let mut session = new_session(args.history, sandbox.as_ref());
-    session.sandbox_grant = sandbox_grant;
     let grant = session.grant();
     keep_session(&provider, &args.agent, &session, sandbox).await?;
     let made = AppSessionCreateOutput {
@@ -814,12 +758,24 @@ mod tests {
         assert_eq!(error.status(), Some(404));
     }
 
-    /// A session has a sandbox exactly when its agent's spec uses one, and one is made on the
-    /// provider's virtx alone.
+    /// The args of a sandbox of the test image, mounting at `/home/u` each user's own volume,
+    /// named `{prefix}-{user}`.
+    fn sandbox_args(prefix: Option<&str>) -> virtx::SandboxCreateArgs {
+        let mut args = virtx::SandboxCreateArgs::new("python:3.12-slim");
+        args.memory_mib = Some(1024);
+        if let Some(prefix) = prefix {
+            let volume = json!([{"volume": format!("{prefix}-{{user}}"), "path": "/home/u"}]);
+            args.volumes = serde_json::from_value(volume).unwrap();
+        }
+        args
+    }
+
+    /// A session of an agent whose spec names a sandbox needs a virtx to make it on, and a user
+    /// where the sandbox mounts a volume of its user.
     #[tokio::test]
-    async fn test_a_session_has_a_sandbox_as_its_spec_uses_one() {
+    async fn test_a_session_s_sandbox_needs_a_virtx_and_its_user() {
         let client = client();
-        let spec = AgentSpec::new("anthropic").sandbox();
+        let spec = AgentSpec::new("anthropic").sandbox(sandbox_args(None));
         client
             .put_agent("s", &AgentPutArgs::new(spec))
             .await
@@ -828,17 +784,18 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(error.status(), Some(422));
-        assert_eq!(error.code(), Some("unusable"));
-
-        let args = SessionCreateArgs::new().sandbox(SessionSandbox::Package("p".into()));
-        let error = client.create_session("s", &args).await.err().unwrap();
-        assert_eq!(error.status(), Some(422));
         assert!(error.to_string().contains("no virtx"), "{error}");
 
-        let client = client_with_agent().await;
-        let error = client.create_session("a", &args).await.err().unwrap();
+        let spec = AgentSpec::new("anthropic").sandbox(sandbox_args(Some("home")));
+        client
+            .put_agent("u", &AgentPutArgs::new(spec))
+            .await
+            .unwrap();
+        let error = (client.create_session("u", &SessionCreateArgs::new()).await)
+            .err()
+            .unwrap();
         assert_eq!(error.status(), Some(422));
-        assert!(error.to_string().contains("uses none"), "{error}");
+        assert!(error.to_string().contains("of its user"), "{error}");
     }
 
     /// Answers `pong`, after a pause if `slow`, or fails, whatever it is asked.
@@ -1035,13 +992,10 @@ mod tests {
     #[tokio::test]
     async fn test_a_session_kept_goes_on_where_its_sandbox_is_not_held() {
         let virtx = crate::test_sandbox().await.client().clone();
-        let spec = AgentSpec::new("parrot/x").sandbox();
+        let spec = AgentSpec::new("parrot/x").sandbox(sandbox_args(None));
         let first = parrots(spec.clone(), Some(virtx.clone()));
         let client = Client::embed(admin_router(first.clone()));
-        let mut made = virtx::SandboxCreateArgs::new("python:3.12-slim");
-        made.memory_mib = Some(1024);
-        let args = SessionCreateArgs::new().sandbox(SessionSandbox::Create(made));
-        let session = client.create_session("p", &args).await.unwrap();
+        let session = (client.create_session("p", &SessionCreateArgs::new()).await).unwrap();
         let sandbox = session.sandbox_id.clone().unwrap();
         let outcomes: Vec<_> = client.run_stream("p", &session.id, &ping()).collect().await;
         assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
@@ -1090,12 +1044,10 @@ mod tests {
     #[tokio::test]
     async fn test_a_session_works_in_the_sandbox_made_for_it_until_it_goes() {
         let virtx = crate::test_sandbox().await.client().clone();
-        let provider = parrots(AgentSpec::new("parrot/x").sandbox(), Some(virtx.clone()));
+        let spec = AgentSpec::new("parrot/x").sandbox(sandbox_args(None));
+        let provider = parrots(spec, Some(virtx.clone()));
         let client = Client::embed(admin_router(provider));
-        let mut made = virtx::SandboxCreateArgs::new("python:3.12-slim");
-        made.memory_mib = Some(1024);
-        let args = SessionCreateArgs::new().sandbox(SessionSandbox::Create(made));
-        let session = client.create_session("p", &args).await.unwrap();
+        let session = (client.create_session("p", &SessionCreateArgs::new()).await).unwrap();
         let sandbox = session.sandbox_id.clone().unwrap();
         assert!(virtx.get_sandbox(&sandbox).await.is_ok());
 
@@ -1108,6 +1060,36 @@ mod tests {
         client.remove_session("p", &session.id).await.unwrap();
         let gone = virtx.get_sandbox(&sandbox).await.err().unwrap();
         assert_eq!(gone.status(), Some(404));
+    }
+
+    /// A user's volume is made for their first session, and what one session leaves in it is
+    /// there for the next.
+    #[tokio::test]
+    async fn test_a_user_s_volume_outlives_their_session() {
+        let virtx = crate::test_sandbox().await.client().clone();
+        let prefix = format!("t{}", uuid::Uuid::new_v4().simple());
+        let spec = AgentSpec::new("parrot/x").sandbox(sandbox_args(Some(&prefix)));
+        let client = Client::embed(admin_router(parrots(spec, Some(virtx.clone()))));
+        let args = SessionCreateArgs::new().user("u1");
+
+        let first = client.create_session("p", &args).await.unwrap();
+        let sandbox = virtx.get_sandbox(first.sandbox_id.unwrap()).await.unwrap();
+        let wrote = ["sh", "-c", "echo kept > /home/u/note"];
+        crate::console::exec(&sandbox, wrote, None).await.unwrap();
+        client.remove_session("p", &first.id).await.unwrap();
+
+        let second = client.create_session("p", &args).await.unwrap();
+        let sandbox = virtx.get_sandbox(second.sandbox_id.unwrap()).await.unwrap();
+        let read = crate::console::exec(&sandbox, ["cat", "/home/u/note"], None).await;
+        client.remove_session("p", &second.id).await.unwrap();
+        virtx
+            .get_volume(format!("{prefix}-u1"))
+            .await
+            .unwrap()
+            .remove()
+            .await
+            .unwrap();
+        assert_eq!(read.unwrap().stdout, "kept\n");
     }
 
     #[tokio::test]
@@ -1206,27 +1188,16 @@ mod tests {
         assert_eq!(state.id, mine.session.id);
     }
 
-    /// An app's session of an agent that uses a sandbox names a package, which a server
-    /// without a virtx URL, as over stdio, makes none of.
+    /// An app's session has no user, so of an agent whose sandbox mounts a volume of its user
+    /// it is refused.
     #[tokio::test]
-    async fn test_an_app_session_needs_a_package_where_its_agent_uses_a_sandbox() {
-        let provider = parrots(AgentSpec::new("parrot/x").sandbox(), None);
+    async fn test_an_app_session_is_refused_a_volume_of_its_user() {
+        let spec = AgentSpec::new("parrot/x").sandbox(sandbox_args(Some("home")));
         let args = AppSessionCreateArgs::new("p");
-        let error = AppClient::embed(router(provider.clone()), &args).await;
+        let error = AppClient::embed(router(parrots(spec, None)), &args).await;
         let error = error.err().unwrap();
         assert_eq!(error.status(), Some(422));
-        assert!(error.to_string().contains("uses a sandbox"), "{error}");
-
-        let args = args.package("somewhere");
-        let error = AppClient::embed(router(provider), &args)
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(error.status(), Some(422));
-        assert!(
-            error.to_string().contains("no sandbox for an app"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("of its user"), "{error}");
     }
 
     /// Each router serves its own client's paths and none of the other's.

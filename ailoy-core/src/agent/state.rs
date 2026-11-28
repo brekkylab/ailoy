@@ -53,10 +53,10 @@ pub struct SessionCreateArgs {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<Message>,
 
-    /// What the server makes the session's sandbox of, which goes with the session. A session of
-    /// an agent whose spec uses a sandbox needs one.
+    /// Who the session is of, whose volumes its sandbox mounts where the spec names one by
+    /// `{user}`. A session of such an agent needs one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sandbox: Option<SessionSandbox>,
+    pub user: Option<String>,
 }
 
 impl SessionCreateArgs {
@@ -70,21 +70,10 @@ impl SessionCreateArgs {
         self
     }
 
-    pub fn sandbox(mut self, sandbox: SessionSandbox) -> Self {
-        self.sandbox = Some(sandbox);
+    pub fn user(mut self, user: impl Into<String>) -> Self {
+        self.user = Some(user.into());
         self
     }
-}
-
-/// What a session's sandbox is made of, on the server's virtx: `{"package": "<id>"}` or
-/// `{"create": <args>}`.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum SessionSandbox {
-    /// The virtx package of this id, which virtx counts the sandbox under.
-    Package(String),
-    /// These args, as virtx's `POST /sandboxes/` takes them.
-    Create(#[schemars(with = "serde_json::Value")] virtx::SandboxCreateArgs),
 }
 
 /// What an app starting a session takes: `POST /sessions/`'s body.
@@ -96,12 +85,6 @@ pub struct AppSessionCreateArgs {
     /// The history the session's state starts with; empty, unless given.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<Message>,
-
-    /// The id of the virtx package the session's sandbox is made of, as the app's own
-    /// credentials let it: virtx refuses an app its package does not let in, or one past its
-    /// limits. A session of an agent whose spec uses a sandbox needs one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub package: Option<String>,
 }
 
 impl AppSessionCreateArgs {
@@ -110,17 +93,11 @@ impl AppSessionCreateArgs {
         Self {
             agent: agent.into(),
             history: Vec::new(),
-            package: None,
         }
     }
 
     pub fn history(mut self, history: impl IntoIterator<Item = Message>) -> Self {
         self.history.extend(history);
-        self
-    }
-
-    pub fn package(mut self, id: impl Into<String>) -> Self {
-        self.package = Some(id.into());
         self
     }
 }

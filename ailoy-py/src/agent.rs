@@ -10,11 +10,7 @@
 
 use std::sync::Arc;
 
-use ailoy::{
-    Agent,
-    agent::{AgentSpec, SessionSandbox},
-    message::Message,
-};
+use ailoy::{Agent, agent::AgentSpec, message::Message};
 use futures::{StreamExt as _, stream::BoxStream};
 use pyo3::{exceptions::PyStopAsyncIteration, prelude::*};
 use pyo3_async_runtimes::tokio::{future_into_py, get_runtime};
@@ -107,26 +103,21 @@ fn turn(agent: Held, query: Message, mode: Mode) -> BoxStream<'static, PyResult<
 #[pymethods]
 impl PyAgent {
     /// An agent from a spec, the dict an `AgentSpec` serializes to, with the history it
-    /// starts with and what its sandbox is made of, `{"package": id}` or `{"create": args}`.
-    /// Awaitable.
+    /// starts with. Awaitable.
     #[staticmethod]
-    #[pyo3(signature = (spec, *, history = None, sandbox = None))]
+    #[pyo3(signature = (spec, *, history = None))]
     fn from_spec<'py>(
         py: Python<'py>,
         spec: Bound<'py, PyAny>,
         history: Option<Bound<'py, PyAny>>,
-        sandbox: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let spec: AgentSpec = from_py(&spec, "an agent spec")?;
         let history = match history {
             Some(history) => from_py::<Vec<Message>>(&history, "a list of messages")?,
             None => Vec::new(),
         };
-        let sandbox = sandbox
-            .map(|sandbox| from_py::<SessionSandbox>(&sandbox, "a sandbox to make"))
-            .transpose()?;
         future_into_py(py, async move {
-            let agent = Agent::from_spec(spec, history, sandbox)
+            let agent = Agent::from_spec(spec, history)
                 .await
                 .map_err(|e| error::anyhow(e.into()))?;
             Ok(PyAgent::new(agent))

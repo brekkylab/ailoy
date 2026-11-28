@@ -11,7 +11,7 @@ An agent calls the tools its spec names in `tools`: the built-in ones on this pa
 
 ### A shell and files
 
-An agent whose spec has `use_sandbox` (`sandbox()` in Rust) works in a sandbox Ailoy makes for it, and gets a shell and tools to read and change files in it, with nothing else to call. Which tools come with the shell depends on the model's org:
+An agent whose spec has a `sandbox` (`sandbox(args)` in Rust) works in a sandbox Ailoy makes for it, and gets a shell and tools to read and change files in it, with nothing else to call. Which tools come with the shell depends on the model's org:
 
 | Org | Tools |
 | --- | --- |
@@ -32,7 +32,7 @@ An agent whose spec has `use_sandbox` (`sandbox()` in Rust) works in a sandbox A
 
 `imgread` is left out for `deepseek-ai`, `moonshotai`, `zai-org`, `Qwen` and `LGAI-EXAONE` because their backends pass a tool result to the model as text, so the model would get a label in place of the image.
 
-The seven tools in the table come with `use_sandbox`, without being named in `tools`, and run in the agent's sandbox, as in [Giving an agent a sandbox](/docs/guides/sandbox/); an agent without one does not get them. The sandbox is made with the agent and removed when the agent is closed. In between, virtx stops an idle sandbox's VM and boots it again over what it wrote when it is next needed, so a later call finds the files as the last one left them.
+The seven tools in the table come with a `sandbox`, without being named in `tools`, and run in the agent's sandbox, as in [Giving an agent a sandbox](/docs/guides/sandbox/); an agent without one does not get them. The sandbox is made with the agent and removed when the agent is closed. In between, virtx stops an idle sandbox's VM and boots it again over what it wrote when it is next needed, so a later call finds the files as the last one left them.
 
 ### The web
 
@@ -89,7 +89,7 @@ set_web_search_provider(WebSearchProvider::Brave); // reads BRAVE_API_KEY
 let spec = AgentSpec::new("anthropic/claude-haiku-5-5")
     .web_search_tool()
     .web_fetch_tool();
-let agent = Agent::from_spec(spec, Vec::new(), None).await?;
+let agent = Agent::from_spec(spec, Vec::new()).await?;
 ```
 
 
@@ -224,7 +224,7 @@ async fn main() -> anyhow::Result<()> {
     let names = default_provider().write().unwrap().tools.set((desc, func));
 
     let spec = AgentSpec::new("anthropic/claude-haiku-5-5").tools(names);
-    let agent = Agent::from_spec(spec, Vec::new(), None).await?;
+    let agent = Agent::from_spec(spec, Vec::new()).await?;
 
     let query = Message::new(Role::User).with_contents([Part::text("When does order A-1001 arrive?")]);
     let mut stream = std::pin::pin!(agent.run(&query));

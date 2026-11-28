@@ -24,9 +24,8 @@ pub struct AppClient {
 impl AppClient {
     /// Start a session on the server at `url`, its base `http` or `https` URL, as `args` says,
     /// sending `auth`, the app's user's credentials, and `headers`, whatever else it asks of
-    /// each request; and reach it with its grant from then on. Its sandbox is made of the
-    /// package `args` names as `auth` lets in, on the server's virtx: refused as virtx refuses
-    /// making it, `401` or `403` for one the package does not let in, `429` past its limits.
+    /// each request; and reach it with its grant from then on. Its sandbox is the one the
+    /// agent's spec names, made on the server's virtx: refused as virtx refuses making it.
     /// Must be called inside a tokio runtime.
     pub async fn connect(
         url: &str,
@@ -40,8 +39,7 @@ impl AppClient {
 
     /// Serve `service` in this process, and start a session on it as `args` says, talking to
     /// it over an in-memory pipe: `service` is the server's router. No credentials are sent but
-    /// the grant, so a sandbox is made of a package that lets anyone in alone. Must be called
-    /// inside a tokio runtime.
+    /// the grant. Must be called inside a tokio runtime.
     #[cfg(feature = "embed")]
     pub async fn embed<S, B>(service: S, args: &AppSessionCreateArgs) -> Result<AppClient, Error>
     where

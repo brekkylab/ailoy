@@ -6,7 +6,7 @@ description: "Give an agent folders of instructions for one kind of task, in the
 import { Tabs, TabItem } from '@astrojs/starlight/components';
 
 :::note[Needs a sandbox]
-The agent reads its skills through its sandbox, so an agent with skills needs one: `use_sandbox` in its spec, and a sandbox given to `from_spec` ([Giving an agent a sandbox](/docs/guides/sandbox/)).
+The agent reads its skills through its sandbox, so an agent with skills needs one: a `sandbox` in its spec ([Giving an agent a sandbox](/docs/guides/sandbox/)).
 :::
 
 A skill is a folder of instructions for one kind of task, with the files those instructions use, in the [Agent Skills](https://agentskills.io/specification) format. The agent is told which skills it has and what each is for, and to read a skill's instructions when a task matches it.
@@ -58,13 +58,10 @@ agent = await Agent.from_spec(
     {
         "model": "anthropic/claude-haiku-5-5",
         "skills": ["/skills/laya"],
-        "use_sandbox": True,
-    },
-    sandbox={
-        "create": {
+        "sandbox": {
             "image": {"type": "tag", "tag": "python:3.12-slim-trixie"},
             "volumes": [{"volume": "skill-laya", "path": "/skills/laya", "readonly": True}],
-        }
+        },
     },
 )
 ```
@@ -79,17 +76,14 @@ for (const name of readdirSync('skills/laya')) {
 }
 
 setVirtx(client)
-const agent = await Agent.fromSpec(
-  { model: 'anthropic/claude-haiku-5-5', skills: ['/skills/laya'], use_sandbox: true },
-  {
-    sandbox: {
-      create: {
-        image: { type: 'tag', tag: 'python:3.12-slim-trixie' },
-        volumes: [{ volume: 'skill-laya', path: '/skills/laya', readonly: true }],
-      },
-    },
+const agent = await Agent.fromSpec({
+  model: 'anthropic/claude-haiku-5-5',
+  skills: ['/skills/laya'],
+  sandbox: {
+    image: { type: 'tag', tag: 'python:3.12-slim-trixie' },
+    volumes: [{ volume: 'skill-laya', path: '/skills/laya', readonly: true }],
   },
-)
+})
 ```
 
 </TabItem>
@@ -105,19 +99,18 @@ for entry in std::fs::read_dir("skills/laya")? {
 }
 
 default_provider().write().unwrap().virtx = Some(client.clone());
+let sandbox =
+    SandboxCreateArgs::new("python:3.12-slim-trixie").readonly_volume(skill.name(), "/skills/laya");
 let spec = AgentSpec::new("anthropic/claude-haiku-5-5")
-    .sandbox()
+    .sandbox(sandbox)
     .skill("/skills/laya");
-let sandbox = SessionSandbox::Create(
-    SandboxCreateArgs::new("python:3.12-slim-trixie").readonly_volume(skill.name(), "/skills/laya"),
-);
-let agent = Agent::from_spec(spec, Vec::new(), Some(sandbox)).await?;
+let agent = Agent::from_spec(spec, Vec::new()).await?;
 ```
 
 </TabItem>
 </Tabs>
 
-When the agent writes the system message itself, its first turn reads the frontmatter of each `SKILL.md` through the sandbox before the model is called, and fails if the `SKILL.md` of a folder in `skills` is missing or has no `name` or `description`. The system message gets a list of the skills after the instruction: each one's name, description and location, and a line telling the model to read a skill's `SKILL.md` in full before using it. The rest of `SKILL.md` stays out of the system message; the agent reads it with its own tools. So an agent with skills needs `use_sandbox`, which brings a tool that reads files, such as `read`.
+When the agent writes the system message itself, its first turn reads the frontmatter of each `SKILL.md` through the sandbox before the model is called, and fails if the `SKILL.md` of a folder in `skills` is missing or has no `name` or `description`. The system message gets a list of the skills after the instruction: each one's name, description and location, and a line telling the model to read a skill's `SKILL.md` in full before using it. The rest of `SKILL.md` stays out of the system message; the agent reads it with its own tools. So an agent with skills needs a `sandbox`, which brings a tool that reads files, such as `read`.
 
 For `anthropic` models the list is an XML block:
 
@@ -145,7 +138,7 @@ Skills are added only to the system message the agent writes itself. A `history`
 
 ## Skills from the sandbox's abins
 
-A sandbox can be made with some of virtx's own programs, its abins, at `/abin`: `index` indexes document files and searches them, `docread` reads a Word, PDF or text file a window at a time, and `display` runs GUI programs on a screen watched over VNC. Each comes with a `SKILL.md` at `/abin/skills/{name}/`, and the agent lists it among its skills without it being in `skills`. The abins go in the `sandbox` given to `from_spec`:
+A sandbox can be made with some of virtx's own programs, its abins, at `/abin`: `index` indexes document files and searches them, `docread` reads a Word, PDF or text file a window at a time, and `display` runs GUI programs on a screen watched over VNC. Each comes with a `SKILL.md` at `/abin/skills/{name}/`, and the agent lists it among its skills without it being in `skills`. The abins go in the spec's `sandbox`:
 
 <Tabs syncKey="lang">
 
@@ -153,10 +146,8 @@ A sandbox can be made with some of virtx's own programs, its abins, at `/abin`: 
 
 ```python
 sandbox = {
-    "create": {
-        "image": {"type": "tag", "tag": "python:3.12-slim-trixie"},
-        "abins": ["index", "docread"],
-    }
+    "image": {"type": "tag", "tag": "python:3.12-slim-trixie"},
+    "abins": ["index", "docread"],
 }
 ```
 
@@ -164,18 +155,14 @@ sandbox = {
 <TabItem label="Node.js" icon="seti:javascript">
 
 ```js
-const sandbox = {
-  create: { image: { type: 'tag', tag: 'python:3.12-slim-trixie' }, abins: ['index', 'docread'] },
-}
+const sandbox = { image: { type: 'tag', tag: 'python:3.12-slim-trixie' }, abins: ['index', 'docread'] }
 ```
 
 </TabItem>
 <TabItem label="Rust" icon="seti:rust">
 
 ```rust
-let sandbox = SessionSandbox::Create(
-    SandboxCreateArgs::new("python:3.12-slim-trixie").abin("index").abin("docread"),
-);
+let sandbox = SandboxCreateArgs::new("python:3.12-slim-trixie").abin("index").abin("docread");
 ```
 
 </TabItem>
@@ -190,5 +177,5 @@ An abin with no `SKILL.md` is left out of the list rather than failing the turn.
 | `reading the skill <dir>/SKILL.md` when the first turn starts | The `SKILL.md` of a folder in `skills` isn't in the sandbox. `dir` is a path in the sandbox, not on your machine: check that the volume holding it is mounted there. |
 | ``the frontmatter has no `name` ``, or ``no `description` `` | Add the field to the frontmatter, on one line. |
 | ``a SKILL.md opens with a `---` line`` | The file must start with the frontmatter, between two `---` lines. |
-| `an agent with skills needs a sandbox to read them from` | Set `use_sandbox` in the spec (`sandbox()` in Rust) and give `from_spec` a `sandbox`. |
+| `an agent with skills needs a sandbox to read them from` | Give the spec a `sandbox` (`sandbox(args)` in Rust). |
 | A skill's description in the system message is just `>` or `\|` | YAML's multi-line values aren't read, and no error is raised: put the description on one line. |

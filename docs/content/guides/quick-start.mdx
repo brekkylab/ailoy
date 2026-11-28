@@ -101,7 +101,7 @@ use futures::StreamExt as _;
 async fn main() -> anyhow::Result<()> {
     // For openai, use "openai/gpt-6-luna"
     let spec = AgentSpec::new("anthropic/claude-haiku-5-5");
-    let agent = Agent::from_spec(spec, Vec::new(), None).await?;
+    let agent = Agent::from_spec(spec, Vec::new()).await?;
 
     let query = Message::new(Role::User).with_contents([Part::text("What is the meaning of hello world?")]);
     let mut stream = std::pin::pin!(agent.run(&query));
@@ -153,9 +153,8 @@ async def main() -> None:
         {
             "model": "anthropic/claude-haiku-5-5",
             "instruction": "Write what you are asked for into /artifacts.",
-            "use_sandbox": True,
+            "sandbox": {"image": {"type": "tag", "tag": "python:3.12-slim-trixie"}},
         },
-        sandbox={"create": {"image": {"type": "tag", "tag": "python:3.12-slim-trixie"}}},
     )
 
     async for output in agent.run("Create a bar chart comparing the populations of European countries and save it to /artifacts/population.png."):
@@ -191,9 +190,8 @@ async function main() {
     {
       model: 'anthropic/claude-haiku-5-5',
       instruction: 'Write what you are asked for into /artifacts.',
-      use_sandbox: true,
+      sandbox: { image: { type: 'tag', tag: 'python:3.12-slim-trixie' } },
     },
-    { sandbox: { create: { image: { type: 'tag', tag: 'python:3.12-slim-trixie' } } } },
   )
 
   for await (const { message } of agent.run('Create a bar chart comparing the populations of European countries and save it to /artifacts/population.png.')) {
@@ -217,7 +215,7 @@ main()
 ```rust ins={7,11-16,35-37} mark={3,18-22,24}
 use ailoy::{
     Agent,
-    agent::{AgentSpec, SessionSandbox, default_provider},
+    agent::{AgentSpec, default_provider},
     message::{Message, Part, Role},
 };
 use futures::StreamExt as _;
@@ -234,9 +232,8 @@ async fn main() -> anyhow::Result<()> {
     // For openai, use "openai/gpt-6-luna"
     let spec = AgentSpec::new("anthropic/claude-haiku-5-5")
         .instruction("Write what you are asked for into /artifacts.")
-        .sandbox();
-    let sandbox = SessionSandbox::Create(SandboxCreateArgs::new("python:3.12-slim-trixie"));
-    let agent = Agent::from_spec(spec, Vec::new(), Some(sandbox)).await?;
+        .sandbox(SandboxCreateArgs::new("python:3.12-slim-trixie"));
+    let agent = Agent::from_spec(spec, Vec::new()).await?;
 
     let query = Message::new(Role::User).with_contents([Part::text("Create a bar chart comparing the populations of European countries and save it to /artifacts/population.png.")]);
     let mut stream = std::pin::pin!(agent.run(&query));
@@ -260,7 +257,7 @@ async fn main() -> anyhow::Result<()> {
 </TabItem>
 </Tabs>
 
-The image has no matplotlib, so the agent installs it with the shell that `use_sandbox` gives it, along with file tools ([Tools](/docs/guides/tools/)).
+The image has no matplotlib, so the agent installs it with the shell that its `sandbox` gives it, along with file tools ([Tools](/docs/guides/tools/)).
 
 </div>
 

@@ -15,7 +15,7 @@ In Python and Node.js a spec is a plain dict or object in its JSON form; in Rust
 | --- | --- | --- | --- |
 | `model` | `AgentSpec::new(model)` | The model, by name. | [Model providers](/docs/guides/model-providers/) |
 | `instruction` | `instruction(text)` | The system message's text. | [Below](#instruction) |
-| `use_sandbox` | `sandbox()` | A sandbox to work in, and a shell and file tools there. | [Giving an agent a sandbox](/docs/guides/sandbox/) |
+| `sandbox` | `sandbox(args)` | The sandbox each session works in, and a shell and file tools there. | [Giving an agent a sandbox](/docs/guides/sandbox/) |
 | `tools` | `tool(name)`, `tools(names)` | Tools by name: your own functions, or a registered MCP server's. | [Tools](/docs/guides/tools/#your-own-functions), [Using MCP](/docs/guides/using-mcp/) |
 | `tools`: `web_search`, `web_fetch` | `web_search_tool()`, `web_fetch_tool()` | Searching the web and reading a page, from your program. | [Tools](/docs/guides/tools/#the-web) |
 | `use_browser` | `browser()` | The browser in its sandbox, which it drives with the `browser` tools. | [Using a browser](/docs/guides/using-browser/) |
@@ -23,7 +23,7 @@ In Python and Node.js a spec is a plain dict or object in its JSON form; in Rust
 | `truncation` | `truncation(...)` | Old tool results and images cut once a run's input grows past a limit. | [Truncation](/docs/guides/truncation/) |
 | `model_options` | `thinking_effort(effort)`, `output_schema(schema)` | How much the model thinks, and a JSON schema its answers must match. | [Model providers](/docs/guides/model-providers/#model-options) |
 
-Beside the spec, `from_spec` takes the history to continue ([Running an agent](/docs/guides/running/#many-turns)) and what to make the sandbox of.
+Beside the spec, `from_spec` takes the history to continue ([Running an agent](/docs/guides/running/#many-turns)).
 
 ## Instruction
 
@@ -31,7 +31,7 @@ Beside the spec, `from_spec` takes the history to continue ([Running an agent](/
 
 ## Making an agent
 
-A spec is plain JSON, which you can store and make an agent of again. The rest, the history and the sandbox, is given beside it:
+A spec is plain JSON, which you can store and make an agent of again, sandbox and all. The history is given beside it:
 
 <Tabs syncKey="lang">
 
@@ -46,13 +46,9 @@ ailoy.set_virtx(client)
 spec = {
     "model": "anthropic/claude-haiku-5-5",
     "instruction": "Answer in one sentence.",
-    "use_sandbox": True,
+    "sandbox": {"image": {"type": "tag", "tag": "python:3.12-slim-trixie"}},
 }
-agent = await Agent.from_spec(
-    spec,
-    history=saved_messages,
-    sandbox={"create": {"image": {"type": "tag", "tag": "python:3.12-slim-trixie"}}},
-)
+agent = await Agent.from_spec(spec, history=saved_messages)
 ```
 
 
@@ -67,12 +63,9 @@ setVirtx(client)
 const spec = {
   model: 'anthropic/claude-haiku-5-5',
   instruction: 'Answer in one sentence.',
-  use_sandbox: true,
+  sandbox: { image: { type: 'tag', tag: 'python:3.12-slim-trixie' } },
 }
-const agent = await Agent.fromSpec(spec, {
-  history: savedMessages,
-  sandbox: { create: { image: { type: 'tag', tag: 'python:3.12-slim-trixie' } } },
-})
+const agent = await Agent.fromSpec(spec, { history: savedMessages })
 ```
 
 
@@ -82,27 +75,25 @@ const agent = await Agent.fromSpec(spec, {
 ```rust
 use ailoy::{
     Agent,
-    agent::{AgentSpec, SessionSandbox, default_provider},
+    agent::{AgentSpec, default_provider},
 };
 use serde_json::json;
-use virtx::SandboxCreateArgs;
 
 default_provider().write().unwrap().virtx = Some(client.clone());
 
 let spec: AgentSpec = serde_json::from_value(json!({
     "model": "anthropic/claude-haiku-5-5",
     "instruction": "Answer in one sentence.",
-    "use_sandbox": true,
+    "sandbox": {"image": {"type": "tag", "tag": "python:3.12-slim-trixie"}},
 }))?;
-let sandbox = SessionSandbox::Create(SandboxCreateArgs::new("python:3.12-slim-trixie"));
-let agent = Agent::from_spec(spec, saved_messages, Some(sandbox)).await?;
+let agent = Agent::from_spec(spec, saved_messages).await?;
 ```
 
 
 </TabItem>
 </Tabs>
 
-A spec says whether the agent works in a sandbox (`use_sandbox`) and drives the browser in it (`use_browser`). `from_spec` is given what to make a sandbox of exactly when `use_sandbox` is set, or it fails; with `use_browser`, the sandbox has to be made with the `browser` abin, or the agent's first turn fails. A sandbox brings the shell and file tools without the spec listing them, and a browser the `browser` and `browser_screenshot` tools. A tool the spec names itself, such as its own `shell`, is used in place of the sandbox's.
+A spec says what sandbox the agent works in (`sandbox`, virtx's sandbox args) and whether it drives the browser there (`use_browser`). With `use_browser`, the sandbox has to be made with the `browser` abin, or the agent's first turn fails. A sandbox brings the shell and file tools without the spec listing them, and a browser the `browser` and `browser_screenshot` tools. A tool the spec names itself, such as its own `shell`, is used in place of the sandbox's.
 
 The sandbox is made on the virtx server of the client given to `set_virtx` (`setVirtx` in Node.js, the default provider's `virtx` in Rust); [Giving an agent a sandbox](/docs/guides/sandbox/) covers what it can be made of.
 

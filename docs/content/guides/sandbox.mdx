@@ -15,7 +15,7 @@ This page covers what an agent needs from a sandbox. [virtx's docs](https://virt
 
 ## Making an agent's sandbox
 
-`set_virtx(client)` (`setVirtx` in Node.js; the default provider's `virtx` in Rust) gives Ailoy the virtx client it makes sandboxes with. A spec with `use_sandbox` then works in a sandbox made as `from_spec`'s `sandbox` says, and gets a shell and file tools that run there; [Tools](/docs/guides/tools/#a-shell-and-files) lists them. Here an image with matplotlib is built on the server, an agent's sandbox is made from it, and the agent's chart is read out of the sandbox before the agent closes:
+`set_virtx(client)` (`setVirtx` in Node.js; the default provider's `virtx` in Rust) gives Ailoy the virtx client it makes sandboxes with. A spec with a `sandbox`, virtx's sandbox args, then works in a sandbox made of it, and gets a shell and file tools that run there; [Tools](/docs/guides/tools/#a-shell-and-files) lists them. Here an image with matplotlib is built on the server, an agent's sandbox is made from it, and the agent's chart is read out of the sandbox before the agent closes:
 
 <Tabs syncKey="lang">
 
@@ -42,9 +42,8 @@ async def main() -> None:
         {
             "model": "anthropic/claude-haiku-5-5",
             "instruction": "Write what you are asked for into /artifacts.",
-            "use_sandbox": True,
+            "sandbox": {"image": {"type": "tag", "tag": "plot:latest"}},
         },
-        sandbox={"create": {"image": {"type": "tag", "tag": "plot:latest"}}},
     )
     async for _ in agent.run("Plot y = x^2 for x from -5 to 5 into /artifacts/square.png."):
         pass
@@ -78,9 +77,8 @@ async function main() {
     {
       model: 'anthropic/claude-haiku-5-5',
       instruction: 'Write what you are asked for into /artifacts.',
-      use_sandbox: true,
+      sandbox: { image: { type: 'tag', tag: 'plot:latest' } },
     },
-    { sandbox: { create: { image: { type: 'tag', tag: 'plot:latest' } } } },
   )
   for await (const _ of agent.run('Plot y = x^2 for x from -5 to 5 into /artifacts/square.png.'));
 
@@ -100,7 +98,7 @@ main()
 ```rust
 use ailoy::{
     Agent,
-    agent::{AgentSpec, SessionSandbox, default_provider},
+    agent::{AgentSpec, default_provider},
     message::{Message, Part, Role},
 };
 use futures::StreamExt as _;
@@ -117,9 +115,8 @@ async fn main() -> anyhow::Result<()> {
 
     let spec = AgentSpec::new("anthropic/claude-haiku-5-5")
         .instruction("Write what you are asked for into /artifacts.")
-        .sandbox();
-    let sandbox = SessionSandbox::Create(SandboxCreateArgs::new("plot:latest"));
-    let agent = Agent::from_spec(spec, Vec::new(), Some(sandbox)).await?;
+        .sandbox(SandboxCreateArgs::new("plot:latest"));
+    let agent = Agent::from_spec(spec, Vec::new()).await?;
     let query = Message::new(Role::User)
         .with_contents([Part::text("Plot y = x^2 for x from -5 to 5 into /artifacts/square.png.")]);
     let mut stream = std::pin::pin!(agent.run(&query));
@@ -144,14 +141,20 @@ The sandbox is the agent's:
 - Your client reaches it by the agent's `sandbox_id` (`sandboxId` in Node.js). Your own calls on the sandbox and the agent's tool calls run side by side, and the agent's tool calls in one step run at the same time.
 - A sandbox virtx refuses to make fails `from_spec` with virtx's status and message. A failed call of your own to the sandbox reaches you as virtx's `VirtxError`.
 
-An agent without a sandbox still runs, with the tools that need none: your own functions, `web_search`, `web_fetch` and MCP servers. It has no shell or file tools, and it cannot have [skills](/docs/guides/skills/), which it reads from the sandbox. Its spec leaves `use_sandbox` out, and `from_spec` is given no sandbox.
+An agent without a sandbox still runs, with the tools that need none: your own functions, `web_search`, `web_fetch` and MCP servers. It has no shell or file tools, and it cannot have [skills](/docs/guides/skills/), which it reads from the sandbox. Its spec leaves `sandbox` out.
 
-### Of a package
+### A volume for each user
 
-`sandbox` takes one of two things:
+A volume the spec names is made, empty, when virtx does not have it yet. `{user}` in a volume's name is replaced by the session's user, so each user of an agent on a server gets a volume of their own that outlives their sessions:
 
-- `{"create": args}` (`SessionSandbox::Create` in Rust): virtx's sandbox args, the image and the [options below](#sandbox-options).
-- `{"package": id}` (`SessionSandbox::Package` in Rust): a virtx package, which keeps the args under a name on the server, beside who may make a sandbox of it and how many at once. virtx counts each sandbox made of it under the package.
+```json
+"sandbox": {
+  "image": {"type": "tag", "tag": "python:3.12-slim-trixie"},
+  "volumes": [{"volume": "home-{user}", "path": "/home/user"}]
+}
+```
+
+The user is given as the session starts (`user` in a session's args on a server). An agent made with `from_spec` has no user, so a spec with `{user}` in a volume's name fails there.
 
 ## What lives where
 
@@ -194,11 +197,11 @@ virtx's [Reading and writing files](https://virtx.sh/docs/guides/reading-writing
 An agent's work is in two places: its history, and its sandbox's files. To carry on where a run stopped:
 
 - Make an agent with the same history (`from_spec`'s `history`).
-- Its sandbox is a new one, so put what a later run starts from on a volume, and mount the same volume in the new sandbox.
+- Its sandbox is a new one, so put what a later run starts from on a volume the spec mounts.
 
 ## Sandbox options
 
-`{"create": args}` takes virtx's sandbox args in their JSON form, the image as `{"type": "tag", "tag": "..."}` and these options, among others, with the same snake_case keys in Python and Node.js. Rust sets them on `SandboxCreateArgs`. What each means for an agent:
+`sandbox` takes virtx's sandbox args in their JSON form, the image as `{"type": "tag", "tag": "..."}` and these options, among others, with the same snake_case keys in Python and Node.js. Rust sets them on `SandboxCreateArgs`. What each means for an agent:
 
 | Option | For the agent | virtx docs |
 | --- | --- | --- |
@@ -220,8 +223,8 @@ virtx's errors carry a `source` (`server`, `job`, `transport` or `client`) and, 
 | `` `<command>` exited with <code> `` from `build_image(...).complete()` | A step of the recipe failed. The job's log, printed above it by step (`STEP 1/2: …`), shows the command's output. |
 | `<image>: not found, or private and pulled without credentials` | The image name is wrong, or the image is private. |
 | `no image here is tagged <tag>: pull it first` (status `404`) | Pull or build the image before making an agent whose sandbox boots it. |
-| `this server has no virtx to make a sandbox on` (status `422`) | Give Ailoy a virtx client with `set_virtx` before making an agent with a sandbox. |
-| `the spec uses a sandbox, and none is given`, or `a sandbox is given, and the spec uses none` (status `422`) | Give `from_spec` a `sandbox` exactly when the spec sets `use_sandbox`. |
+| `this server has no virtx to make or reach a sandbox on` (status `422`) | Give Ailoy a virtx client with `set_virtx` before making an agent with a sandbox. |
+| `the spec's sandbox mounts a volume of its user, and the session has none` (status `422`) | Start the session with a `user`, or take `{user}` out of the volume's name. |
 | `status` `400`, such as `abins: this server has no program called …` | An option is out of range or unknown. The message names it. |
 | `status` `409` | The name is taken, the volume is in use, or the sandbox's VM has exited. |
 | `this server was built without a GPU` (status `422`) | This server can't give a GPU. Use a release build of virtx's server. |

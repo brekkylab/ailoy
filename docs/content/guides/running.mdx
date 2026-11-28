@@ -103,7 +103,7 @@ const agent = await Agent.fromSpec({ model: 'anthropic/claude-haiku-5-5' }, { hi
 
 ```rust
 let spec = AgentSpec::new("anthropic/claude-haiku-5-5");
-let agent = Agent::from_spec(spec, saved_messages, None).await?;
+let agent = Agent::from_spec(spec, saved_messages).await?;
 ```
 
 

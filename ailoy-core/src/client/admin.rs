@@ -95,10 +95,10 @@ impl Client {
         self.inner.delete(&path).await
     }
 
-    /// Start a session of the agent `agent`, as `args` describes it, its sandbox made on the
-    /// server's virtx. The answer is its state, whose id, made by the server, the session is
-    /// known by. Refused when the spec uses a sandbox and `args` makes none, or the other way
-    /// round; and as virtx refuses making it.
+    /// Start a session of the agent `agent`, as `args` describes it, with the sandbox the spec
+    /// names made on the server's virtx. The answer is its state, whose id, made by the server,
+    /// the session is known by. Refused when the spec's sandbox mounts a volume of its user and
+    /// `args` names none, and as virtx refuses making it.
     pub async fn create_session(
         &self,
         agent: impl AsRef<str>,

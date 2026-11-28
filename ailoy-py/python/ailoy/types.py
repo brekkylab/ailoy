@@ -147,25 +147,14 @@ class AgentSpec(TypedDict):
     tools: NotRequired[list[str]]
     model_options: NotRequired[LangModelOptions]
     skills: NotRequired[list[str]]
-    use_sandbox: NotRequired[bool]
+    sandbox: NotRequired[dict[str, Any]]
+    """The sandbox each session works in, as virtx's ``POST /sandboxes/`` takes it:
+    ``{"image": {"type": "tag", "tag": "python:3.12-slim"}, "memory_mib": 1024, ...}``.
+    ``{user}`` in a volume's name is the session's user."""
     use_browser: NotRequired[bool]
     truncation: NotRequired[TruncationPolicy]
 
 
-class PackageSandbox(TypedDict):
-    """A sandbox made of the virtx package of this id."""
-
-    package: str
-
-
-class CreateSandbox(TypedDict):
-    """A sandbox made with these args, in the JSON form virtx's ``POST /sandboxes/`` takes:
-    ``{"image": {"type": "tag", "tag": "python:3.12-slim"}, "memory_mib": 1024, ...}``."""
-
-    create: dict[str, Any]
-
-
-SessionSandbox = Union[PackageSandbox, CreateSandbox]
 
 
 Backend = Literal["cli", "api", "bedrock", "openrouter", "self-hosted"]
@@ -188,9 +177,6 @@ WebSearchProvider = Literal["web", "brave", "tavily", "exa", "naver"]
 __all__ = [
     "AgentSpec",
     "Backend",
-    "CreateSandbox",
-    "PackageSandbox",
-    "SessionSandbox",
     "EmbeddedImage",
     "FinishReason",
     "FunctionPart",

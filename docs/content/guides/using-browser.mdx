@@ -5,7 +5,7 @@ description: "Let an agent drive the Chromium in its sandbox."
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
 
-An agent's browser is in its [sandbox](/docs/guides/sandbox/): virtx's `browser` abin, a headless Chromium driven by [agent-browser](https://github.com/vercel-labs/agent-browser). Set `use_browser` in the spec beside `use_sandbox`, and have the sandbox made with that abin; the agent gets the `browser` and `browser_screenshot` tools. The sandbox needs a network for pages outside it, and 2 GiB or more of memory, since Chromium takes a few hundred megabytes.
+An agent's browser is in its [sandbox](/docs/guides/sandbox/): virtx's `browser` abin, a headless Chromium driven by [agent-browser](https://github.com/vercel-labs/agent-browser). Set `use_browser` in the spec beside its `sandbox`, and put that abin in the sandbox's `abins`; the agent gets the `browser` and `browser_screenshot` tools. The sandbox needs a network for pages outside it, and 2 GiB or more of memory, since Chromium takes a few hundred megabytes.
 
 <Tabs syncKey="lang">
 
@@ -27,16 +27,13 @@ async def main() -> None:
     agent = await Agent.from_spec(
         {
             "model": "anthropic/claude-sonnet-5-5",
-            "use_sandbox": True,
-            "use_browser": True,
-        },
-        sandbox={
-            "create": {
+            "sandbox": {
                 "image": {"type": "tag", "tag": "python:3.12-slim-trixie"},
                 "network": True,
                 "memory_mib": 2048,
                 "abins": ["browser"],
-            }
+            },
+            "use_browser": True,
         },
     )
     async for output in agent.run("Open https://example.com and tell me its title."):
@@ -66,18 +63,13 @@ async function main() {
   const agent = await Agent.fromSpec(
     {
       model: 'anthropic/claude-sonnet-5-5',
-      use_sandbox: true,
-      use_browser: true,
-    },
-    {
       sandbox: {
-        create: {
-          image: { type: 'tag', tag: 'python:3.12-slim-trixie' },
-          network: true,
-          memory_mib: 2048,
-          abins: ['browser'],
-        },
+        image: { type: 'tag', tag: 'python:3.12-slim-trixie' },
+        network: true,
+        memory_mib: 2048,
+        abins: ['browser'],
       },
+      use_browser: true,
     },
   )
   try {
@@ -101,7 +93,7 @@ main()
 ```rust
 use ailoy::{
     Agent,
-    agent::{AgentSpec, SessionSandbox, default_provider},
+    agent::{AgentSpec, default_provider},
     message::{Message, Part, Role},
 };
 use futures::StreamExt as _;
@@ -113,14 +105,12 @@ async fn main() -> anyhow::Result<()> {
     client.pull_image("python:3.12-slim-trixie", None).complete(false).await?;
     default_provider().write().unwrap().virtx = Some(client.clone());
 
-    let spec = AgentSpec::new("anthropic/claude-sonnet-5-5").sandbox().browser();
-    let sandbox = SessionSandbox::Create(
-        SandboxCreateArgs::new("python:3.12-slim-trixie")
-            .network(true)
-            .memory_mib(2048)
-            .abin("browser"),
-    );
-    let agent = Agent::from_spec(spec, Vec::new(), Some(sandbox)).await?;
+    let sandbox = SandboxCreateArgs::new("python:3.12-slim-trixie")
+        .network(true)
+        .memory_mib(2048)
+        .abin("browser");
+    let spec = AgentSpec::new("anthropic/claude-sonnet-5-5").sandbox(sandbox).browser();
+    let agent = Agent::from_spec(spec, Vec::new()).await?;
 
     let query = Message::new(Role::User)
         .with_contents([Part::text("Open https://example.com and tell me its title.")]);
@@ -143,7 +133,7 @@ async fn main() -> anyhow::Result<()> {
 </TabItem>
 </Tabs>
 
-Making the agent fails when its spec has `use_browser` without `use_sandbox`, or its sandbox is made without the `browser` abin. In Rust, `AgentSpec`'s `sandbox()` and `browser()` set the two. Closing the agent removes its sandbox, and the browser with it.
+Making the agent fails when its spec has `use_browser` without a `sandbox`, or its sandbox is made without the `browser` abin. In Rust, `AgentSpec`'s `sandbox(args)` and `browser()` set the two. Closing the agent removes its sandbox, and the browser with it.
 
 ## The tools
 

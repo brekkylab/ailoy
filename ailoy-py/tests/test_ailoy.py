@@ -114,9 +114,10 @@ def test_set_virtx_takes_only_a_virtx_client():
         ailoy.set_virtx(object())
 
 
-async def test_an_agent_using_a_sandbox_needs_one_made():
-    with pytest.raises(AiloyError, match="uses a sandbox"):
-        await Agent.from_spec({"model": MODEL, "use_sandbox": True})
+async def test_an_agent_using_a_sandbox_needs_a_virtx_client():
+    sandbox = {"image": {"type": "tag", "tag": "python:3.12-slim"}}
+    with pytest.raises(AiloyError, match="no virtx"):
+        await Agent.from_spec({"model": MODEL, "sandbox": sandbox})
 
 
 def test_register_tool_hands_back_its_name():
@@ -457,8 +458,8 @@ async def test_the_agent_works_in_a_sandbox_made_for_it_until_it_closes():
         ailoy.set_virtx(client)
         try:
             image = {"type": "tag", "tag": "python:3.12-slim"}
-            made = {"create": {"image": image, "network": False, "memory_mib": 1024}}
-            agent = await Agent.from_spec({"model": MODEL, "use_sandbox": True}, sandbox=made)
+            sandbox = {"image": image, "network": False, "memory_mib": 1024}
+            agent = await Agent.from_spec({"model": MODEL, "sandbox": sandbox})
             outputs = await run(agent, 'shell {"cmd": "echo made > /root/out.txt"}')
             assert outputs[1]["message"]["role"] == "tool"
 

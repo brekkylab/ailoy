@@ -59,7 +59,7 @@ let spec = AgentSpec::new("anthropic/claude-haiku-5-5")
         preserve_recent_turns: 2,
         ..Default::default()
     });
-let agent = Agent::from_spec(spec, Vec::new(), None).await?;
+let agent = Agent::from_spec(spec, Vec::new()).await?;
 ```
 
 

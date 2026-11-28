@@ -29,9 +29,10 @@ test('the sandboxes are made only with a virtx client', () => {
   assert.throws(() => ailoy.setVirtx({}), { code: 'INVALID_ARG' })
 })
 
-test('an agent using a sandbox needs one made', async () => {
-  await assert.rejects(Agent.fromSpec({ model: 'anthropic/claude-sonnet-5-5', use_sandbox: true }), {
-    message: /uses a sandbox/,
+test('an agent using a sandbox needs a virtx client', async () => {
+  const sandbox = { image: { type: 'tag', tag: 'python:3.12-slim' } }
+  await assert.rejects(Agent.fromSpec({ model: 'anthropic/claude-sonnet-5-5', sandbox }), {
+    message: /no virtx/,
   })
 })
 
@@ -451,8 +452,8 @@ test('an agent runs its console tools in a sandbox made for it, until it closes'
 
   serve('fake-shell', server)
   const image = { type: 'tag', tag: 'python:3.12-slim' }
-  const sandbox = { create: { image, network: false, memory_mib: 1024 } }
-  const agent = await Agent.fromSpec({ model: 'fake-shell/model', use_sandbox: true }, { sandbox })
+  const sandbox = { image, network: false, memory_mib: 1024 }
+  const agent = await Agent.fromSpec({ model: 'fake-shell/model', sandbox })
   const outputs = []
   for await (const output of agent.run('write it')) outputs.push(output)
   assert.equal(outputs[1].message.role, 'tool')

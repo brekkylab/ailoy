@@ -10,7 +10,7 @@
 pub use ailoy_core::Error;
 use ailoy_core::{
     Client,
-    agent::{AgentPutArgs, AgentSpec, SessionCreateArgs, SessionSandbox},
+    agent::{AgentPutArgs, AgentSpec, SessionCreateArgs},
     message::{Message, MessageDeltaOutput, MessageOutput, into_messages},
 };
 pub use ailoy_runner::{agent, console, datatype, message, model, to_value, tool, tool_func};
@@ -29,22 +29,17 @@ pub struct Agent {
 }
 
 impl Agent {
-    /// An agent of `spec`, whose session starts with `history` and works in a sandbox made as
-    /// `sandbox` says, on the provider's virtx: given exactly when the spec uses one. Refused
-    /// when the spec names a model or a tool nothing provides, and as virtx refuses making the
-    /// sandbox. Must be called inside a tokio runtime.
-    pub async fn from_spec(
-        spec: AgentSpec,
-        history: Vec<Message>,
-        sandbox: Option<SessionSandbox>,
-    ) -> Result<Self, Error> {
+    /// An agent of `spec`, whose session starts with `history` and works in the sandbox the
+    /// spec names, made on the provider's virtx. Refused when the spec names a model or a tool
+    /// nothing provides, or a volume of its user, which this agent has none of; and as virtx
+    /// refuses making the sandbox. Must be called inside a tokio runtime.
+    pub async fn from_spec(spec: AgentSpec, history: Vec<Message>) -> Result<Self, Error> {
         let provider = agent::default_provider().clone();
         let client = Client::embed(ailoy_runner::admin_router(provider));
 
         let name = uuid::Uuid::new_v4().to_string();
         client.put_agent(&name, &AgentPutArgs::new(spec)).await?;
-        let mut args = SessionCreateArgs::new().history(history);
-        args.sandbox = sandbox;
+        let args = SessionCreateArgs::new().history(history);
         let session = match client.create_session(&name, &args).await {
             Ok(session) => session,
             Err(e) => {
@@ -147,7 +142,7 @@ mod tests {
             },
         );
         let spec = AgentSpec::new("facade-parrot/x").instruction("Be brief.");
-        let agent = Agent::from_spec(spec, Vec::new(), None).await.unwrap();
+        let agent = Agent::from_spec(spec, Vec::new()).await.unwrap();
 
         let ping = Message::new(Role::User).with_contents([Part::text("ping")]);
         let messages: Vec<_> = agent.run(&ping).collect().await;
@@ -170,21 +165,8 @@ mod tests {
     #[tokio::test]
     async fn test_an_agent_of_a_model_nothing_makes_is_refused() {
         let spec = AgentSpec::new("nobody/x");
-        let error = Agent::from_spec(spec, Vec::new(), None)
-            .await
-            .err()
-            .unwrap();
+        let error = Agent::from_spec(spec, Vec::new()).await.err().unwrap();
         assert_eq!(error.code(), Some("unknown_model"));
-    }
-
-    #[tokio::test]
-    async fn test_an_agent_using_a_sandbox_is_refused_one_not_given() {
-        let spec = AgentSpec::new("anthropic").sandbox();
-        let error = Agent::from_spec(spec, Vec::new(), None)
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(error.code(), Some("unusable"));
     }
 
     /// The sandbox is made for the agent on the provider's virtx, and goes with it.
@@ -204,11 +186,10 @@ mod tests {
             );
         }
 
-        let spec = AgentSpec::new("sandboxed-parrot/x").sandbox();
         let mut made = virtx::SandboxCreateArgs::new(IMAGE);
         made.memory_mib = Some(1024);
-        let sandbox = Some(SessionSandbox::Create(made));
-        let agent = Agent::from_spec(spec, Vec::new(), sandbox).await.unwrap();
+        let spec = AgentSpec::new("sandboxed-parrot/x").sandbox(made);
+        let agent = Agent::from_spec(spec, Vec::new()).await.unwrap();
         let id = agent.sandbox_id().unwrap().to_owned();
         assert!(virtx.get_sandbox(&id).await.is_ok());
 

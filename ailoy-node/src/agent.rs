@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use ailoy::{
     Agent,
-    agent::{AgentSpec, SessionSandbox},
+    agent::AgentSpec,
     message::{Message, MessageDeltaOutput, MessageOutput},
 };
 use futures::{StreamExt as _, stream::BoxStream};
@@ -142,9 +142,9 @@ fn turn(agent: Held, query: Message, mode: Mode) -> BoxStream<'static, Result<It
 #[napi]
 impl JsAgent {
     /// An agent from a spec, the object an `AgentSpec` serializes to, with the history it
-    /// starts with and what its sandbox is made of, `{ package: id }` or `{ create: args }`.
+    /// starts with.
     #[napi(
-        ts_args_type = "spec: AgentSpec, options?: { history?: Array<Message>; sandbox?: SessionSandbox }",
+        ts_args_type = "spec: AgentSpec, options?: { history?: Array<Message> }",
         ts_return_type = "Promise<Agent>"
     )]
     pub fn from_spec<'env>(
@@ -155,23 +155,17 @@ impl JsAgent {
         let prepared = (|| -> Result<_> {
             let spec: AgentSpec = from_js(env, spec, "an agent spec")?;
             let mut history = Vec::new();
-            let mut sandbox = None;
             if let Some(options) = options {
                 let get = |e: napi::Error| invalid(e.reason);
                 if let Some(given) = options.get::<Unknown>("history").map_err(get)? {
                     history = from_js::<Vec<Message>>(env, given, "a list of messages")?;
                 }
-                if let Some(given) = options.get::<Unknown>("sandbox").map_err(get)? {
-                    sandbox = Some(from_js::<SessionSandbox>(env, given, "a sandbox to make")?);
-                }
             }
-            Ok((spec, history, sandbox))
+            Ok((spec, history))
         })();
-        let (spec, history, sandbox) = prepared.map_err(|e| thrown(env, e))?;
+        let (spec, history) = prepared.map_err(|e| thrown(env, e))?;
         promise(env, async move {
-            let agent = Agent::from_spec(spec, history, sandbox)
-                .await
-                .map_err(failed)?;
+            let agent = Agent::from_spec(spec, history).await.map_err(failed)?;
             Ok(JsAgent::new(agent))
         })
     }

@@ -93,9 +93,8 @@ async def main() -> None:
             # For openai, use "openai/gpt-6-luna"
             "model": "anthropic/claude-haiku-5-5",
             "instruction": "Write what you are asked for into /artifacts.",
-            "use_sandbox": True,
+            "sandbox": {"image": {"type": "tag", "tag": "python:3.12-slim-trixie"}},
         },
-        sandbox={"create": {"image": {"type": "tag", "tag": "python:3.12-slim-trixie"}}},
     )
 
     async for output in agent.run("Create a bar chart comparing the populations of European countries and save it to /artifacts/population.png."):
@@ -138,9 +137,8 @@ async function main() {
       // For openai, use "openai/gpt-6-luna"
       model: 'anthropic/claude-haiku-5-5',
       instruction: 'Write what you are asked for into /artifacts.',
-      use_sandbox: true,
+      sandbox: { image: { type: 'tag', tag: 'python:3.12-slim-trixie' } },
     },
-    { sandbox: { create: { image: { type: 'tag', tag: 'python:3.12-slim-trixie' } } } },
   )
 
   for await (const { message } of agent.run('Create a bar chart comparing the populations of European countries and save it to /artifacts/population.png.')) {
@@ -177,7 +175,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```rust
 use ailoy::{
     Agent,
-    agent::{AgentSpec, SessionSandbox, default_provider},
+    agent::{AgentSpec, default_provider},
     message::{Message, Part, Role},
 };
 use futures::StreamExt as _;
@@ -194,9 +192,8 @@ async fn main() -> anyhow::Result<()> {
     // For openai, use "openai/gpt-6-luna"
     let spec = AgentSpec::new("anthropic/claude-haiku-5-5")
         .instruction("Write what you are asked for into /artifacts.")
-        .sandbox();
-    let sandbox = SessionSandbox::Create(SandboxCreateArgs::new("python:3.12-slim-trixie"));
-    let agent = Agent::from_spec(spec, Vec::new(), Some(sandbox)).await?;
+        .sandbox(SandboxCreateArgs::new("python:3.12-slim-trixie"));
+    let agent = Agent::from_spec(spec, Vec::new()).await?;
 
     let query = Message::new(Role::User).with_contents([Part::text("Create a bar chart comparing the populations of European countries and save it to /artifacts/population.png.")]);
     let mut stream = std::pin::pin!(agent.run(&query));
@@ -275,7 +272,7 @@ Ailoy gives the agent **a computer of its own**.
 Agent stacks are often put together from separate pieces: a library that runs the loop around the model, a hosted service that provides the sandbox, and glue code between the two. Ailoy keeps the loop and the sandbox in one SDK:
 
 - The **Ailoy SDK** runs the agent loop on your host. It sends the prompt to the model, runs the tool calls the model asks for, feeds the results back, and decides when the agent is done.
-- **[virtx](https://github.com/brekkylab/virtx)** gives each agent a Linux VM of its own, built on krun, with no separate VM daemon to install. Ailoy makes the VM as the agent starts, of the image or virtx package you name, and removes it as the agent closes. The VM is the agent's sandbox: its commands and file tools run inside it, and files go in and out of it through virtx, never through your machine's own folders.
+- **[virtx](https://github.com/brekkylab/virtx)** gives each agent a Linux VM of its own, built on krun, with no separate VM daemon to install. Ailoy makes the VM as the agent starts, of the image and volumes its spec names, and removes it as the agent closes. The VM is the agent's sandbox: its commands and file tools run inside it, and files go in and out of it through virtx, never through your machine's own folders.
 
 That lets you build agents that do more than call predefined tools. Inside its VM an agent can install and use software, write its own scripts and work in a general-purpose computing environment. The VM supports the GPU too, so an agent can run ML models, or even games, in there.
 

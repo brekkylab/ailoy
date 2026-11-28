@@ -7,7 +7,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::agent::{AgentPutArgs, AgentState};
 
-/// A session as it is kept: its state, and what reaches it and its sandbox.
+/// A session as it is kept: its state, and what reaches it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionRecord {
     pub state: AgentState,
@@ -16,12 +16,6 @@ pub struct SessionRecord {
     /// itself is kept nowhere, so what is kept reaches no session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant_hash: Option<String>,
-
-    /// The token that reaches the session's sandbox on virtx, for one made with an app's own
-    /// credentials: its sandbox is reached again with it, where the server's own client
-    /// reaches it not.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sandbox_grant: Option<String>,
 }
 
 impl SessionRecord {
@@ -29,7 +23,6 @@ impl SessionRecord {
         SessionRecord {
             state,
             grant_hash: None,
-            sandbox_grant: None,
         }
     }
 

@@ -12,7 +12,6 @@ from .types import (
     Message,
     MessageDeltaOutput,
     MessageOutput,
-    SessionSandbox,
     ToolDesc,
     WebSearchProvider,
 )
@@ -34,12 +33,11 @@ class Agent:
         spec: AgentSpec,
         *,
         history: list[Message] | None = None,
-        sandbox: SessionSandbox | None = None,
     ) -> Agent:
-        """An agent of ``spec``, starting from ``history``. A spec with ``use_sandbox`` works in
-        a sandbox made as ``sandbox`` says with the client given to ``set_virtx``, which goes
-        with the agent; one with ``use_browser`` drives its ``browser`` abin, which the sandbox
-        has to be made with."""
+        """An agent of ``spec``, starting from ``history``. A spec with a ``sandbox`` works in
+        a sandbox made of it with the client given to ``set_virtx``, which goes with the agent;
+        one with ``use_browser`` drives its ``browser`` abin, which the sandbox has to be made
+        with."""
         ...
     @property
     def sandbox_id(self) -> str | None:

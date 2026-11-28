@@ -26,9 +26,8 @@ pub enum Refusal {
     /// A spec's model, of this org, is to be called with the client's key, and its models are
     /// made with none.
     NoClientKey(String),
-    /// A sandbox is given to a session of an agent whose spec uses none, or none to one whose
-    /// spec does.
-    Sandbox(bool),
+    /// The spec's sandbox mounts a volume named by its user, and the session has none.
+    NoUser,
 }
 
 impl fmt::Display for Refusal {
@@ -42,8 +41,10 @@ impl fmt::Display for Refusal {
                 write!(f, "the models of '{org}' are not made with a client's key")
             }
             Refusal::Busy(id) => write!(f, "the session '{id}' has a turn running"),
-            Refusal::Sandbox(true) => write!(f, "the spec uses a sandbox, and none is given"),
-            Refusal::Sandbox(false) => write!(f, "a sandbox is given, and the spec uses none"),
+            Refusal::NoUser => write!(
+                f,
+                "the spec's sandbox mounts a volume of its user, and the session has none"
+            ),
         }
     }
 }
@@ -57,12 +58,9 @@ impl std::error::Error for Refusal {}
 pub struct AgentProvider {
     pub tools: ToolProvider,
     pub models: LangModelProvider,
-    /// A client of the virtx server, as one of its project's members, that makes the sandboxes
-    /// of the sessions the code managing this provider starts.
+    /// A client of the virtx server that makes the sandboxes of the sessions, and their
+    /// volumes.
     pub virtx: Option<virtx::Client>,
-    /// The base URL of the virtx server, where an app's session's sandbox is made with the
-    /// app's own credentials: none over stdio, which has no apps.
-    pub virtx_url: Option<String>,
     /// Where the agents and their sessions are kept: in memory, unless set.
     pub store: Arc<dyn AgentStore>,
     /// The sessions with a turn running, by id.
@@ -77,7 +75,6 @@ impl Default for AgentProvider {
             tools: ToolProvider::default(),
             models: LangModelProvider::default(),
             virtx: None,
-            virtx_url: None,
             store: Arc::new(MemoryStore::default()),
             running: HashSet::new(),
             sandboxes: HashMap::new(),

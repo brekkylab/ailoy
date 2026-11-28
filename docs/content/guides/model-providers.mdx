@@ -225,7 +225,7 @@ use ailoy::{Agent, agent::AgentSpec, model::ThinkingEffort, to_value};
 let spec = AgentSpec::new("openai/gpt-6-luna")
     .thinking_effort(ThinkingEffort::High)
     .output_schema(to_value!({"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]}));
-let agent = Agent::from_spec(spec, Vec::new(), None).await?;
+let agent = Agent::from_spec(spec, Vec::new()).await?;
 ```
 
 

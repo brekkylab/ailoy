@@ -84,7 +84,7 @@ impl AgentRuntime {
     /// caller's, where it is given. The agent neither makes nor removes a sandbox.
     ///
     /// The model is built from `spec.model` through the `models` of `provider`, and each of
-    /// `spec.tools` through its `tools`; [`AgentSpec::use_sandbox`] and
+    /// `spec.tools` through its `tools`; [`AgentSpec::sandbox`] and
     /// [`AgentSpec::use_browser`] bring their tools too. A sandbox has to be given exactly when
     /// the spec uses one, and for a browser, a sandbox with the `browser` abin. Unless
     /// `state.history` already has a [`Role::System`] message, one built from
@@ -105,7 +105,7 @@ impl AgentRuntime {
             .create(&spec.model, model_key)?;
         let model = model.await?;
 
-        match (spec.use_sandbox, &sandbox) {
+        match (spec.sandbox.is_some(), &sandbox) {
             (true, None) => bail!("the spec uses a sandbox, and none is given"),
             (false, Some(_)) => bail!("a sandbox is given, and the spec uses none"),
             _ => state.sandbox_id = sandbox.as_ref().map(|sandbox| sandbox.id().to_owned()),
@@ -123,7 +123,7 @@ impl AgentRuntime {
 
         // The spec's tools, then those its sandbox and browser bring that it does not name.
         let mut names: Vec<&str> = spec.tools.iter().map(String::as_str).collect();
-        if spec.use_sandbox {
+        if spec.sandbox.is_some() {
             names.extend(sandbox_tool_names(split_desc(&spec.model).0));
         }
         if spec.use_browser {
@@ -1180,7 +1180,7 @@ mod tests {
     #[tokio::test]
     async fn test_a_sandbox_is_worked_in() {
         let (_, spec) = scripted("test-agent-sandbox", []);
-        let spec = spec.sandbox();
+        let spec = spec.sandbox(virtx::SandboxCreateArgs::new("python:3.12-slim"));
         let sandbox = crate::test_sandbox().await;
         let agent = AgentRuntime::try_with_state(spec, AgentState::new(), Some(sandbox.clone()))
             .await
@@ -1207,7 +1207,8 @@ mod tests {
             .expect("making a sandbox with the index abin");
         let (_, spec) = scripted("test-agent-abins", []);
         let state = AgentState::new();
-        let agent = AgentRuntime::try_with_state(spec.sandbox(), state, Some(with_abin.clone()))
+        let spec = spec.sandbox(virtx::SandboxCreateArgs::new("python:3.12-slim"));
+        let agent = AgentRuntime::try_with_state(spec, state, Some(with_abin.clone()))
             .await
             .unwrap();
         with_abin.remove().await.ok();
@@ -1228,7 +1229,7 @@ mod tests {
         let name = "test-agent-uses";
         let (_, spec) = scripted(name, []);
         let mut uses_sandbox = spec.clone();
-        uses_sandbox.use_sandbox = true;
+        uses_sandbox.sandbox = Some(virtx::SandboxCreateArgs::new("python:3.12-slim"));
         let err = AgentRuntime::try_new(uses_sandbox).await.err().unwrap();
         assert!(err.to_string().contains("uses a sandbox"), "{err}");
         let sandbox = crate::test_sandbox().await;
@@ -1246,7 +1247,7 @@ mod tests {
         assert!(err.to_string().contains("uses a browser"), "{err}");
 
         let mut uses_both = uses_browser_spec;
-        uses_both.use_sandbox = true;
+        uses_both.sandbox = Some(virtx::SandboxCreateArgs::new("python:3.12-slim"));
         let state = AgentState::new();
         let err = AgentRuntime::try_with_state(uses_both, state, Some(sandbox))
             .await

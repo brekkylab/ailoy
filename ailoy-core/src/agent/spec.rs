@@ -2,15 +2,15 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    agent::Refusal,
     datatype::Value,
     model::{LangModelOptions, ModelKeyProvider, ThinkingEffort},
 };
 
-/// What makes an agent distinct: its model, instruction and tools.
+/// What makes an agent distinct: its model, instruction, tools and sandbox.
 ///
 /// It names what the agent uses and holds none of it: where the agent runs, the model is built
-/// from its desc and each tool from its name. The sandbox is the session's, made for it where it
-/// runs; the spec says whether the agent uses one, and the browser in it.
+/// from its desc, each tool from its name, and each session's sandbox from its args.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct AgentSpec {
     /// The model's desc, `<org>` or `<org>/<name>` (e.g. `"anthropic/claude-sonnet-5-5"`).
@@ -33,11 +33,15 @@ pub struct AgentSpec {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<String>,
 
-    /// Whether the agent works in a sandbox, which each of its sessions is then made with. It
-    /// brings a shell and file tools there, in the style of the model's org, but for any `tools`
-    /// names itself.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub use_sandbox: bool,
+    /// The sandbox each of the agent's sessions works in, made of these args as virtx's
+    /// `POST /sandboxes/` takes them; none, for an agent without one. It brings a shell and file
+    /// tools there, in the style of the model's org, but for any `tools` names itself.
+    ///
+    /// `{user}` in a volume's name is the session's user, so each user has a volume of their
+    /// own. A volume virtx does not have is made, empty, as a session is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<serde_json::Value>")]
+    pub sandbox: Option<virtx::SandboxCreateArgs>,
 
     /// Whether the agent drives the browser of its sandbox, virtx's `browser` abin, which the
     /// sandbox then has to have. It brings the `browser` and `browser_screenshot` tools.
@@ -57,7 +61,7 @@ impl AgentSpec {
             instruction: None,
             tools: Vec::new(),
             skills: Vec::new(),
-            use_sandbox: false,
+            sandbox: None,
             use_browser: false,
             truncation: TruncationPolicy::default(),
         }
@@ -97,11 +101,28 @@ impl AgentSpec {
         self
     }
 
-    /// Work in a sandbox, which each of the agent's sessions is then made with. See
-    /// [`use_sandbox`](Self::use_sandbox).
-    pub fn sandbox(mut self) -> Self {
-        self.use_sandbox = true;
+    /// Work in a sandbox made of `args`. See [`sandbox`](Self::sandbox).
+    pub fn sandbox(mut self, args: virtx::SandboxCreateArgs) -> Self {
+        self.sandbox = Some(args);
         self
+    }
+
+    /// The args of the sandbox a session of `user` works in, `{user}` in its volumes' names
+    /// replaced: refused where a volume's name has it and there is no user.
+    pub fn sandbox_of(
+        &self,
+        user: Option<&str>,
+    ) -> Result<Option<virtx::SandboxCreateArgs>, Refusal> {
+        let Some(mut args) = self.sandbox.clone() else {
+            return Ok(None);
+        };
+        for volume in &mut args.volumes {
+            if volume.volume.contains("{user}") {
+                let user = user.ok_or(Refusal::NoUser)?;
+                volume.volume = volume.volume.replace("{user}", user);
+            }
+        }
+        Ok(Some(args))
     }
 
     /// Drive the browser of the sandbox. See [`use_browser`](Self::use_browser).
@@ -261,6 +282,29 @@ mod tests {
             .web_fetch_tool()
             .web_search_tool();
         assert_eq!(spec.tools, ["web_search", "web_fetch"]);
+    }
+
+    /// A volume named by its user is the session's user's, and refused a session without one.
+    #[test]
+    fn test_a_user_s_volume_is_named_by_the_user() {
+        let mut args = virtx::SandboxCreateArgs::new("python:3.12-slim");
+        args.volumes = serde_json::from_value(serde_json::json!([
+            {"volume": "shared", "path": "/data", "readonly": true},
+            {"volume": "home-{user}", "path": "/home"},
+        ]))
+        .unwrap();
+        let spec = AgentSpec::new("anthropic").sandbox(args);
+
+        let made = spec.sandbox_of(Some("u1")).unwrap().unwrap();
+        let names: Vec<&str> = made.volumes.iter().map(|v| v.volume.as_str()).collect();
+        assert_eq!(names, ["shared", "home-u1"]);
+        assert_eq!(spec.sandbox_of(None).err(), Some(Refusal::NoUser));
+        assert!(
+            AgentSpec::new("anthropic")
+                .sandbox_of(None)
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// A spec saved without `truncation` loads with the default policy.

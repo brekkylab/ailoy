@@ -88,7 +88,7 @@ async fn main() -> anyhow::Result<()> {
     let tools = default_provider().write().unwrap().tools.set(server);
 
     let spec = AgentSpec::new("anthropic/claude-haiku-5-5").tools(tools);
-    let agent = Agent::from_spec(spec, Vec::new(), None).await?;
+    let agent = Agent::from_spec(spec, Vec::new()).await?;
 
     let query = Message::new(Role::User)
         .with_contents([Part::text("Summarize https://modelcontextprotocol.io in three sentences.")]);

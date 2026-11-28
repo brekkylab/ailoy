@@ -22,9 +22,9 @@
 //!   `AgentStore` of its own.
 //! - `tls` serves both listeners over TLS; without it, each must be on this machine's loopback,
 //!   as a client sends a token in the clear to no other host.
-//! - `virtx` is the server sessions' sandboxes are made on: by the admin's sessions as `auth`
-//!   and `project` let in, by an app's with the user's own credentials. Without it, a session
-//!   of an agent that uses a sandbox is refused.
+//! - `virtx` is the server sessions' sandboxes, and the volumes they mount, are made on, as
+//!   `auth` and `project` let in. Without it, a session of an agent that uses a sandbox is
+//!   refused.
 //! - `models` runs an org's models on the backend it names, in place of the default's.
 
 use std::{
@@ -78,7 +78,7 @@ struct TlsConfig {
 struct VirtxConfig {
     /// Its base `http` or `https` URL.
     url: String,
-    /// The credentials the admin's sessions' sandboxes are made with.
+    /// The credentials the sessions' sandboxes and volumes are made with.
     #[serde(default)]
     auth: virtx::Auth,
     /// The project they are made in: the credentials' user's own without one.
@@ -123,12 +123,12 @@ async fn main() -> anyhow::Result<()> {
         let url = virtx.url.clone();
         // Connecting blocks until the client is made.
         let client = tokio::task::spawn_blocking(move || {
-            virtx::Client::connect(&virtx.url, virtx.auth, virtx.project.as_deref())
+            let headers: [(&str, &str); 0] = [];
+            virtx::Client::connect(&virtx.url, virtx.auth, virtx.project.as_deref(), headers)
         })
         .await?
         .with_context(|| format!("reaching virtx at {url}"))?;
         provider.virtx = Some(client);
-        provider.virtx_url = Some(url);
     }
     for (org, backend) in config.models {
         provider.models.set(org, backend);

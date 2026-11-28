@@ -5,7 +5,9 @@
 //! ```ignore
 //! use ailoy_runner::agent::*;
 //!
-//! let spec = AgentSpec::new("anthropic/claude-sonnet-5-5").instruction("Be brief.").sandbox();
+//! let spec = AgentSpec::new("anthropic/claude-sonnet-5-5")
+//!     .instruction("Be brief.")
+//!     .sandbox(virtx::SandboxCreateArgs::new("python:3.12-slim"));
 //! let mut agent = AgentRuntime::try_with_state(spec, AgentState::new(), Some(sandbox)).await?;
 //! let mut turn = agent.run(Message::new(Role::User).with_contents([Part::text("Hi")]));
 //! while let Some(output) = turn.next().await { /* … */ }
@@ -20,8 +22,7 @@ use std::sync::{Arc, LazyLock, RwLock};
 
 pub use ailoy_core::agent::{
     AgentListOutputItem, AgentProvider, AgentPutArgs, AgentSpec, AgentState, AppSessionCreateArgs,
-    AppSessionCreateOutput, Refusal, SessionCreateArgs, SessionListOutputItem, SessionSandbox,
-    TruncationPolicy,
+    AppSessionCreateOutput, Refusal, SessionCreateArgs, SessionListOutputItem, TruncationPolicy,
 };
 pub use rt::*;
 
