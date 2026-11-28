@@ -1125,9 +1125,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_a_turn_of_an_agent_that_cannot_be_made_is_refused() {
-        // It drives a browser, and its session has no sandbox to have one in.
-        let mut spec = AgentSpec::new("parrot/x");
-        spec.use_browser = true;
+        // It has a skill, and no sandbox to read it from.
+        let spec = AgentSpec::new("parrot/x").skill("/skills/x");
         let client = Client::embed(admin_router(parrots(spec, None)));
         let args = SessionCreateArgs::new();
         let id = client.create_session("p", &args).await.unwrap().id;

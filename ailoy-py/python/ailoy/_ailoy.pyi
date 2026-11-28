@@ -35,9 +35,8 @@ class Agent:
         history: list[Message] | None = None,
     ) -> Agent:
         """An agent of ``spec``, starting from ``history``. A spec with a ``sandbox`` works in
-        a sandbox made of it with the client given to ``set_virtx``, which goes with the agent;
-        one with ``use_browser`` drives its ``browser`` abin, which the sandbox has to be made
-        with."""
+        a sandbox made of it with the client given to ``set_virtx``, which goes with the agent,
+        and drives its browser where its ``abins`` have ``browser``."""
         ...
     @property
     def sandbox_id(self) -> str | None:

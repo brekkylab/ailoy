@@ -143,7 +143,6 @@ export interface AgentSpec {
    * volume's name is the session's user.
    */
   sandbox?: Record<string, unknown>
-  use_browser?: boolean
   truncation?: TruncationPolicy
 }
 

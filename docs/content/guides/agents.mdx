@@ -18,7 +18,6 @@ In Python and Node.js a spec is a plain dict or object in its JSON form; in Rust
 | `sandbox` | `sandbox(args)` | The sandbox each session works in, and a shell and file tools there. | [Giving an agent a sandbox](/docs/guides/sandbox/) |
 | `tools` | `tool(name)`, `tools(names)` | Tools by name: your own functions, or a registered MCP server's. | [Tools](/docs/guides/tools/#your-own-functions), [Using MCP](/docs/guides/using-mcp/) |
 | `tools`: `web_search`, `web_fetch` | `web_search_tool()`, `web_fetch_tool()` | Searching the web and reading a page, from your program. | [Tools](/docs/guides/tools/#the-web) |
-| `use_browser` | `browser()` | The browser in its sandbox, which it drives with the `browser` tools. | [Using a browser](/docs/guides/using-browser/) |
 | `skills` | `skill(dir)` | A folder of instructions in its sandbox, for one kind of task. | [Skills](/docs/guides/skills/) |
 | `truncation` | `truncation(...)` | Old tool results and images cut once a run's input grows past a limit. | [Truncation](/docs/guides/truncation/) |
 | `model_options` | `thinking_effort(effort)`, `output_schema(schema)` | How much the model thinks, and a JSON schema its answers must match. | [Model providers](/docs/guides/model-providers/#model-options) |
@@ -93,7 +92,7 @@ let agent = Agent::from_spec(spec, saved_messages).await?;
 </TabItem>
 </Tabs>
 
-A spec says what sandbox the agent works in (`sandbox`, virtx's sandbox args) and whether it drives the browser there (`use_browser`). With `use_browser`, the sandbox has to be made with the `browser` abin, or the agent's first turn fails. A sandbox brings the shell and file tools without the spec listing them, and a browser the `browser` and `browser_screenshot` tools. A tool the spec names itself, such as its own `shell`, is used in place of the sandbox's.
+A spec says what sandbox the agent works in (`sandbox`, virtx's sandbox args). A sandbox brings the shell and file tools without the spec listing them, and one with the `browser` abin the `browser` and `browser_screenshot` tools ([Using a browser](/docs/guides/using-browser/)). A tool the spec names itself, such as its own `shell`, is used in place of the sandbox's.
 
 The sandbox is made on the virtx server of the client given to `set_virtx` (`setVirtx` in Node.js, the default provider's `virtx` in Rust); [Giving an agent a sandbox](/docs/guides/sandbox/) covers what it can be made of.
 

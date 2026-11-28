@@ -151,7 +151,6 @@ class AgentSpec(TypedDict):
     """The sandbox each session works in, as virtx's ``POST /sandboxes/`` takes it:
     ``{"image": {"type": "tag", "tag": "python:3.12-slim"}, "memory_mib": 1024, ...}``.
     ``{user}`` in a volume's name is the session's user."""
-    use_browser: NotRequired[bool]
     truncation: NotRequired[TruncationPolicy]
 
 

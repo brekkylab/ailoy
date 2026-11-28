@@ -186,13 +186,6 @@ async def test_a_removed_tool_provider_no_longer_builds():
         await Agent.from_spec({"model": MODEL, "tools": [name]})
 
 
-async def test_a_browser_needs_a_sandbox_with_its_abin():
-    agent = await Agent.from_spec({"model": MODEL, "use_browser": True})
-    with pytest.raises(AiloyError, match="`browser` abin"):
-        await run(agent, "hi")
-    await agent.close()
-
-
 # ---- a turn, against the fake model ---------------------------------------------------
 
 

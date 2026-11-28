@@ -60,22 +60,6 @@ test('an object that does not fit says what was expected', () => {
   })
 })
 
-/**
- * Run the models of `org` on the self-hosted backend, against a port nothing listens
- * on, for an agent that is built but never asked.
- */
-const serveNowhere = (org) => {
-  process.env.SELF_HOSTED_BASE_URL = 'http://127.0.0.1:9/v1'
-  setLangModelProvider(org, 'self-hosted')
-}
-
-test('a browser needs a sandbox with its abin', async () => {
-  serveNowhere('fake-browser')
-  const agent = await Agent.fromSpec({ model: 'fake-browser/model', use_browser: true })
-  await assert.rejects(agent.run('hi').next(), { code: 'AILOY_ERROR', message: /`browser` abin/ })
-  await agent.close()
-})
-
 // ---- a turn, against a model served from this process --------------------------------------
 
 /** The last message's text, or the tool results it carries. */

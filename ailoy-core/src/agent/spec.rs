@@ -35,18 +35,14 @@ pub struct AgentSpec {
 
     /// The sandbox each of the agent's sessions works in, made of these args as virtx's
     /// `POST /sandboxes/` takes them; none, for an agent without one. It brings a shell and file
-    /// tools there, in the style of the model's org, but for any `tools` names itself.
+    /// tools there, in the style of the model's org, but for any `tools` names itself; and with
+    /// virtx's `browser` abin among its `abins`, the `browser` and `browser_screenshot` tools.
     ///
     /// `{user}` in a volume's name is the session's user, so each user has a volume of their
     /// own. A volume virtx does not have is made, empty, as a session is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<serde_json::Value>")]
     pub sandbox: Option<virtx::SandboxCreateArgs>,
-
-    /// Whether the agent drives the browser of its sandbox, virtx's `browser` abin, which the
-    /// sandbox then has to have. It brings the `browser` and `browser_screenshot` tools.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub use_browser: bool,
 
     /// How old tool results are truncated in the history as each turn begins.
     #[serde(default)]
@@ -62,7 +58,6 @@ impl AgentSpec {
             tools: Vec::new(),
             skills: Vec::new(),
             sandbox: None,
-            use_browser: false,
             truncation: TruncationPolicy::default(),
         }
     }
@@ -131,12 +126,6 @@ impl AgentSpec {
             }
         }
         Ok(Some(args))
-    }
-
-    /// Drive the browser of the sandbox. See [`use_browser`](Self::use_browser).
-    pub fn browser(mut self) -> Self {
-        self.use_browser = true;
-        self
     }
 
     /// Add `web_search`, unless the spec has it. How it searches is set where the agent runs.

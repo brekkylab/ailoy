@@ -5,7 +5,7 @@ description: "Let an agent drive the Chromium in its sandbox."
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
 
-An agent's browser is in its [sandbox](/docs/guides/sandbox/): virtx's `browser` abin, a headless Chromium driven by [agent-browser](https://github.com/vercel-labs/agent-browser). Set `use_browser` in the spec beside its `sandbox`, and put that abin in the sandbox's `abins`; the agent gets the `browser` and `browser_screenshot` tools. The sandbox needs a network for pages outside it, and 2 GiB or more of memory, since Chromium takes a few hundred megabytes.
+An agent's browser is in its [sandbox](/docs/guides/sandbox/): virtx's `browser` abin, a headless Chromium driven by [agent-browser](https://github.com/vercel-labs/agent-browser). Put that abin in the `abins` of the spec's `sandbox`, and the agent gets the `browser` and `browser_screenshot` tools. The sandbox needs a network for pages outside it, and 2 GiB or more of memory, since Chromium takes a few hundred megabytes.
 
 <Tabs syncKey="lang">
 
@@ -33,7 +33,6 @@ async def main() -> None:
                 "memory_mib": 2048,
                 "abins": ["browser"],
             },
-            "use_browser": True,
         },
     )
     async for output in agent.run("Open https://example.com and tell me its title."):
@@ -69,7 +68,6 @@ async function main() {
         memory_mib: 2048,
         abins: ['browser'],
       },
-      use_browser: true,
     },
   )
   try {
@@ -109,7 +107,7 @@ async fn main() -> anyhow::Result<()> {
         .network(true)
         .memory_mib(2048)
         .abin("browser");
-    let spec = AgentSpec::new("anthropic/claude-sonnet-5-5").sandbox(sandbox).browser();
+    let spec = AgentSpec::new("anthropic/claude-sonnet-5-5").sandbox(sandbox);
     let agent = Agent::from_spec(spec, Vec::new()).await?;
 
     let query = Message::new(Role::User)
@@ -133,7 +131,7 @@ async fn main() -> anyhow::Result<()> {
 </TabItem>
 </Tabs>
 
-Making the agent fails when its spec has `use_browser` without a `sandbox`, or its sandbox is made without the `browser` abin. In Rust, `AgentSpec`'s `sandbox(args)` and `browser()` set the two. Closing the agent removes its sandbox, and the browser with it.
+An agent whose sandbox has no `browser` abin gets no browser tools. Closing the agent removes its sandbox, and the browser with it.
 
 ## The tools
 

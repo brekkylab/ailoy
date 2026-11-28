@@ -84,9 +84,9 @@ impl AgentRuntime {
     /// caller's, where it is given. The agent neither makes nor removes a sandbox.
     ///
     /// The model is built from `spec.model` through the `models` of `provider`, and each of
-    /// `spec.tools` through its `tools`; [`AgentSpec::sandbox`] and
-    /// [`AgentSpec::use_browser`] bring their tools too. A sandbox has to be given exactly when
-    /// the spec uses one, and for a browser, a sandbox with the `browser` abin. Unless
+    /// `spec.tools` through its `tools`; a sandbox brings its tools too, and the browser tools
+    /// where it has the `browser` abin. A sandbox has to be given exactly when the spec uses
+    /// one. Unless
     /// `state.history` already has a [`Role::System`] message, one built from
     /// `spec.instruction`, [`AgentSpec::skills`] and the skills of the sandbox's abins is put
     /// first.
@@ -110,23 +110,15 @@ impl AgentRuntime {
             (false, Some(_)) => bail!("a sandbox is given, and the spec uses none"),
             _ => state.sandbox_id = sandbox.as_ref().map(|sandbox| sandbox.id().to_owned()),
         }
-        if spec.use_browser {
-            let has_abin = sandbox.as_ref().is_some_and(|sandbox| {
-                sandbox.info().abins.iter().any(|abin| abin == BROWSER_ABIN)
-            });
-            if !has_abin {
-                bail!(
-                    "the spec uses a browser, which is the sandbox's `{BROWSER_ABIN}` abin, and no sandbox with it is given"
-                );
-            }
-        }
-
         // The spec's tools, then those its sandbox and browser bring that it does not name.
         let mut names: Vec<&str> = spec.tools.iter().map(String::as_str).collect();
         if spec.sandbox.is_some() {
             names.extend(sandbox_tool_names(split_desc(&spec.model).0));
         }
-        if spec.use_browser {
+        let has_browser = sandbox
+            .as_ref()
+            .is_some_and(|sandbox| sandbox.info().abins.iter().any(|abin| abin == BROWSER_ABIN));
+        if has_browser {
             names.extend(browser_tool_names());
         }
         // Errors if any tool is missing.
@@ -1222,10 +1214,9 @@ mod tests {
         );
     }
 
-    /// A spec using a sandbox needs one given, and one using a browser, a sandbox with the
-    /// `browser` abin; one using none takes none.
+    /// A spec using a sandbox needs one given; one using none takes none.
     #[tokio::test]
-    async fn test_a_spec_using_a_sandbox_or_browser_needs_one() {
+    async fn test_a_spec_using_a_sandbox_needs_one() {
         let name = "test-agent-uses";
         let (_, spec) = scripted(name, []);
         let mut uses_sandbox = spec.clone();
@@ -1234,26 +1225,11 @@ mod tests {
         assert!(err.to_string().contains("uses a sandbox"), "{err}");
         let sandbox = crate::test_sandbox().await;
         let state = AgentState::new();
-        let err = AgentRuntime::try_with_state(spec.clone(), state, Some(sandbox.clone()))
+        let err = AgentRuntime::try_with_state(spec, state, Some(sandbox))
             .await
             .err()
             .unwrap();
         assert!(err.to_string().contains("uses none"), "{err}");
-
-        let mut uses_browser = spec;
-        uses_browser.use_browser = true;
-        let uses_browser_spec = uses_browser.clone();
-        let err = AgentRuntime::try_new(uses_browser).await.err().unwrap();
-        assert!(err.to_string().contains("uses a browser"), "{err}");
-
-        let mut uses_both = uses_browser_spec;
-        uses_both.sandbox = Some(virtx::SandboxCreateArgs::new("python:3.12-slim"));
-        let state = AgentState::new();
-        let err = AgentRuntime::try_with_state(uses_both, state, Some(sandbox))
-            .await
-            .err()
-            .unwrap();
-        assert!(err.to_string().contains("`browser` abin"), "{err}");
     }
 
     #[tokio::test]
