@@ -497,7 +497,7 @@ async fn turn(
 mod tests {
     use ailoy_core::{
         AppClient, Client,
-        agent::AgentSpec,
+        agent::{AgentSpec, SandboxSpec},
         message::{FinishReason, MessageDeltaOutput, MessageOutput, Part, Role, into_messages},
         model::{InferLangModel, LangModelOptions, LangModelSet, ModelKeyProvider},
         tool::{ToolDescBuilder, ToolFunc, ToolSet},
@@ -701,10 +701,10 @@ mod tests {
         assert_eq!(error.status(), Some(404));
     }
 
-    /// The args of a sandbox of the test image, mounting at `/home/u` each user's own volume,
-    /// named `{prefix}-{user}`.
-    fn sandbox_args(prefix: Option<&str>) -> virtx::SandboxCreateArgs {
-        let mut args = virtx::SandboxCreateArgs::new("python:3.12-slim");
+    /// A sandbox of the test image, mounting at `/home/u` each user's own volume, named
+    /// `{prefix}-{user}`.
+    fn sandbox_args(prefix: Option<&str>) -> SandboxSpec {
+        let mut args = SandboxSpec::new(virtx::Recipe::new("python:3.12-slim"));
         args.memory_mib = Some(1024);
         if let Some(prefix) = prefix {
             let volume = json!([{"volume": format!("{prefix}-{{user}}"), "path": "/home/u"}]);
@@ -1042,6 +1042,39 @@ mod tests {
         client.remove_session("p", &session.id).await.unwrap();
         let gone = virtx.get_sandbox(&sandbox).await.err().unwrap();
         assert_eq!(gone.status(), Some(404));
+    }
+
+    /// A sandbox whose spec has a recipe is made of the image built of it, and its processes run
+    /// in the background from the start.
+    #[tokio::test]
+    async fn test_a_session_s_sandbox_is_built_of_its_recipe_and_runs_its_processes() {
+        let virtx = crate::test_sandbox().await.client().clone();
+        let built = uuid::Uuid::new_v4().simple().to_string();
+        let recipe = virtx::Recipe::new("python:3.12-slim").step(format!("echo {built} > /built"));
+        let sandbox = SandboxSpec::new(recipe).process(["sh", "-c", "echo up > /up; sleep 600"]);
+        let spec = AgentSpec::new("parrot/x").sandbox(sandbox);
+        let client = Client::embed(admin_router(one(parrots(spec, Some(virtx.clone())))));
+        let session = (client.create_session("p", &SessionCreateArgs::new()).await).unwrap();
+        let sandbox = virtx
+            .get_sandbox(session.sandbox_id.unwrap())
+            .await
+            .unwrap();
+
+        let read = crate::console::exec(&sandbox, ["cat", "/built"], None);
+        assert_eq!(read.await.unwrap().stdout, format!("{built}\n"));
+        let mut up = String::new();
+        for _ in 0..50 {
+            up = (crate::console::exec(&sandbox, ["cat", "/up"], None)
+                .await
+                .unwrap())
+            .stdout;
+            if !up.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(up, "up\n");
+        client.remove_session("p", &session.id).await.unwrap();
     }
 
     /// A user's volume is made for their first session, and what one session leaves in it is

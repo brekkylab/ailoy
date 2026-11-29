@@ -33,16 +33,13 @@ pub struct AgentSpec {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<String>,
 
-    /// The sandbox each of the agent's sessions works in, made of these args as virtx's
-    /// `POST /sandboxes/` takes them; none, for an agent without one. It brings a shell and file
-    /// tools there, in the style of the model's org, but for any `tools` names itself; and with
-    /// virtx's `browser` abin among its `abins`, the `browser` and `browser_screenshot` tools.
-    ///
-    /// `{user}` in a volume's name is the session's user, so each user has a volume of their
-    /// own. A volume virtx does not have is made, empty, as a session is.
+    /// The sandbox each of the agent's sessions works in; none, for an agent without one. It
+    /// brings a shell and file tools there, in the style of the model's org, but for any `tools`
+    /// names itself; and with virtx's `browser` abin among its `abins`, the `browser` and
+    /// `browser_screenshot` tools.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<serde_json::Value>")]
-    pub sandbox: Option<virtx::SandboxCreateArgs>,
+    pub sandbox: Option<SandboxSpec>,
 
     /// How old tool results are truncated in the history as each turn begins.
     #[serde(default)]
@@ -96,22 +93,21 @@ impl AgentSpec {
         self
     }
 
-    /// Work in a sandbox made of `args`. See [`sandbox`](Self::sandbox).
-    pub fn sandbox(mut self, args: virtx::SandboxCreateArgs) -> Self {
-        self.sandbox = Some(args);
+    /// Work in a sandbox made as `sandbox` says. See [`sandbox`](Self::sandbox).
+    pub fn sandbox(mut self, sandbox: SandboxSpec) -> Self {
+        self.sandbox = Some(sandbox);
         self
     }
 
-    /// The args of the sandbox a session of `user` in `project` works in, `{user}` in its
-    /// volumes' names replaced by `<project>.<user>`, each byte of either but an ASCII letter or
-    /// digit spelled `_xx` in hex, so any user makes a name virtx takes and no two users, of one
-    /// project or two, make one name: refused where a volume's name has it and there is no
-    /// user.
+    /// The sandbox a session of `user` in `project` works in, `{user}` in its volumes' names
+    /// replaced by `<project>.<user>`, each byte of either but an ASCII letter or digit spelled
+    /// `_xx` in hex, so any user makes a name virtx takes and no two users, of one project or
+    /// two, make one name: refused where a volume's name has it and there is no user.
     pub fn sandbox_of(
         &self,
         project: &str,
         user: Option<&str>,
-    ) -> Result<Option<virtx::SandboxCreateArgs>, Refusal> {
+    ) -> Result<Option<SandboxSpec>, Refusal> {
         let spell = |name: &str| -> String {
             (name.bytes())
                 .map(|b| match b.is_ascii_alphanumeric() {
@@ -217,6 +213,166 @@ impl AgentListOutputItem {
     }
 }
 
+/// The sandbox each of an agent's sessions works in: the image it is made of, what runs in it
+/// in the background, and the rest of what virtx's `POST /sandboxes/` takes, but a name, which
+/// one session's sandbox alone could have.
+///
+/// `{user}` in a volume's name is the session's user, so each user has a volume of their own.
+/// A volume virtx does not have is made, empty, as a session is.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxSpec {
+    /// The recipe of the image its root filesystem is built on, built where virtx has no image
+    /// of it, so the spec alone says what the sandbox is wherever it is made. As JSON, as virtx
+    /// writes a recipe: `{"v": 1, "base": "python:3.12-slim", "steps": [{"run": "…"}]}`.
+    pub image: virtx::Recipe,
+
+    /// Commands started in the background once it is made, each an argv with no shell. None is
+    /// waited on: the session starts as they do.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub processes: Vec<Vec<String>>,
+
+    /// Whether its processes reach a network at all.
+    #[serde(default = "on", skip_serializing_if = "is_on")]
+    pub network: bool,
+
+    /// Ports in it to open, each a number or a [`virtx::PortSpec`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<virtx::PortSpec>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vcpus: Option<u8>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mib: Option<u32>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_gib: Option<u32>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<bool>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_memory_mib: Option<u32>,
+
+    /// The volumes mounted into it, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<virtx::SandboxVolume>,
+
+    /// virtx's own programs it gets at `/abin`, by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub abins: Vec<String>,
+}
+
+fn on() -> bool {
+    true
+}
+
+fn is_on(b: &bool) -> bool {
+    *b
+}
+
+impl SandboxSpec {
+    /// A sandbox of the image built of `image`, with everything else left to virtx.
+    pub fn new(image: virtx::Recipe) -> Self {
+        Self {
+            image,
+            processes: Vec::new(),
+            network: true,
+            ports: Vec::new(),
+            vcpus: None,
+            memory_mib: None,
+            disk_gib: None,
+            gpu: None,
+            gpu_memory_mib: None,
+            volumes: Vec::new(),
+            abins: Vec::new(),
+        }
+    }
+
+    /// Start `cmd` in the background once it is made. See [`processes`](Self::processes).
+    pub fn process(mut self, cmd: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.processes
+            .push(cmd.into_iter().map(Into::into).collect());
+        self
+    }
+
+    pub fn network(mut self, network: bool) -> Self {
+        self.network = network;
+        self
+    }
+
+    /// Open `port`, beside those given before.
+    pub fn port(mut self, port: impl Into<virtx::PortSpec>) -> Self {
+        self.ports.push(port.into());
+        self
+    }
+
+    pub fn vcpus(mut self, vcpus: u8) -> Self {
+        self.vcpus = Some(vcpus);
+        self
+    }
+
+    pub fn memory_mib(mut self, mib: u32) -> Self {
+        self.memory_mib = Some(mib);
+        self
+    }
+
+    pub fn disk_gib(mut self, gib: u32) -> Self {
+        self.disk_gib = Some(gib);
+        self
+    }
+
+    pub fn gpu(mut self, gpu: bool) -> Self {
+        self.gpu = Some(gpu);
+        self
+    }
+
+    pub fn gpu_memory_mib(mut self, mib: u32) -> Self {
+        self.gpu_memory_mib = Some(mib);
+        self
+    }
+
+    /// Mount the volume `name` at `path`, after those given before.
+    pub fn volume(mut self, name: impl Into<String>, path: impl Into<String>) -> Self {
+        self.volumes.push(virtx::SandboxVolume {
+            volume: name.into(),
+            path: path.into(),
+            readonly: false,
+        });
+        self
+    }
+
+    /// Mount the volume `name` read-only at `path`, as [`volume`](Self::volume) does.
+    pub fn readonly_volume(self, name: impl Into<String>, path: impl Into<String>) -> Self {
+        let mut spec = self.volume(name, path);
+        spec.volumes.last_mut().unwrap().readonly = true;
+        spec
+    }
+
+    /// Give it virtx's program `name` at `/abin`, beside those given before.
+    pub fn abin(mut self, name: impl Into<String>) -> Self {
+        self.abins.push(name.into());
+        self
+    }
+
+    /// What virtx's `POST /sandboxes/` takes to make it of `image`, the image built of its
+    /// [`image`](Self::image) on virtx.
+    pub fn create_args(&self, image: virtx::ImageName) -> virtx::SandboxCreateArgs {
+        let mut args = virtx::SandboxCreateArgs::new(image);
+        args.network = self.network;
+        args.ports = self.ports.clone();
+        args.vcpus = self.vcpus;
+        args.memory_mib = self.memory_mib;
+        args.disk_gib = self.disk_gib;
+        args.gpu = self.gpu;
+        args.gpu_memory_mib = self.gpu_memory_mib;
+        args.volumes = self.volumes.clone();
+        args.abins = self.abins.clone();
+        args
+    }
+}
+
 /// How old tool results in an agent's history are replaced by placeholders as each turn
 /// begins, so a long run stays within the model's context window.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -293,13 +449,13 @@ mod tests {
     /// A volume named by its user is the session's user's, and refused a session without one.
     #[test]
     fn test_a_user_s_volume_is_named_by_the_user() {
-        let mut args = virtx::SandboxCreateArgs::new("python:3.12-slim");
-        args.volumes = serde_json::from_value(serde_json::json!([
+        let mut sandbox = SandboxSpec::new(virtx::Recipe::new("python:3.12-slim"));
+        sandbox.volumes = serde_json::from_value(serde_json::json!([
             {"volume": "shared", "path": "/data", "readonly": true},
             {"volume": "home-{user}", "path": "/home"},
         ]))
         .unwrap();
-        let spec = AgentSpec::new("anthropic").sandbox(args);
+        let spec = AgentSpec::new("anthropic").sandbox(sandbox);
 
         let made = spec.sandbox_of("p", Some("u1")).unwrap().unwrap();
         let names: Vec<&str> = made.volumes.iter().map(|v| v.volume.as_str()).collect();
@@ -312,6 +468,30 @@ mod tests {
         assert_eq!(spec.sandbox_of("p", None).err(), Some(Refusal::NoUser));
         let none = AgentSpec::new("anthropic").sandbox_of("p", None);
         assert!(none.unwrap().is_none());
+    }
+
+    /// A sandbox's image is a recipe the spec carries whole.
+    #[test]
+    fn test_a_sandbox_s_image_is_its_recipe() {
+        let spec: SandboxSpec = serde_json::from_value(serde_json::json!({
+            "image": {"v": 1, "base": "python:3.12-slim", "steps": [{"run": "pip install numpy"}]},
+            "processes": [["sh", "-c", "python -m http.server 8000"]],
+            "ports": [8000],
+        }))
+        .unwrap();
+        let recipe = virtx::Recipe::new("python:3.12-slim").step("pip install numpy");
+        assert_eq!(spec.image, recipe);
+        assert_eq!(spec.processes[0][0], "sh");
+        assert!(spec.network);
+
+        let json = serde_json::to_value(&spec).unwrap();
+        assert_eq!(serde_json::from_value::<SandboxSpec>(json).unwrap(), spec);
+        let image = virtx::ImageName::Tag {
+            tag: "built:1".into(),
+        };
+        let args = spec.create_args(image.clone());
+        assert_eq!(args.image, image);
+        assert!(args.name.is_none());
     }
 
     /// A spec saved without `truncation` loads with the default policy.

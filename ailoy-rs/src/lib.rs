@@ -102,6 +102,7 @@ mod tests {
     use std::sync::Arc;
 
     use ailoy_core::{
+        agent::SandboxSpec,
         message::{FinishReason, Part, Role},
         model::{InferLangModel, LangModelOptions},
         tool::ToolDesc,
@@ -174,12 +175,12 @@ mod tests {
         assert_eq!(error.code(), Some("unknown_model"));
     }
 
-    /// The sandbox is made for the agent on the provider's virtx, and goes with it.
+    /// The sandbox is made for the agent on the provider's virtx, its image built where virtx
+    /// has none, and goes with it.
     #[tokio::test]
     async fn test_an_agent_s_sandbox_is_made_for_it_and_goes_with_it() {
         const IMAGE: &str = "python:3.12-slim";
         let virtx = virtx::Client::spawn_virtx([] as [&str; 0]).await.unwrap();
-        virtx.pull_image(IMAGE, None).complete(false).await.unwrap();
         {
             let mut provider = agent::default_provider().write().unwrap();
             provider.virtx = Some(virtx.clone());
@@ -191,7 +192,7 @@ mod tests {
             );
         }
 
-        let mut made = virtx::SandboxCreateArgs::new(IMAGE);
+        let mut made = SandboxSpec::new(virtx::Recipe::new(IMAGE));
         made.memory_mib = Some(1024);
         let spec = AgentSpec::new("sandboxed-parrot/x").sandbox(made);
         let agent = Agent::from_spec(spec, Vec::new()).await.unwrap();

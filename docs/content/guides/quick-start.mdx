@@ -144,8 +144,8 @@ from virtx import Client
 async def main() -> None:
     # Starts virtx's server, fetched into its cache the first time.
     client = Client.spawn()
-    await client.pull_image("python:3.12-slim-trixie").complete()
-    # Each agent's sandbox is made on this server, and removed as the agent closes.
+    # Each agent's sandbox is made on this server, its image built the first time, and
+    # removed as the agent closes.
     ailoy.set_virtx(client)
 
     # For openai, use "openai/gpt-6-luna"
@@ -153,11 +153,11 @@ async def main() -> None:
         {
             "model": "anthropic/claude-haiku-5-5",
             "instruction": "Write what you are asked for into /artifacts.",
-            "sandbox": {"image": {"type": "tag", "tag": "python:3.12-slim-trixie"}},
+            "sandbox": {"image": {"v": 1, "base": "python:3.12-slim-trixie", "steps": []}},
         },
     )
 
-    async for output in agent.run("Create a bar chart comparing the populations of European countries and save it to /artifacts/population.png."):
+    async for output in agent.run("Create a bar chart comparing the populations of European countries and save it as population.png."):
         for part in output["message"]["contents"]:
             if part["type"] == "text":
                 print(part["text"])
@@ -181,8 +181,8 @@ const { Client } = require('@brekkylab/virtx')
 async function main() {
   // Starts virtx's server, fetched into its cache the first time.
   const client = Client.spawn()
-  await client.pullImage('python:3.12-slim-trixie').complete()
-  // Each agent's sandbox is made on this server, and removed as the agent closes.
+  // Each agent's sandbox is made on this server, its image built the first time, and
+  // removed as the agent closes.
   setVirtx(client)
 
   // For openai, use "openai/gpt-6-luna"
@@ -190,11 +190,11 @@ async function main() {
     {
       model: 'anthropic/claude-haiku-5-5',
       instruction: 'Write what you are asked for into /artifacts.',
-      sandbox: { image: { type: 'tag', tag: 'python:3.12-slim-trixie' } },
+      sandbox: { image: { v: 1, base: 'python:3.12-slim-trixie', steps: [] } },
     },
   )
 
-  for await (const { message } of agent.run('Create a bar chart comparing the populations of European countries and save it to /artifacts/population.png.')) {
+  for await (const { message } of agent.run('Create a bar chart comparing the populations of European countries and save it as population.png.')) {
     for (const part of message.contents) {
       if (part.type === 'text') console.log(part.text)
     }
@@ -215,27 +215,27 @@ main()
 ```rust ins={7,11-16,35-37} mark={3,18-22,24}
 use ailoy::{
     Agent,
-    agent::{AgentSpec, default_provider},
+    agent::{AgentSpec, SandboxSpec, default_provider},
     message::{Message, Part, Role},
 };
 use futures::StreamExt as _;
-use virtx::{Client, Files as _, SandboxCreateArgs};
+use virtx::{Client, Files as _, Recipe};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // Starts virtx's server, fetched into its cache the first time.
     let client = Client::spawn_virtx([] as [&str; 0]).await?;
-    client.pull_image("python:3.12-slim-trixie", None).complete(false).await?;
-    // Each agent's sandbox is made on this server, and removed as the agent closes.
+    // Each agent's sandbox is made on this server, its image built the first time, and
+    // removed as the agent closes.
     default_provider().write().unwrap().virtx = Some(client.clone());
 
     // For openai, use "openai/gpt-6-luna"
     let spec = AgentSpec::new("anthropic/claude-haiku-5-5")
         .instruction("Write what you are asked for into /artifacts.")
-        .sandbox(SandboxCreateArgs::new("python:3.12-slim-trixie"));
+        .sandbox(SandboxSpec::new(Recipe::new("python:3.12-slim-trixie")));
     let agent = Agent::from_spec(spec, Vec::new()).await?;
 
-    let query = Message::new(Role::User).with_contents([Part::text("Create a bar chart comparing the populations of European countries and save it to /artifacts/population.png.")]);
+    let query = Message::new(Role::User).with_contents([Part::text("Create a bar chart comparing the populations of European countries and save it as population.png.")]);
     let mut stream = std::pin::pin!(agent.run(&query));
     while let Some(output) = stream.next().await {
         let message = output?.message;

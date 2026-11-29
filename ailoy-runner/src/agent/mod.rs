@@ -22,7 +22,7 @@ use std::sync::{Arc, LazyLock, RwLock};
 
 pub use ailoy_core::agent::{
     AgentListOutputItem, AgentProvider, AgentPutArgs, AgentSpec, AgentState, AppSessionCreateArgs,
-    Refusal, SessionCreateArgs, SessionListOutputItem, TruncationPolicy,
+    Refusal, SandboxSpec, SessionCreateArgs, SessionListOutputItem, TruncationPolicy,
 };
 pub use rt::*;
 

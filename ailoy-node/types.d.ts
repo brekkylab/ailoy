@@ -131,18 +131,36 @@ export interface TruncationPolicy {
   preserve_recent_images?: number
 }
 
+/**
+ * The sandbox each session works in. The rest is as virtx's `POST /sandboxes/` takes it, but a
+ * `name`; `{user}` in a volume's name is the session's user.
+ */
+export interface SandboxSpec {
+  /**
+   * The recipe of its image, as virtx writes one, built where virtx has no image of it:
+   * `{ v: 1, base: 'python:3.12-slim', steps: [{ run: 'pip install numpy' }] }`.
+   */
+  image: Record<string, unknown>
+  /** Commands started in the background once it is made, each an argv with no shell; none is waited on. */
+  processes?: Array<Array<string>>
+  network?: boolean
+  ports?: Array<number | Record<string, unknown>>
+  vcpus?: number
+  memory_mib?: number
+  disk_gib?: number
+  gpu?: boolean
+  gpu_memory_mib?: number
+  volumes?: Array<Record<string, unknown>>
+  abins?: Array<string>
+}
+
 export interface AgentSpec {
   model: string
   instruction?: string
   tools?: Array<string>
   model_options?: LangModelOptions
   skills?: Array<string>
-  /**
-   * The sandbox each session works in, as virtx's `POST /sandboxes/` takes it
-   * (`{ image: { type: 'tag', tag: 'python:3.12-slim' }, memory_mib: 1024 }`). `{user}` in a
-   * volume's name is the session's user.
-   */
-  sandbox?: Record<string, unknown>
+  sandbox?: SandboxSpec
   truncation?: TruncationPolicy
 }
 

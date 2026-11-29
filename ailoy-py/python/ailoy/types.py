@@ -141,16 +141,34 @@ class TruncationPolicy(TypedDict):
     preserve_recent_images: NotRequired[int]
 
 
+class SandboxSpec(TypedDict):
+    """The sandbox each session works in. The rest is as virtx's ``POST /sandboxes/`` takes it,
+    but a ``name``; ``{user}`` in a volume's name is the session's user."""
+
+    image: dict[str, Any]
+    """The recipe of its image, as virtx writes one, built where virtx has no image of it:
+    ``{"v": 1, "base": "python:3.12-slim", "steps": [{"run": "pip install numpy"}]}``."""
+    processes: NotRequired[list[list[str]]]
+    """Commands started in the background once it is made, each an argv with no shell; none
+    is waited on."""
+    network: NotRequired[bool]
+    ports: NotRequired[list[int | dict[str, Any]]]
+    vcpus: NotRequired[int]
+    memory_mib: NotRequired[int]
+    disk_gib: NotRequired[int]
+    gpu: NotRequired[bool]
+    gpu_memory_mib: NotRequired[int]
+    volumes: NotRequired[list[dict[str, Any]]]
+    abins: NotRequired[list[str]]
+
+
 class AgentSpec(TypedDict):
     model: str
     instruction: NotRequired[str]
     tools: NotRequired[list[str]]
     model_options: NotRequired[LangModelOptions]
     skills: NotRequired[list[str]]
-    sandbox: NotRequired[dict[str, Any]]
-    """The sandbox each session works in, as virtx's ``POST /sandboxes/`` takes it:
-    ``{"image": {"type": "tag", "tag": "python:3.12-slim"}, "memory_mib": 1024, ...}``.
-    ``{user}`` in a volume's name is the session's user."""
+    sandbox: NotRequired[SandboxSpec]
     truncation: NotRequired[TruncationPolicy]
 
 
@@ -194,6 +212,7 @@ __all__ = [
     "ThinkingEffort",
     "TokenUsage",
     "ToolDesc",
+    "SandboxSpec",
     "TruncationPolicy",
     "UrlImage",
     "Value",

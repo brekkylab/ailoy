@@ -14,7 +14,7 @@ use std::{
 use ailoy_core::{
     agent::{
         AgentListOutputItem, AgentProvider, AgentPutArgs, AgentState, AgentStore, MemoryStore,
-        Refusal, SessionListOutputItem, SessionRecord,
+        Refusal, SandboxSpec, SessionListOutputItem, SessionRecord,
     },
     message::{Message, MessageDeltaOutput},
     model::{ModelKeyProvider, ModelListOutputItem},
@@ -22,6 +22,7 @@ use ailoy_core::{
     tool::{MCPServerListOutputItem, MCPServerPutArgs, ToolDesc},
 };
 use futures::{Stream, StreamExt as _};
+use sha2::{Digest as _, Sha256};
 
 use crate::{
     agent::AgentRuntime,
@@ -567,8 +568,7 @@ impl Project {
     }
 
     /// Start a session of the agent `agent`, of `user`, with `history`, working in the sandbox
-    /// its spec names, made on the provider's virtx with each volume it mounts made first where
-    /// virtx has none.
+    /// its spec names, made as [`make_sandbox`](Self::make_sandbox) makes it.
     pub async fn create_session(
         &self,
         agent: &str,
@@ -577,23 +577,7 @@ impl Project {
     ) -> Result<AgentState, Error> {
         let spec = self.get_agent(agent).await?.spec;
         let sandbox = match spec.sandbox_of(&self.name, user.as_deref())? {
-            Some(args) => {
-                let virtx = self.virtx()?;
-                for volume in &args.volumes {
-                    let Err(missing) = virtx.get_volume(&volume.volume).await else {
-                        continue;
-                    };
-                    if missing.status() != Some(404) {
-                        return Err(missing.into());
-                    }
-                    match virtx.create_volume(Some(&volume.volume)).await {
-                        // Made by another session meanwhile.
-                        Err(e) if e.status() == Some(409) => {}
-                        made => drop(made?),
-                    }
-                }
-                Some(virtx.create_sandbox(&args).await?)
-            }
+            Some(sandbox) => Some(self.make_sandbox(&sandbox).await?),
             None => None,
         };
 
@@ -804,6 +788,51 @@ impl Project {
     }
 
     /// The virtx its sandboxes are made on.
+    /// A sandbox made as `spec` says on the provider's virtx: each volume it mounts made first
+    /// where virtx has none, its image built where virtx has none, and its processes started,
+    /// none waited on.
+    async fn make_sandbox(&self, spec: &SandboxSpec) -> Result<virtx::Sandbox, Error> {
+        let virtx = self.virtx()?;
+        for volume in &spec.volumes {
+            let Err(missing) = virtx.get_volume(&volume.volume).await else {
+                continue;
+            };
+            if missing.status() != Some(404) {
+                return Err(missing.into());
+            }
+            match virtx.create_volume(Some(&volume.volume)).await {
+                // Made by another session meanwhile.
+                Err(e) if e.status() == Some(409) => {}
+                made => drop(made?),
+            }
+        }
+
+        // The image is tagged by what its recipe declares, so the same recipe finds it again.
+        let declared = serde_json::to_vec(&spec.image).expect("a recipe serializes");
+        let tag = format!(
+            "ailoy-recipe:{}",
+            hex::encode(&Sha256::digest(&declared)[..16])
+        );
+        let image = virtx::ImageName::Tag { tag: tag.clone() };
+        let sandbox = match virtx.create_sandbox(&spec.create_args(image)).await {
+            Err(e) if e.status() == Some(404) => {
+                let job = virtx.build_image(spec.image.clone(), &tag);
+                let digest = job.complete(false).await?;
+                let image = virtx::ImageName::Digest { digest };
+                virtx.create_sandbox(&spec.create_args(image)).await?
+            }
+            made => made?,
+        };
+
+        for cmd in &spec.processes {
+            if let Err(e) = sandbox.exec(&virtx::SandboxExecArgs::new(cmd)).await {
+                drop(sandbox.remove().await);
+                return Err(e.into());
+            }
+        }
+        Ok(sandbox)
+    }
+
     fn virtx(&self) -> Result<virtx::Client, Error> {
         let virtx = self.provider.read().unwrap().virtx.clone();
         virtx

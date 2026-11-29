@@ -610,7 +610,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::agent::{TruncationPolicy, state::IMAGE_PLACEHOLDER};
+    use crate::agent::{SandboxSpec, TruncationPolicy, state::IMAGE_PLACEHOLDER};
     use crate::{
         agent::default_provider,
         datatype::Bytes,
@@ -1172,7 +1172,7 @@ mod tests {
     #[tokio::test]
     async fn test_a_sandbox_is_worked_in() {
         let (_, spec) = scripted("test-agent-sandbox", []);
-        let spec = spec.sandbox(virtx::SandboxCreateArgs::new("python:3.12-slim"));
+        let spec = spec.sandbox(SandboxSpec::new(virtx::Recipe::new("python:3.12-slim")));
         let sandbox = crate::test_sandbox().await;
         let agent = AgentRuntime::try_with_state(spec, AgentState::new(), Some(sandbox.clone()))
             .await
@@ -1199,7 +1199,7 @@ mod tests {
             .expect("making a sandbox with the index abin");
         let (_, spec) = scripted("test-agent-abins", []);
         let state = AgentState::new();
-        let spec = spec.sandbox(virtx::SandboxCreateArgs::new("python:3.12-slim"));
+        let spec = spec.sandbox(SandboxSpec::new(virtx::Recipe::new("python:3.12-slim")));
         let agent = AgentRuntime::try_with_state(spec, state, Some(with_abin.clone()))
             .await
             .unwrap();
@@ -1220,7 +1220,7 @@ mod tests {
         let name = "test-agent-uses";
         let (_, spec) = scripted(name, []);
         let mut uses_sandbox = spec.clone();
-        uses_sandbox.sandbox = Some(virtx::SandboxCreateArgs::new("python:3.12-slim"));
+        uses_sandbox.sandbox = Some(SandboxSpec::new(virtx::Recipe::new("python:3.12-slim")));
         let err = AgentRuntime::try_new(uses_sandbox).await.err().unwrap();
         assert!(err.to_string().contains("uses a sandbox"), "{err}");
         let sandbox = crate::test_sandbox().await;

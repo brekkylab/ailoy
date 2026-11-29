@@ -136,6 +136,7 @@ dependencies = [
  "scraper",
  "serde",
  "serde_json",
+ "sha2",
  "shellexpand",
  "strum",
  "strum_macros",

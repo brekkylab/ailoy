@@ -83,28 +83,27 @@ from virtx import Client
 
 async def main() -> None:
     # Starts virtx's server, fetched into its cache the first time.
-    client = Client.spawn()
-    await client.pull_image("python:3.12-slim-trixie").complete()
-    # Each agent's sandbox is made on this server, and removed as the agent closes.
-    ailoy.set_virtx(client)
+    with Client.spawn() as client:
+        # Each agent's sandbox is made on this server, its image built the first time, and
+        # removed as the agent closes.
+        ailoy.set_virtx(client)
 
-    agent = await Agent.from_spec(
-        {
+        spec = {
             # For openai, use "openai/gpt-6-luna"
             "model": "anthropic/claude-haiku-5-5",
             "instruction": "Write what you are asked for into /artifacts.",
-            "sandbox": {"image": {"type": "tag", "tag": "python:3.12-slim-trixie"}},
-        },
-    )
+            "sandbox": {"image": {"v": 1, "base": "python:3.12-slim-trixie", "steps": []}},
+        }
+        async with await Agent.from_spec(spec) as agent:
+            async for output in agent.run("Create a bar chart comparing the populations of European countries and save it as population.png."):
+                for part in output["message"]["contents"]:
+                    if part["type"] == "text":
+                        print(part["text"])
 
-    async for output in agent.run("Create a bar chart comparing the populations of European countries and save it to /artifacts/population.png."):
-        for part in output["message"]["contents"]:
-            if part["type"] == "text":
-                print(part["text"])
+            # The sandbox's files are reachable until the agent closes.
+            sandbox = await client.get_sandbox(agent.sandbox_id)
+            Path("population.png").write_bytes(await sandbox.read_file("artifacts/population.png"))
 
-    sandbox = await client.get_sandbox(agent.sandbox_id)
-    Path("population.png").write_bytes(await sandbox.read_file("artifacts/population.png"))
-    await agent.close()
 
 asyncio.run(main())
 ```
@@ -128,29 +127,33 @@ const { Client } = require('@brekkylab/virtx')
 async function main() {
   // Starts virtx's server, fetched into its cache the first time.
   const client = Client.spawn()
-  await client.pullImage('python:3.12-slim-trixie').complete()
-  // Each agent's sandbox is made on this server, and removed as the agent closes.
-  setVirtx(client)
+  try {
+    // Each agent's sandbox is made on this server, its image built the first time, and
+    // removed as the agent closes.
+    setVirtx(client)
 
-  const agent = await Agent.fromSpec(
-    {
+    const agent = await Agent.fromSpec({
       // For openai, use "openai/gpt-6-luna"
       model: 'anthropic/claude-haiku-5-5',
       instruction: 'Write what you are asked for into /artifacts.',
-      sandbox: { image: { type: 'tag', tag: 'python:3.12-slim-trixie' } },
-    },
-  )
+      sandbox: { image: { v: 1, base: 'python:3.12-slim-trixie', steps: [] } },
+    })
+    try {
+      for await (const { message } of agent.run('Create a bar chart comparing the populations of European countries and save it as population.png.')) {
+        for (const part of message.contents) {
+          if (part.type === 'text') console.log(part.text)
+        }
+      }
 
-  for await (const { message } of agent.run('Create a bar chart comparing the populations of European countries and save it to /artifacts/population.png.')) {
-    for (const part of message.contents) {
-      if (part.type === 'text') console.log(part.text)
+      // The sandbox's files are reachable until the agent closes.
+      const sandbox = await client.getSandbox(agent.sandboxId)
+      writeFileSync('population.png', await sandbox.readFile('artifacts/population.png'))
+    } finally {
+      await agent.close()
     }
+  } finally {
+    await client.close()
   }
-
-  const sandbox = await client.getSandbox(agent.sandboxId)
-  writeFileSync('population.png', await sandbox.readFile('artifacts/population.png'))
-  await agent.close()
-  await client.close()
 }
 
 main()
@@ -175,27 +178,27 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```rust
 use ailoy::{
     Agent,
-    agent::{AgentSpec, default_provider},
+    agent::{AgentSpec, SandboxSpec, default_provider},
     message::{Message, Part, Role},
 };
 use futures::StreamExt as _;
-use virtx::{Client, Files as _, SandboxCreateArgs};
+use virtx::{Client, Files as _, Recipe};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // Starts virtx's server, fetched into its cache the first time.
     let client = Client::spawn_virtx([] as [&str; 0]).await?;
-    client.pull_image("python:3.12-slim-trixie", None).complete(false).await?;
-    // Each agent's sandbox is made on this server, and removed as the agent closes.
+    // Each agent's sandbox is made on this server, its image built the first time, and
+    // removed as the agent closes.
     default_provider().write().unwrap().virtx = Some(client.clone());
 
     // For openai, use "openai/gpt-6-luna"
     let spec = AgentSpec::new("anthropic/claude-haiku-5-5")
         .instruction("Write what you are asked for into /artifacts.")
-        .sandbox(SandboxCreateArgs::new("python:3.12-slim-trixie"));
+        .sandbox(SandboxSpec::new(Recipe::new("python:3.12-slim-trixie")));
     let agent = Agent::from_spec(spec, Vec::new()).await?;
 
-    let query = Message::new(Role::User).with_contents([Part::text("Create a bar chart comparing the populations of European countries and save it to /artifacts/population.png.")]);
+    let query = Message::new(Role::User).with_contents([Part::text("Create a bar chart comparing the populations of European countries and save it as population.png.")]);
     let mut stream = std::pin::pin!(agent.run(&query));
     while let Some(output) = stream.next().await {
         let message = output?.message;

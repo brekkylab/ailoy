@@ -115,7 +115,7 @@ def test_set_virtx_takes_only_a_virtx_client():
 
 
 async def test_an_agent_using_a_sandbox_needs_a_virtx_client():
-    sandbox = {"image": {"type": "tag", "tag": "python:3.12-slim"}}
+    sandbox = {"image": {"v": 1, "base": "python:3.12-slim", "steps": []}}
     with pytest.raises(AiloyError, match="no virtx"):
         await Agent.from_spec({"model": MODEL, "sandbox": sandbox})
 
@@ -447,10 +447,10 @@ async def test_an_unknown_org_cannot_make_a_lang_model():
 
 async def test_the_agent_works_in_a_sandbox_made_for_it_until_it_closes():
     with Client.spawn() as client:
-        await client.pull_image("python:3.12-slim").complete()
         ailoy.set_virtx(client)
         try:
-            image = {"type": "tag", "tag": "python:3.12-slim"}
+            # The image is built of its recipe, as the agent is made.
+            image = {"v": 1, "base": "python:3.12-slim", "steps": [{"run": "echo built > /built"}]}
             sandbox = {"image": image, "network": False, "memory_mib": 1024}
             agent = await Agent.from_spec({"model": MODEL, "sandbox": sandbox})
             outputs = await run(agent, 'shell {"cmd": "echo made > /root/out.txt"}')
@@ -459,6 +459,7 @@ async def test_the_agent_works_in_a_sandbox_made_for_it_until_it_closes():
             # The caller reaches its files through its own client, until the agent closes.
             sandbox = await client.get_sandbox(agent.sandbox_id)
             assert await sandbox.read_text("root/out.txt") == "made\n"
+            assert await sandbox.read_text("built") == "built\n"
             await agent.close()
             with pytest.raises(VirtxError) as gone:
                 await client.get_sandbox(sandbox.id)

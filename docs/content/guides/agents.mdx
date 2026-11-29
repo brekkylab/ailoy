@@ -45,7 +45,7 @@ ailoy.set_virtx(client)
 spec = {
     "model": "anthropic/claude-haiku-5-5",
     "instruction": "Answer in one sentence.",
-    "sandbox": {"image": {"type": "tag", "tag": "python:3.12-slim-trixie"}},
+    "sandbox": {"image": {"v": 1, "base": "python:3.12-slim-trixie", "steps": []}},
 }
 agent = await Agent.from_spec(spec, history=saved_messages)
 ```
@@ -62,7 +62,7 @@ setVirtx(client)
 const spec = {
   model: 'anthropic/claude-haiku-5-5',
   instruction: 'Answer in one sentence.',
-  sandbox: { image: { type: 'tag', tag: 'python:3.12-slim-trixie' } },
+  sandbox: { image: { v: 1, base: 'python:3.12-slim-trixie', steps: [] } },
 }
 const agent = await Agent.fromSpec(spec, { history: savedMessages })
 ```
@@ -83,7 +83,7 @@ default_provider().write().unwrap().virtx = Some(client.clone());
 let spec: AgentSpec = serde_json::from_value(json!({
     "model": "anthropic/claude-haiku-5-5",
     "instruction": "Answer in one sentence.",
-    "sandbox": {"image": {"type": "tag", "tag": "python:3.12-slim-trixie"}},
+    "sandbox": {"image": {"v": 1, "base": "python:3.12-slim-trixie", "steps": []}},
 }))?;
 let agent = Agent::from_spec(spec, saved_messages).await?;
 ```
@@ -92,7 +92,7 @@ let agent = Agent::from_spec(spec, saved_messages).await?;
 </TabItem>
 </Tabs>
 
-A spec says what sandbox the agent works in (`sandbox`, virtx's sandbox args). A sandbox brings the shell and file tools without the spec listing them, and one with the `browser` abin the `browser` and `browser_screenshot` tools ([Using a browser](/docs/guides/using-browser/)). A tool the spec names itself, such as its own `shell`, is used in place of the sandbox's.
+A spec says what sandbox the agent works in (`sandbox`): the recipe of the image it is made of, what runs in it in the background, and how it is set up. A sandbox brings the shell and file tools without the spec listing them, and one with the `browser` abin the `browser` and `browser_screenshot` tools ([Using a browser](/docs/guides/using-browser/)). A tool the spec names itself, such as its own `shell`, is used in place of the sandbox's.
 
 The sandbox is made on the virtx server of the client given to `set_virtx` (`setVirtx` in Node.js, the default provider's `virtx` in Rust); [Giving an agent a sandbox](/docs/guides/sandbox/) covers what it can be made of.
 

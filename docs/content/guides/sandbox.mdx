@@ -15,7 +15,7 @@ This page covers what an agent needs from a sandbox. [virtx's docs](https://virt
 
 ## Making an agent's sandbox
 
-`set_virtx(client)` (`setVirtx` in Node.js; the default provider's `virtx` in Rust) gives Ailoy the virtx client it makes sandboxes with. A spec with a `sandbox`, virtx's sandbox args, then works in a sandbox made of it, and gets a shell and file tools that run there; [Tools](/docs/guides/tools/#a-shell-and-files) lists them. Here an image with matplotlib is built on the server, an agent's sandbox is made from it, and the agent's chart is read out of the sandbox before the agent closes:
+`set_virtx(client)` (`setVirtx` in Node.js; the default provider's `virtx` in Rust) gives Ailoy the virtx client it makes sandboxes with. A spec with a `sandbox` then works in a sandbox made as it says, and gets a shell and file tools that run there; [Tools](/docs/guides/tools/#a-shell-and-files) lists them. The spec carries the image's recipe, so it makes the same sandbox on any server. Here the agent's sandbox is made of an image with matplotlib, and the agent's chart is read out of the sandbox before the agent closes:
 
 <Tabs syncKey="lang">
 
@@ -27,22 +27,25 @@ from pathlib import Path
 
 import ailoy
 from ailoy import Agent
-from virtx import Client, Recipe
+from virtx import Client
 
 
 async def main() -> None:
     client = Client.spawn()
     ailoy.set_virtx(client)
 
-    # Kept on the server under its tag: later sandboxes boot it without building again.
-    recipe = Recipe("python:3.12-slim-trixie").run("pip install --no-cache-dir matplotlib")
-    await client.build_image(recipe, "plot:latest").complete()
+    # Built the first time a sandbox needs it, and kept on the server for the next.
+    recipe = {
+        "v": 1,
+        "base": "python:3.12-slim-trixie",
+        "steps": [{"run": "pip install --no-cache-dir matplotlib"}],
+    }
 
     agent = await Agent.from_spec(
         {
             "model": "anthropic/claude-haiku-5-5",
             "instruction": "Write what you are asked for into /artifacts.",
-            "sandbox": {"image": {"type": "tag", "tag": "plot:latest"}},
+            "sandbox": {"image": recipe},
         },
     )
     async for _ in agent.run("Plot y = x^2 for x from -5 to 5 into /artifacts/square.png."):
@@ -63,21 +66,24 @@ asyncio.run(main())
 ```js
 const { writeFileSync } = require('node:fs')
 const { Agent, setVirtx } = require('@brekkylab/ailoy')
-const { Client, Recipe } = require('@brekkylab/virtx')
+const { Client } = require('@brekkylab/virtx')
 
 async function main() {
   const client = Client.spawn()
   setVirtx(client)
 
-  // Kept on the server under its tag: later sandboxes boot it without building again.
-  const recipe = new Recipe('python:3.12-slim-trixie').run('pip install --no-cache-dir matplotlib')
-  await client.buildImage(recipe, 'plot:latest').complete()
+  // Built the first time a sandbox needs it, and kept on the server for the next.
+  const recipe = {
+    v: 1,
+    base: 'python:3.12-slim-trixie',
+    steps: [{ run: 'pip install --no-cache-dir matplotlib' }],
+  }
 
   const agent = await Agent.fromSpec(
     {
       model: 'anthropic/claude-haiku-5-5',
       instruction: 'Write what you are asked for into /artifacts.',
-      sandbox: { image: { type: 'tag', tag: 'plot:latest' } },
+      sandbox: { image: recipe },
     },
   )
   for await (const _ of agent.run('Plot y = x^2 for x from -5 to 5 into /artifacts/square.png.'));
@@ -98,24 +104,23 @@ main()
 ```rust
 use ailoy::{
     Agent,
-    agent::{AgentSpec, default_provider},
+    agent::{AgentSpec, SandboxSpec, default_provider},
     message::{Message, Part, Role},
 };
 use futures::StreamExt as _;
-use virtx::{Client, Files as _, Recipe, SandboxCreateArgs};
+use virtx::{Client, Files as _, Recipe};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let client = Client::spawn_virtx([] as [&str; 0]).await?;
     default_provider().write().unwrap().virtx = Some(client.clone());
 
-    // Kept on the server under its tag: later sandboxes boot it without building again.
+    // Built the first time a sandbox needs it, and kept on the server for the next.
     let recipe = Recipe::new("python:3.12-slim-trixie").step("pip install --no-cache-dir matplotlib");
-    client.build_image(recipe, "plot:latest").complete(false).await?;
 
     let spec = AgentSpec::new("anthropic/claude-haiku-5-5")
         .instruction("Write what you are asked for into /artifacts.")
-        .sandbox(SandboxCreateArgs::new("plot:latest"));
+        .sandbox(SandboxSpec::new(recipe));
     let agent = Agent::from_spec(spec, Vec::new()).await?;
     let query = Message::new(Role::User)
         .with_contents([Part::text("Plot y = x^2 for x from -5 to 5 into /artifacts/square.png.")]);
@@ -149,7 +154,7 @@ A volume the spec names is made, empty, when virtx does not have it yet. `{user}
 
 ```json
 "sandbox": {
-  "image": {"type": "tag", "tag": "python:3.12-slim-trixie"},
+  "image": {"v": 1, "base": "python:3.12-slim-trixie", "steps": []},
   "volumes": [{"volume": "home-{user}", "path": "/home/user"}]
 }
 ```
@@ -172,6 +177,10 @@ So:
 - The files you hand the agent or want back go on a volume.
 
 The examples in `examples/` all work this way: they build their image once, put their skill and inputs on named volumes, and copy the results back at the end.
+
+### Building an image from its recipe
+
+The spec's `image` is a recipe, built the first time a sandbox needs it, and kept on the server under a tag named by what it declares, `ailoy-recipe:<hash>`: a later sandbox of the same recipe boots it without building again, and a changed recipe is built anew. A recipe with no steps, such as `{"v": 1, "base": "python:3.12-slim-trixie", "steps": []}`, is its base image as a registry has it. The first agent of a recipe waits for its build.
 
 ### Building an image from a shell
 
@@ -201,10 +210,12 @@ An agent's work is in two places: its history, and its sandbox's files. To carry
 
 ## Sandbox options
 
-`sandbox` takes virtx's sandbox args in their JSON form, the image as `{"type": "tag", "tag": "..."}` and these options, among others, with the same snake_case keys in Python and Node.js. Rust sets them on `SandboxCreateArgs`. What each means for an agent:
+`sandbox` takes its `image` and these options, with the same snake_case keys in Python and Node.js. Rust sets them on `SandboxSpec`. Past `image` and `processes`, they are virtx's sandbox args, but a `name`. What each means for an agent:
 
 | Option | For the agent | virtx docs |
 | --- | --- | --- |
+| `image` | What its commands find installed: a recipe as virtx writes one, `{"v": 1, "base": "...", "steps": [{"run": "..."}]}`. Rust takes virtx's `Recipe`. | [Images](https://virtx.sh/docs/guides/images/) |
+| `processes` (`.process(cmd)` in Rust) | Commands started in the background as the sandbox is made, such as a server it works against, each an argv. The agent starts without waiting for them. | |
 | `volumes` | Where it reads your files and leaves its results. | [Mounting volumes](https://virtx.sh/docs/guides/mounting-volumes/) |
 | `network` | Whether its commands reach the internet. On unless turned off. `web_search` and `web_fetch` run in your program, not the sandbox, so they work either way. | [Networks and ports](https://virtx.sh/docs/guides/networks-ports/) |
 | `ports` | A server it starts in the sandbox, reached from outside. | [Networks and ports](https://virtx.sh/docs/guides/networks-ports/) |
@@ -220,9 +231,8 @@ virtx's errors carry a `source` (`server`, `job`, `transport` or `client`) and, 
 
 | What you see | Why, and what to do |
 | --- | --- |
-| `` `<command>` exited with <code> `` from `build_image(...).complete()` | A step of the recipe failed. The job's log, printed above it by step (`STEP 1/2: …`), shows the command's output. |
-| `<image>: not found, or private and pulled without credentials` | The image name is wrong, or the image is private. |
-| `no image here is tagged <tag>: pull it first` (status `404`) | Pull or build the image before making an agent whose sandbox boots it. |
+| `` `<command>` exited with <code> `` from `from_spec` | A step of the spec's recipe failed. The job's log, printed above it by step (`STEP 1/2: …`), shows the command's output. |
+| `<image>: not found, or private and pulled without credentials` | The recipe's base is misnamed, or the image is private. |
 | `this server has no virtx to make or reach a sandbox on` (status `422`) | Give Ailoy a virtx client with `set_virtx` before making an agent with a sandbox. |
 | `the spec's sandbox mounts a volume of its user, and the session has none` (status `422`) | Start the session with a `user`, or take `{user}` out of the volume's name. |
 | `status` `400`, such as `abins: this server has no program called …` | An option is out of range or unknown. The message names it. |

@@ -30,7 +30,7 @@ test('the sandboxes are made only with a virtx client', () => {
 })
 
 test('an agent using a sandbox needs a virtx client', async () => {
-  const sandbox = { image: { type: 'tag', tag: 'python:3.12-slim' } }
+  const sandbox = { image: { v: 1, base: 'python:3.12-slim', steps: [] } }
   await assert.rejects(Agent.fromSpec({ model: 'anthropic/claude-sonnet-5-5', sandbox }), {
     message: /no virtx/,
   })
@@ -430,12 +430,12 @@ test('an agent runs its console tools in a sandbox made for it, until it closes'
   t.after(() => server.close())
   const client = Client.spawn()
   t.after(() => client.close())
-  await client.pullImage('python:3.12-slim').complete()
   ailoy.setVirtx(client)
   t.after(() => ailoy.setVirtx(null))
 
   serve('fake-shell', server)
-  const image = { type: 'tag', tag: 'python:3.12-slim' }
+  // The image is built of its recipe, as the agent is made.
+  const image = { v: 1, base: 'python:3.12-slim', steps: [{ run: 'echo built > /built' }] }
   const sandbox = { image, network: false, memory_mib: 1024 }
   const agent = await Agent.fromSpec({ model: 'fake-shell/model', sandbox })
   const outputs = []
@@ -445,6 +445,7 @@ test('an agent runs its console tools in a sandbox made for it, until it closes'
   // The caller reaches its files through its own client, until the agent closes.
   const made = await client.getSandbox(agent.sandboxId)
   assert.equal(await made.readText('tmp/out.txt'), 'made\n')
+  assert.equal(await made.readText('built'), 'built\n')
   await agent.close()
   await assert.rejects(client.getSandbox(made.id), { status: 404 })
 })
