@@ -52,11 +52,11 @@ pub struct ProjectMemberSetArgs {
     pub role: Role,
 }
 
-/// How a project's app users sign in: `PUT /projects/{name}/app-sign-in`'s body, and as the
+/// How a project's app users sign in: `PUT /projects/{name}/app-auth`'s body, and as the
 /// server answers it. An app's user is one whose bearer token is a JSON Web Token `issuer`
 /// signed for `audience`, by its `sub`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct AppSignIn {
+pub struct AppAuth {
     /// The issuer, as its tokens' `iss` has it: an `https` URL, its keys found through the
     /// OpenID Connect discovery document under it, unless `jwks_uri` is given.
     pub issuer: String,
@@ -70,10 +70,10 @@ pub struct AppSignIn {
     pub jwks_uri: Option<String>,
 }
 
-impl AppSignIn {
+impl AppAuth {
     /// The users of `issuer` in tokens for `audience`.
-    pub fn new(issuer: impl Into<String>, audience: impl Into<String>) -> AppSignIn {
-        AppSignIn {
+    pub fn new(issuer: impl Into<String>, audience: impl Into<String>) -> AppAuth {
+        AppAuth {
             issuer: issuer.into(),
             audience: audience.into(),
             jwks_uri: None,

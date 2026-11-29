@@ -14,7 +14,7 @@ use ailoy_core::{
     message::Message,
     model::{MODEL_KEY_HEADER, ModelKeyPutArgs, ModelListOutputItem},
     project::{
-        AppSignIn, ProjectCreateArgs, ProjectListOutputItem, ProjectMemberListOutputItem,
+        AppAuth, ProjectCreateArgs, ProjectListOutputItem, ProjectMemberListOutputItem,
         ProjectMemberSetArgs, Role,
     },
     tool::{MCPServerListOutputItem, MCPServerPutArgs, ToolDesc},
@@ -60,10 +60,10 @@ pub fn admin_router(projects: Arc<Projects>) -> Router {
         .route("/projects/", get(list_projects).post(create_project))
         .route("/projects/{name}", axum::routing::delete(remove_project))
         .route(
-            "/projects/{name}/app-sign-in",
-            get(get_app_sign_in)
-                .put(set_app_sign_in)
-                .delete(remove_app_sign_in),
+            "/projects/{name}/app-auth",
+            get(get_app_auth)
+                .put(set_app_auth)
+                .delete(remove_app_auth),
         )
         .route("/projects/{name}/members/", get(list_members))
         .route(
@@ -234,33 +234,33 @@ async fn remove_project(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn get_app_sign_in(
+async fn get_app_auth(
     State(projects): State<Arc<Projects>>,
     caller: Caller,
     Path(name): Path<String>,
-) -> Result<Json<Option<AppSignIn>>, Refused> {
-    Ok(Json(projects.app_sign_in(&caller, &name).await?))
+) -> Result<Json<Option<AppAuth>>, Refused> {
+    Ok(Json(projects.app_auth(&caller, &name).await?))
 }
 
-async fn set_app_sign_in(
+async fn set_app_auth(
     State(projects): State<Arc<Projects>>,
     caller: Caller,
     Path(name): Path<String>,
     body: Bytes,
-) -> Result<Json<AppSignIn>, Refused> {
-    let args: AppSignIn = Refused::args(&body)?;
+) -> Result<Json<AppAuth>, Refused> {
+    let args: AppAuth = Refused::args(&body)?;
     projects
-        .set_app_sign_in(&caller, &name, Some(args.clone()))
+        .set_app_auth(&caller, &name, Some(args.clone()))
         .await?;
     Ok(Json(args))
 }
 
-async fn remove_app_sign_in(
+async fn remove_app_auth(
     State(projects): State<Arc<Projects>>,
     caller: Caller,
     Path(name): Path<String>,
 ) -> Result<StatusCode, Refused> {
-    projects.set_app_sign_in(&caller, &name, None).await?;
+    projects.set_app_auth(&caller, &name, None).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

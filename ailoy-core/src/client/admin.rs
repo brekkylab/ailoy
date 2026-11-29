@@ -15,7 +15,7 @@ use crate::{
     message::{Message, MessageDeltaOutput},
     model::{ModelKeyPutArgs, ModelListOutputItem},
     project::{
-        AppSignIn, ProjectCreateArgs, ProjectListOutputItem, ProjectMemberListOutputItem,
+        AppAuth, ProjectCreateArgs, ProjectListOutputItem, ProjectMemberListOutputItem,
         ProjectMemberSetArgs, Role,
     },
     tool::{MCPServerListOutputItem, MCPServerPutArgs, ToolDesc},
@@ -103,25 +103,25 @@ impl Client {
 
     /// How the app users of the project `name` sign in, where the caller is a member: none,
     /// where it lets none in.
-    pub async fn get_app_sign_in(&self, name: impl AsRef<str>) -> Result<Option<AppSignIn>, Error> {
-        let path = format!("/projects/{}/app-sign-in", segment(name.as_ref()));
+    pub async fn get_app_auth(&self, name: impl AsRef<str>) -> Result<Option<AppAuth>, Error> {
+        let path = format!("/projects/{}/app-auth", segment(name.as_ref()));
         self.inner.get(&path).await
     }
 
-    /// Let the app users of the project `name` sign in as `sign_in` says, where the caller owns
+    /// Let the app users of the project `name` sign in as `auth` says, where the caller owns
     /// it. Refused for an issuer or a key set at no `https` URL.
-    pub async fn set_app_sign_in(
+    pub async fn set_app_auth(
         &self,
         name: impl AsRef<str>,
-        sign_in: &AppSignIn,
-    ) -> Result<AppSignIn, Error> {
-        let path = format!("/projects/{}/app-sign-in", segment(name.as_ref()));
-        self.inner.put(&path, sign_in).await
+        auth: &AppAuth,
+    ) -> Result<AppAuth, Error> {
+        let path = format!("/projects/{}/app-auth", segment(name.as_ref()));
+        self.inner.put(&path, auth).await
     }
 
     /// Let no app's user of the project `name` in, where the caller owns it.
-    pub async fn remove_app_sign_in(&self, name: impl AsRef<str>) -> Result<(), Error> {
-        let path = format!("/projects/{}/app-sign-in", segment(name.as_ref()));
+    pub async fn remove_app_auth(&self, name: impl AsRef<str>) -> Result<(), Error> {
+        let path = format!("/projects/{}/app-auth", segment(name.as_ref()));
         self.inner.delete(&path).await
     }
 

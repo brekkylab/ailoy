@@ -162,20 +162,20 @@ mod tests {
         let mut acme = ProjectRecord {
             name: "acme".to_owned(),
             members: [("alice".to_owned(), Role::Owner)].into(),
-            app_sign_in: None,
+            app_auth: None,
         };
         assert!(membership.create(&acme).await.unwrap());
         assert!(!membership.create(&acme).await.unwrap());
         let other = ProjectRecord {
             name: "a.b".to_owned(),
             members: Default::default(),
-            app_sign_in: None,
+            app_auth: None,
         };
         assert!(membership.create(&other).await.unwrap());
         let bad = ProjectRecord {
             name: "../x".to_owned(),
             members: Default::default(),
-            app_sign_in: None,
+            app_auth: None,
         };
         assert!(membership.create(&bad).await.is_err());
 

@@ -19,7 +19,7 @@ use ailoy_core::{
     message::{Message, MessageDeltaOutput},
     model::{ModelKeyProvider, ModelListOutputItem},
     project::{
-        AppSignIn, ProjectListOutputItem, ProjectMemberListOutputItem, Role, is_project_name,
+        AppAuth, ProjectListOutputItem, ProjectMemberListOutputItem, Role, is_project_name,
     },
     tool::{MCPServerListOutputItem, MCPServerPutArgs, ToolDesc},
 };
@@ -173,7 +173,7 @@ impl Projects {
         let project = ProjectRecord {
             name: name.to_owned(),
             members,
-            app_sign_in: None,
+            app_auth: None,
         };
         match self
             .membership
@@ -245,32 +245,32 @@ impl Projects {
     }
 
     /// How the app users of the project `name` sign in, where `caller` is a member of it.
-    pub async fn app_sign_in(
+    pub async fn app_auth(
         &self,
         caller: &Caller,
         name: &str,
-    ) -> Result<Option<AppSignIn>, Error> {
-        Ok(self.record(caller, name, Role::Member).await?.app_sign_in)
+    ) -> Result<Option<AppAuth>, Error> {
+        Ok(self.record(caller, name, Role::Member).await?.app_auth)
     }
 
-    /// Let the app users of the project `name` sign in as `sign_in` says, or with `None` let none
+    /// Let the app users of the project `name` sign in as `auth` says, or with `None` let none
     /// in, where `caller` owns it: refused for an issuer or a key set at no `https` URL, as the
     /// server fetches its keys from there.
-    pub async fn set_app_sign_in(
+    pub async fn set_app_auth(
         &self,
         caller: &Caller,
         name: &str,
-        sign_in: Option<AppSignIn>,
+        auth: Option<AppAuth>,
     ) -> Result<(), Error> {
-        if let Some(sign_in) = &sign_in {
-            let urls = std::iter::once(&sign_in.issuer).chain(&sign_in.jwks_uri);
+        if let Some(auth) = &auth {
+            let urls = std::iter::once(&auth.issuer).chain(&auth.jwks_uri);
             if let Some(url) = urls.into_iter().find(|url| !url.starts_with("https://")) {
                 let why = format!("{url:?} is no https URL, as an issuer's keys are fetched from");
                 return Err(Error::InvalidArgs(why));
             }
         }
         let mut project = self.record(caller, name, Role::Owner).await?;
-        project.app_sign_in = sign_in;
+        project.app_auth = auth;
         if !self
             .membership
             .update(&project)
@@ -280,7 +280,7 @@ impl Projects {
             return Err(Error::Forbidden(format!("no project here is {name:?}")));
         }
         if let Some(reached) = self.reached.lock().unwrap().get(name) {
-            reached.sign_in_by(project.app_sign_in.as_ref());
+            reached.auth_by(project.app_auth.as_ref());
         }
         Ok(())
     }
@@ -302,7 +302,7 @@ impl Projects {
         }
     }
 
-    /// The project `name`, made as it is first reached, its app sign-in, model keys and MCP
+    /// The project `name`, made as it is first reached, its app auth, model keys and MCP
     /// servers set and reached again then: none, for a name the membership has no project of. An app's
     /// request reaches it so, its user signed in by the project.
     pub async fn reach(&self, name: &str) -> anyhow::Result<Option<Project>> {
@@ -321,8 +321,8 @@ impl Projects {
             name: name.into(),
             provider: Arc::new(RwLock::new(provider)),
         };
-        if let Some(sign_in) = &record.app_sign_in {
-            project.sign_in_by(Some(sign_in));
+        if let Some(auth) = &record.app_auth {
+            project.auth_by(Some(auth));
         }
         for (org, key) in project.store().list_model_keys().await? {
             if let Err(e) = project.provider.write().unwrap().models.set_key(&org, key) {
@@ -358,13 +358,13 @@ impl Project {
         &self.provider
     }
 
-    /// Let its app users sign in as `sign_in` says, or with none let none in.
-    fn sign_in_by(&self, sign_in: Option<&AppSignIn>) {
-        let users = sign_in.map(|sign_in| {
+    /// Let its app users sign in as `auth` says, or with none let none in.
+    fn auth_by(&self, auth: Option<&AppAuth>) {
+        let users = auth.map(|auth| {
             let jwt = Jwt::new(
-                sign_in.issuer.clone(),
-                sign_in.audience.clone(),
-                sign_in.jwks_uri.clone(),
+                auth.issuer.clone(),
+                auth.audience.clone(),
+                auth.jwks_uri.clone(),
             );
             Arc::new(jwt) as Arc<dyn AppUsers>
         });
@@ -940,30 +940,30 @@ mod tests {
         let let_in = || reached.provider().read().unwrap().app_users.is_some();
         assert!(!let_in());
 
-        let sign_in = AppSignIn::new("https://accounts.example", "my-app");
+        let auth = AppAuth::new("https://accounts.example", "my-app");
         let refused = projects
-            .set_app_sign_in(&bob, "acme", Some(sign_in.clone()))
+            .set_app_auth(&bob, "acme", Some(auth.clone()))
             .await;
         assert!(matches!(refused, Err(Error::Forbidden(_))));
-        let plain = AppSignIn::new("http://10.0.0.1", "my-app");
-        let refused = projects.set_app_sign_in(&alice, "acme", Some(plain)).await;
+        let plain = AppAuth::new("http://10.0.0.1", "my-app");
+        let refused = projects.set_app_auth(&alice, "acme", Some(plain)).await;
         assert!(matches!(refused, Err(Error::InvalidArgs(_))));
 
         projects
-            .set_app_sign_in(&alice, "acme", Some(sign_in.clone()))
+            .set_app_auth(&alice, "acme", Some(auth.clone()))
             .await
             .unwrap();
         assert_eq!(
-            projects.app_sign_in(&bob, "acme").await.unwrap(),
-            Some(sign_in)
+            projects.app_auth(&bob, "acme").await.unwrap(),
+            Some(auth)
         );
         assert!(let_in());
 
         projects
-            .set_app_sign_in(&alice, "acme", None)
+            .set_app_auth(&alice, "acme", None)
             .await
             .unwrap();
-        assert_eq!(projects.app_sign_in(&bob, "acme").await.unwrap(), None);
+        assert_eq!(projects.app_auth(&bob, "acme").await.unwrap(), None);
         assert!(!let_in());
     }
 }

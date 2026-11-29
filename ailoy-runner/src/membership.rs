@@ -5,7 +5,7 @@
 
 use std::{collections::BTreeMap, sync::Mutex};
 
-use ailoy_core::project::{AppSignIn, Role};
+use ailoy_core::project::{AppAuth, Role};
 use futures::future::{BoxFuture, FutureExt as _};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -38,7 +38,7 @@ pub struct ProjectRecord {
     pub members: BTreeMap<String, Role>,
     /// How its app users sign in: none lets no app's user in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub app_sign_in: Option<AppSignIn>,
+    pub app_auth: Option<AppAuth>,
 }
 
 /// The projects a server has, each with its members. An `Err` is the keeper's own failure, not
@@ -77,7 +77,7 @@ impl MemoryMembership {
             let project = ProjectRecord {
                 name: name.clone(),
                 members,
-                app_sign_in: None,
+                app_auth: None,
             };
             (name, project)
         });

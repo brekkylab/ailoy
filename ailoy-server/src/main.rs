@@ -43,7 +43,7 @@
 //!   members, by name, `default` among them whether or not it is given. A name is lower-case
 //!   letters, digits, `.`, `_` and `-`, starting with neither `.` nor `-`. A project's
 //!   `app_users` is how an app's user of it signs in, set in place of how it was
-//!   (`PUT /projects/{name}/app-sign-in`, which its owner sets otherwise): one whose bearer token
+//!   (`PUT /projects/{name}/app-auth`, which its owner sets otherwise): one whose bearer token
 //!   is a JSON Web Token `issuer` signed for `audience`, by its `sub`, the issuer's keys found
 //!   through its OpenID Connect discovery document, or at `jwks_uri` where given. A project with
 //!   none lets no app's user in.
@@ -61,7 +61,7 @@ use std::{
 
 use ailoy_core::{
     agent::{AgentProvider, DEFAULT_PROJECT},
-    project::{AppSignIn, is_project_name},
+    project::{AppAuth, is_project_name},
 };
 use ailoy_runner::{
     Jwt, Server, Tls,
@@ -130,9 +130,9 @@ fn email() -> String {
 #[serde(deny_unknown_fields)]
 struct ProjectConfig {
     /// How an app's user of the project signs in, in place of how it was set
-    /// (`PUT /projects/{name}/app-sign-in`).
+    /// (`PUT /projects/{name}/app-auth`).
     #[serde(default)]
-    app_users: Option<AppSignIn>,
+    app_users: Option<AppAuth>,
 }
 
 #[derive(Deserialize)]
@@ -218,14 +218,14 @@ async fn main() -> anyhow::Result<()> {
                 let made = ProjectRecord {
                     name,
                     members: Default::default(),
-                    app_sign_in: None,
+                    app_auth: None,
                 };
                 membership.create(&made).await?;
                 made
             }
         };
-        if let Some(sign_in) = project.app_users {
-            kept.app_sign_in = Some(sign_in);
+        if let Some(auth) = project.app_users {
+            kept.app_auth = Some(auth);
             membership.update(&kept).await?;
         }
     }
@@ -252,7 +252,7 @@ async fn main() -> anyhow::Result<()> {
 }
 
 /// Each project the built-in provider, with its files under `home/projects/<name>/`, and the
-/// server's virtx and models; its app sign-in is its record's, which `Projects` sets.
+/// server's virtx and models; its app auth is its record's, which `Projects` sets.
 struct ProjectsAt {
     home: PathBuf,
     virtx: Option<virtx::Client>,
