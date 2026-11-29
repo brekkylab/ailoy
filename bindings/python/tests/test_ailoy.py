@@ -323,8 +323,7 @@ async def test_a_tool_that_raises_answers_with_the_error():
     desc = tool("broken", broken)
     agent = await AgentBuilder(MODEL).tool(desc).build()
     outputs = await run(agent, 'broken {"city": "Jeju"}')
-    value = outputs[1]["message"]["contents"][0]["value"]
-    assert value.startswith("error: RuntimeError: no data for Jeju")
+    assert outputs[1]["message"]["contents"] == [{"type": "text", "text": "error: no data for Jeju"}]
 
 
 async def test_run_stream_yields_deltas():

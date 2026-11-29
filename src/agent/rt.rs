@@ -19,7 +19,7 @@ use crate::{
     datatype::Value,
     message::{Delta as _, FinishReason, Message, MessageDeltaOutput, MessageOutput, Part, Role},
     model::{InferLangModel, LangModelOptions, RequestRefused, create_lang_model},
-    tool::{ToolDesc, ToolFunc, create_tool, r#impl::get_web_search_tool_factory},
+    tool::{ToolDesc, ToolFunc, create_tool, r#impl::get_web_search_tool_factory, tool_error},
 };
 
 /// Per-part size limit for tool results, past which the middle is cut out.
@@ -482,12 +482,6 @@ fn mend_refusal(history: &mut [Message], error: &anyhow::Error) -> Option<Vec<Me
 fn restore_results(history: &mut [Message], saved: Vec<Message>) {
     let from = history.len() - saved.len();
     history[from..].clone_from_slice(&saved);
-}
-
-fn tool_error(id: String, text: impl Into<String>) -> Message {
-    Message::new(Role::Tool)
-        .with_contents([Part::text(text)])
-        .with_id(id)
 }
 
 /// Run one tool call to its result, the last message its stream yields.

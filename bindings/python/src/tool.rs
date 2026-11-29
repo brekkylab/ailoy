@@ -10,36 +10,17 @@
 
 use std::sync::Arc;
 
-use ailoy::{
-    datatype::Value,
-    message::{FinishReason, Message, MessageOutput, Part, Role},
-    tool::ToolFunc,
-};
-use futures::StreamExt as _;
+use ailoy::{datatype::Value, tool::ToolFunc, tool_func};
 use pyo3::{prelude::*, types::PyDict};
 use pyo3_async_runtimes::{TaskLocals, into_future_with_locals, tokio::get_current_locals};
 
 use crate::convert::{from_py, to_py};
 
-/// A raise becomes the result `"error: ValueError: ..."` instead of ending the turn, so the
-/// model can try differently.
+/// A callback failure becomes a text result so the model can recover.
 pub fn tool_func(func: Py<PyAny>) -> ToolFunc {
     let func = Arc::new(func);
-    ToolFunc::new(move |args, id| {
-        let func = func.clone();
-        futures::stream::once(async move {
-            let value = call(func, args)
-                .await
-                .unwrap_or_else(|e| Value::string(format!("error: {e}")));
-            MessageOutput {
-                message: Message::new(Role::Tool)
-                    .with_contents([Part::value(value)])
-                    .with_id(id),
-                finish_reason: FinishReason::Stop {},
-                usage: None,
-            }
-        })
-        .boxed()
+    tool_func!(async |args: Value| -> Result<Value, String> with [func = func.clone()] {
+        call(func, args).await.map_err(|error| Python::attach(|py| error.value(py).to_string()))
     })
 }
 
