@@ -72,8 +72,8 @@ pub enum Error {
     Store(anyhow::Error),
 }
 
-/// What makes a project as it is first reached, as a server sets it up: its store, its sign-in,
-/// its tools and models; and removes what it kept, as the project is. A function of the
+/// What makes a project as it is first reached, as a server sets it up: its store, its tools
+/// and models, its app auth set from its record then; and removes what it kept, as the project is. A function of the
 /// project's name is one, which keeps nothing to remove.
 pub trait ProjectMaker: Send + Sync {
     /// The project `name`, which its [`Membership`] has.
@@ -261,6 +261,8 @@ impl Projects {
                 return Err(Error::InvalidArgs(why));
             }
         }
+        // Held so that a project being made meanwhile is made with the record as it is updated.
+        let _making = self.making.lock().await;
         let mut project = self.record(caller, name, Role::Owner).await?;
         project.app_auth = auth;
         if !self
@@ -309,9 +311,7 @@ impl Projects {
             return Ok(None);
         };
         let project = self.maker.make(name)?;
-        if let Some(auth) = &record.app_auth {
-            project.auth_by(Some(auth));
-        }
+        project.auth_by(record.app_auth.as_ref());
         for (org, key) in project.store().list_model_keys().await? {
             if let Err(e) = project.provider.write().unwrap().models.set_key(&org, key) {
                 log::warn!("setting the key of '{org}' of the project '{name}': {e:#}");
@@ -365,8 +365,13 @@ impl Project {
         self
     }
 
-    /// Let in the app users `authenticator` names, until its owner sets its app auth.
-    pub fn with_app_authenticator(self, authenticator: Arc<dyn AppAuthenticator>) -> Project {
+    /// Let in the app users `authenticator` names: a sign-in for tests, which need no issuer
+    /// of JSON Web Tokens. A server's project lets in those its app auth names alone.
+    #[cfg(test)]
+    pub(crate) fn with_app_authenticator(
+        self,
+        authenticator: Arc<dyn AppAuthenticator>,
+    ) -> Project {
         *self.app_authenticator.write().unwrap() = Some(authenticator);
         self
     }
