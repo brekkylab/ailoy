@@ -455,7 +455,7 @@ async fn run_app(
 }
 
 /// The bearer token `headers` carry, if they do.
-fn bearer(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
     let authorization = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     authorization.strip_prefix("Bearer ")
 }
@@ -494,7 +494,7 @@ async fn turn(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use ailoy_core::{
         AppClient, Client,
         agent::{AgentSpec, SandboxSpec},
@@ -513,7 +513,7 @@ mod tests {
     use crate::{membership::MemoryMembership, project::Project};
 
     /// `project` alone.
-    fn one(project: Project) -> Arc<Projects> {
+    pub(crate) fn one(project: Project) -> Arc<Projects> {
         Arc::new(Projects::one(project))
     }
 
@@ -785,7 +785,7 @@ mod tests {
     }
 
     /// The default project of [`parrot_project`].
-    fn parrots(spec: AgentSpec, virtx: Option<virtx::Client>) -> Project {
+    pub(crate) fn parrots(spec: AgentSpec, virtx: Option<virtx::Client>) -> Project {
         parrot_project(DEFAULT_PROJECT, spec, virtx)
     }
 

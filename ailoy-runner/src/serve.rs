@@ -26,7 +26,7 @@ use jsonwebtoken::{DecodingKey, Validation, jwk::JwkSet};
 use serde_json::{Map, Value, json};
 use tokio::{net::TcpListener, sync::Mutex};
 
-use crate::{admin_router, membership::Caller, project::Projects, router};
+use crate::{admin_router, mcp_router, membership::Caller, project::Projects, router};
 
 /// Projects served over TCP, their listeners bound, until they [`run`](Self::run).
 pub struct Server {
@@ -61,7 +61,8 @@ impl AdminSignIn {
 }
 
 impl Server {
-    /// Bind `listen`, where an app's users reach the sessions they start, and `admin_listen`,
+    /// Bind `listen`, where an app's users reach the sessions they start, and an MCP client their
+    /// agents at `/mcp` ([`mcp_router`]), and `admin_listen`,
     /// where the code that manages `projects` reaches them with `admin_token` alone; both over
     /// `tls` where it is given. Refused for an empty token, and for a listener off this
     /// machine's loopback without TLS, as a client sends a token in the clear to no other host.
@@ -120,7 +121,7 @@ impl Server {
     /// server started again on its store to go on with. An `Err` is a listener's, or of the
     /// TLS files, read as serving starts.
     pub async fn run(self, shutdown: impl Future<Output = ()>) -> anyhow::Result<()> {
-        let app = router(self.projects.clone());
+        let app = router(self.projects.clone()).merge(mcp_router(self.projects.clone()));
         let identified = middleware::from_fn_with_state(self.sign_in, identify);
         let admin = admin_router(self.projects).layer(identified);
         let served = async {
