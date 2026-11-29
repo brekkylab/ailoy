@@ -16,7 +16,6 @@ use pyo3_async_runtimes::{TaskLocals, into_future_with_locals, tokio::get_curren
 
 use crate::convert::{from_py, to_py};
 
-/// A callback failure becomes a text result so the model can recover.
 pub fn tool_func(func: Py<PyAny>) -> ToolFunc {
     let func = Arc::new(func);
     tool_func!(async |args: Value| -> Result<Value, String> with [func = func.clone()] {

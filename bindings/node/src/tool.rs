@@ -55,7 +55,6 @@ impl<T: DeserializeOwned + Send + 'static> FromNapiValue for Returned<T> {
     }
 }
 
-/// A callback failure becomes a text result so the model can recover.
 pub fn tool_func(func: Callback) -> ToolFunc {
     let func = Arc::new(func);
     tool_func!(async |args: Value| -> Result<Value, String> with [func = func.clone()] {
