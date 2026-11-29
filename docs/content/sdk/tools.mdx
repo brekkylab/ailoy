@@ -189,6 +189,8 @@ async function orderStatus({ order_id }) {
 
 `tool_func!` builds the function, a `ToolFunc`, from a closure. The closure takes `args: Value`, then optionally `id: String`, then optionally `sandbox: &Sandbox`. It returns a `Value`, which becomes the tool result, or, when it takes `id`, a whole `Message`.
 
+A pure sync or async closure can return `Result<Value, E>` with any error that implements `Display`. An `Ok` produces a value part. An `Err` produces a text part containing `error: <message>`.
+
 | Form | Body |
 | --- | --- |
 | `tool_func!(\|args: Value\| -> Value { … })` | Returns the result. |

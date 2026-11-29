@@ -836,8 +836,12 @@ mod tests {
             .map(|m| (m.id.clone().unwrap(), m.clone()))
             .collect();
         assert_eq!(results.len(), 4);
-        assert!(text_of(&results["c2"]).contains("panicked"));
-        assert!(text_of(&results["c3"]).contains("no tool named"));
+        assert_eq!(text_of(&results["c2"]), "error: tool 'boom' panicked");
+        assert_eq!(
+            text_of(&results["c3"]),
+            "error: there is no tool named 'missing'"
+        );
+        assert!(text_of(&results["c4"]).starts_with("error: tool 'sandbox_only' failed: "));
         assert!(text_of(&results["c4"]).contains("needs a sandbox"));
         assert_eq!(text_of(agent.history().last().unwrap()), "done");
     }

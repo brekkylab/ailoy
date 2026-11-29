@@ -397,6 +397,6 @@ When a turn stops early, by `aclose()`, `return()`, breaking out of the loop or 
 
 - Messages that completed stay in the history.
 - A message the model was still writing isn't kept.
-- A tool call left without a result gets the error `the call was interrupted before it returned` as its result when the next turn starts, so the conversation stays valid for the model.
+- A tool call left without a result gets the error `error: the call was interrupted before it returned` as its result when the next turn starts, so the conversation stays valid for the model.
 
 If the model fails before its first message of a turn, the query is taken back out of the history, so you can run it again as it is.

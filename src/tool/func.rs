@@ -12,9 +12,9 @@ use crate::{
     message::{FinishReason, Message, MessageOutput, Part, Role},
 };
 
-pub(crate) fn tool_error(id: String, text: impl Into<String>) -> Message {
+pub(crate) fn tool_error(id: String, reason: impl std::fmt::Display) -> Message {
     Message::new(Role::Tool)
-        .with_contents([Part::text(text)])
+        .with_contents([Part::text(format!("error: {reason}"))])
         .with_id(id)
 }
 
@@ -111,7 +111,7 @@ pub mod __private {
             Ok(value) => Message::new(Role::Tool)
                 .with_contents([Part::value(value)])
                 .with_id(id),
-            Err(error) => tool_error(id, format!("error: {error}")),
+            Err(error) => tool_error(id, error),
         }
     }
 
