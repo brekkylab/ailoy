@@ -174,7 +174,11 @@ impl Agent {
     /// of the history, so the agent can be run again. What the model's API refuses in a tool
     /// result goes back to the model as an error saying so, once per batch. A reply the
     /// model's output limit cut short is yielded and then ends the turn with an error.
-    pub fn run(&mut self, query: Message) -> BoxStream<'_, anyhow::Result<MessageOutput>> {
+    pub fn run(
+        &mut self,
+        query: impl Into<Message>,
+    ) -> BoxStream<'_, anyhow::Result<MessageOutput>> {
+        let query = query.into();
         Box::pin(async_stream::try_stream! {
             self.begin_turn(query).await;
             let mut committed = false;
@@ -230,8 +234,9 @@ impl Agent {
     /// end of a message.
     pub fn run_stream(
         &mut self,
-        query: Message,
+        query: impl Into<Message>,
     ) -> BoxStream<'_, anyhow::Result<MessageDeltaOutput>> {
+        let query = query.into();
         Box::pin(async_stream::try_stream! {
             self.begin_turn(query).await;
             let mut committed = false;
@@ -757,6 +762,33 @@ mod tests {
             .flat_map(|m| &m.contents)
             .filter(|p| p.is_image())
             .count()
+    }
+
+    #[tokio::test]
+    async fn strings_start_user_turns() {
+        let (model, spec) = scripted("test-agent-string-turns", [answer("one"), answer("two")]);
+        let mut agent = Agent::try_new(spec).await.unwrap();
+        agent
+            .run("borrowed")
+            .for_each(|result| async {
+                result.unwrap();
+            })
+            .await;
+        agent
+            .run_stream(String::from("owned"))
+            .for_each(|result| async {
+                result.unwrap();
+            })
+            .await;
+
+        let seen = model.seen.lock().unwrap();
+        for (request, expected) in seen.iter().zip(["borrowed", "owned"]) {
+            let message = request.last().unwrap();
+            assert_eq!(message.role, Role::User);
+            assert_eq!(message.contents.len(), 1);
+            assert_eq!(message.contents[0].as_text(), Some(expected));
+        }
+        assert_eq!(seen.len(), 2);
     }
 
     #[tokio::test]
