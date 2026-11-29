@@ -12,3 +12,5 @@ package = false
 [tool.uv.sources]
 # The bindings in this checkout, built by maturin on the first `uv run`.
 ailoy-py = { path = "../../../ailoy-py", editable = true }
+# The virtx ailoy-py is built against.
+virtx = { git = "https://github.com/brekkylab/virtx", rev = "2a9f3da7c82aa3c17d63a7cc862e3b35e5daa429", subdirectory = "virtx-py" }

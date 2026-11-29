@@ -9,7 +9,7 @@
   },
   "dependencies": {
     "@brekkylab/ailoy": "file:../../../ailoy-node",
-    "@brekkylab/virtx": "^0.2.0"
+    "@brekkylab/virtx": "file:../../../../virtx/virtx-node"
   },
   "engines": {
     "node": ">= 22"
