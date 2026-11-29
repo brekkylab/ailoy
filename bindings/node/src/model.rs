@@ -30,11 +30,7 @@ use ailoy::{
     },
     tool::ToolDesc,
 };
-use futures::{
-    StreamExt as _,
-    future::BoxFuture,
-    stream::{self, BoxStream},
-};
+use futures::{StreamExt as _, future::BoxFuture, stream::BoxStream};
 use napi::{
     Env, JsValue, Status, ValueType,
     bindgen_prelude::{
@@ -219,8 +215,7 @@ impl InferLangModel for JsModel {
         options: &LangModelOptions,
     ) -> BoxStream<'static, anyhow::Result<MessageDeltaOutput>> {
         let Some(infer_stream) = self.infer_stream.clone() else {
-            let output = self.infer(messages, tools, options);
-            return stream::once(async move { output.await.map(MessageDeltaOutput::from) }).boxed();
+            return ailoy::model::stream_infer_output(self.infer(messages, tools, options));
         };
         let args = infer_args_of(messages, tools, options);
         async_stream::try_stream! {

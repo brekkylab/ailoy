@@ -30,11 +30,7 @@ use ailoy::{
     },
     tool::ToolDesc,
 };
-use futures::{
-    StreamExt as _,
-    future::BoxFuture,
-    stream::{self, BoxStream},
-};
+use futures::{StreamExt as _, future::BoxFuture, stream::BoxStream};
 use pyo3::{
     exceptions::{PyStopAsyncIteration, PyValueError},
     prelude::*,
@@ -176,8 +172,7 @@ impl InferLangModel for PyModel {
     ) -> BoxStream<'static, anyhow::Result<MessageDeltaOutput>> {
         let streams = Python::attach(|py| self.0.bind(py).hasattr("infer_stream"));
         if !matches!(streams, Ok(true)) {
-            let output = self.infer(messages, tools, options);
-            return stream::once(async move { output.await.map(MessageDeltaOutput::from) }).boxed();
+            return ailoy::model::stream_infer_output(self.infer(messages, tools, options));
         }
 
         let model = self.0.clone();
