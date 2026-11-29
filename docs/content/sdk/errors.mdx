@@ -91,6 +91,10 @@ fn main() {
 
 In Rust, when a model's API rejects the request itself, with a 4xx that isn't about load or credentials, the error is an `ailoy::model::RequestRefused`. Sending the same request again won't help; what's in it has to change. Find it with `err.downcast_ref::<RequestRefused>()`, which has the `status` and `message`.
 
+## Deltas that can't be joined
+
+In Rust, joining streamed pieces fails on two different roles, a message with no role, two function parts with different ids, parts that can't be combined, or a tool call whose JSON doesn't parse or has no name or arguments. `MessageDelta` and `PartDelta` return these from `accumulate` and `finish` as an `ailoy::message::DeltaError`. `MessageDeltaOutput` and `into_messages` return an `anyhow::Error`; when the cause is one of these, `err.downcast_ref::<DeltaError>()` finds it. `DeltaError` is `#[non_exhaustive]`, so a `match` on it needs a `_` arm for variants a later version may add.
+
 ## When errors are raised
 
 | When | Common causes | Guide |
