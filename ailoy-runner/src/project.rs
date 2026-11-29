@@ -247,20 +247,43 @@ impl Projects {
 
     /// Let the app users of the project `name` sign in as `auth` says, or with `None` let none
     /// in, where `caller` owns it: refused for an issuer or a key set at no `https` URL, as the
-    /// server fetches its keys from there.
+    /// server fetches its keys from there, but on this machine's loopback; and where its keys
+    /// are not fetched now, as the issuer is not reached or its discovery document names another.
     pub async fn set_app_auth(
         &self,
         caller: &Caller,
         name: &str,
         auth: Option<AppAuth>,
     ) -> Result<(), Error> {
-        if let Some(auth) = &auth {
-            let urls = std::iter::once(&auth.issuer).chain(&auth.jwks_uri);
-            if let Some(url) = urls.into_iter().find(|url| !url.starts_with("https://")) {
-                let why = format!("{url:?} is no https URL, as an issuer's keys are fetched from");
-                return Err(Error::InvalidArgs(why));
+        let users = match &auth {
+            Some(auth) => {
+                let fetched_safely = |url: &str| match url::Url::parse(url) {
+                    Ok(url) if url.scheme() == "https" => true,
+                    Ok(url) if url.scheme() == "http" => match url.host() {
+                        Some(url::Host::Domain(domain)) => domain == "localhost",
+                        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                        None => false,
+                    },
+                    _ => false,
+                };
+                let urls = std::iter::once(&auth.issuer).chain(&auth.jwks_uri);
+                if let Some(url) = urls.into_iter().find(|url| !fetched_safely(url)) {
+                    let why = format!(
+                        "{url:?} is no https URL, as an issuer's keys are fetched from, nor one on \
+                         this machine's loopback"
+                    );
+                    return Err(Error::InvalidArgs(why));
+                }
+                // Its owner alone has the server reach the issuer.
+                self.record(caller, name, Role::Owner).await?;
+                let users = Jwt::from(auth);
+                let checked = users.check().await;
+                checked.map_err(|e| Error::InvalidArgs(format!("the issuer's keys: {e:#}")))?;
+                Some(users)
             }
-        }
+            None => None,
+        };
         // Held so that a project being made meanwhile is made with the record as it is updated.
         let _making = self.making.lock().await;
         let mut project = self.record(caller, name, Role::Owner).await?;
@@ -274,7 +297,7 @@ impl Projects {
             return Err(Error::Forbidden(format!("no project here is {name:?}")));
         }
         if let Some(reached) = self.reached.lock().unwrap().get(name) {
-            reached.auth_by(project.app_auth.as_ref());
+            reached.let_in(users);
         }
         Ok(())
     }
@@ -311,7 +334,7 @@ impl Projects {
             return Ok(None);
         };
         let project = self.maker.make(name)?;
-        project.auth_by(record.app_auth.as_ref());
+        project.let_in(record.app_auth.as_ref().map(Jwt::from));
         for (org, key) in project.store().list_model_keys().await? {
             if let Err(e) = project.provider.write().unwrap().models.set_key(&org, key) {
                 log::warn!("setting the key of '{org}' of the project '{name}': {e:#}");
@@ -390,16 +413,9 @@ impl Project {
         &self.store
     }
 
-    /// Let its app users sign in as `auth` says, or with none let none in.
-    fn auth_by(&self, auth: Option<&AppAuth>) {
-        let users = auth.map(|auth| {
-            let jwt = Jwt::new(
-                auth.issuer.clone(),
-                auth.audience.clone(),
-                auth.jwks_uri.clone(),
-            );
-            Arc::new(jwt) as Arc<dyn AppAuthenticator>
-        });
+    /// Let in the app users `users` names, or with none let none in.
+    fn let_in(&self, users: Option<Jwt>) {
+        let users = users.map(|users| Arc::new(users) as Arc<dyn AppAuthenticator>);
         *self.app_authenticator.write().unwrap() = users;
     }
 
@@ -967,10 +983,30 @@ mod tests {
     }
 
     /// A project's owner sets how its app users sign in, which its members read, at an https
-    /// issuer alone; the project reached is let its users in by it from then on, and none once
-    /// it is taken away.
+    /// issuer, or one on the loopback, whose keys are fetched as it is set; the project reached
+    /// is let its users in by it from then on, and none once it is taken away.
     #[tokio::test]
     async fn test_a_project_s_owner_sets_how_its_app_users_sign_in() {
+        use axum::{Json, routing::get};
+        use serde_json::json;
+
+        // An issuer on the loopback, whose discovery document names it, and a key set.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let document = json!({"issuer": issuer, "jwks_uri": format!("{issuer}/jwks")});
+        let keys = json!({"keys": [{"kty": "oct", "kid": "k1", "alg": "HS256", "k": "c2VjcmV0"}]});
+        let idp = axum::Router::new()
+            .route(
+                "/.well-known/openid-configuration",
+                get(move || async { Json(document) }),
+            )
+            .route("/jwks", get(move || async { Json(keys) }))
+            .route("/other/.well-known/openid-configuration", {
+                let named = json!({"issuer": "https://another.example", "jwks_uri": "x"});
+                get(move || async { Json(named) })
+            });
+        tokio::spawn(async move { axum::serve(listener, idp).await });
+
         let projects = over(Arc::default());
         let (alice, bob) = (Caller::User("alice".into()), Caller::User("bob".into()));
         projects.create(&alice, "acme").await.unwrap();
@@ -982,14 +1018,26 @@ mod tests {
         let let_in = || reached.app_authenticator.read().unwrap().is_some();
         assert!(!let_in());
 
-        let auth = AppAuth::new("https://accounts.example", "my-app");
+        let auth = AppAuth::new(&issuer, "my-app");
         let refused = projects
             .set_app_auth(&bob, "acme", Some(auth.clone()))
             .await;
         assert!(matches!(refused, Err(Error::Forbidden(_))));
-        let plain = AppAuth::new("http://10.0.0.1", "my-app");
-        let refused = projects.set_app_auth(&alice, "acme", Some(plain)).await;
-        assert!(matches!(refused, Err(Error::InvalidArgs(_))));
+        for wrong in [
+            // Neither https nor on the loopback.
+            "http://10.0.0.1".to_owned(),
+            // Not reached.
+            "http://127.0.0.1:1".to_owned(),
+            // No discovery document there.
+            format!("{issuer}/none"),
+            // A discovery document of another issuer.
+            format!("{issuer}/other"),
+        ] {
+            let wrong = AppAuth::new(&wrong, "my-app");
+            let refused = projects.set_app_auth(&alice, "acme", Some(wrong)).await;
+            assert!(matches!(refused, Err(Error::InvalidArgs(_))), "{refused:?}");
+        }
+        assert_eq!(projects.app_auth(&bob, "acme").await.unwrap(), None);
 
         projects
             .set_app_auth(&alice, "acme", Some(auth.clone()))

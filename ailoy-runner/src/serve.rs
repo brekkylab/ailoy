@@ -11,6 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ailoy_core::project::AppAuth;
 use anyhow::{Context as _, bail};
 use axum::{
     Json, Router,
@@ -225,7 +226,11 @@ impl Jwt {
             audience,
             claim: "sub".to_owned(),
             fetch: Some(jwks_uri),
-            http: reqwest::Client::new(),
+            // An issuer that does not answer fails the sign-in, not holds it.
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .expect("an HTTP client is made"),
             keys: Mutex::new((JwkSet { keys: Vec::new() }, None)),
         }
     }
@@ -249,6 +254,55 @@ impl Jwt {
         self
     }
 
+    /// Fetch the issuer's keys now, and keep them: refused where they are not fetched, where its
+    /// discovery document names another issuer, or where they are none. Keys given once are
+    /// taken as they are.
+    pub async fn check(&self) -> anyhow::Result<()> {
+        let Some(jwks_uri) = &self.fetch else {
+            return Ok(());
+        };
+        let set = self.fetch_keys(jwks_uri.as_deref()).await?;
+        if set.keys.is_empty() {
+            bail!("the issuer's key set has no key");
+        }
+        *self.keys.lock().await = (set, Some(Instant::now()));
+        Ok(())
+    }
+
+    /// The issuer's keys, fetched from `jwks_uri`, or from where its discovery document says
+    /// without one: refused where the document names another issuer.
+    async fn fetch_keys(&self, jwks_uri: Option<&str>) -> anyhow::Result<JwkSet> {
+        let uri = match jwks_uri {
+            Some(uri) => uri.to_owned(),
+            None => {
+                let issuer = self.issuer.trim_end_matches('/');
+                let discovery = format!("{issuer}/.well-known/openid-configuration");
+                let document: Value = (self.http.get(&discovery).send().await)
+                    .and_then(|response| response.error_for_status())
+                    .with_context(|| format!("fetching {discovery}"))?
+                    .json()
+                    .await
+                    .with_context(|| format!("{discovery} is no discovery document"))?;
+                if document["issuer"].as_str() != Some(self.issuer.as_str()) {
+                    bail!(
+                        "{discovery} names the issuer {}, not {:?}",
+                        document["issuer"],
+                        self.issuer
+                    );
+                }
+                let uri = document["jwks_uri"].as_str();
+                uri.with_context(|| format!("{discovery} names no jwks_uri"))?
+                    .to_owned()
+            }
+        };
+        (self.http.get(&uri).send().await)
+            .and_then(|response| response.error_for_status())
+            .with_context(|| format!("fetching {uri}"))?
+            .json()
+            .await
+            .with_context(|| format!("{uri} is no JWK set"))
+    }
+
     /// The key `kid` names, of the keys kept or, where they have it not, fetched again.
     async fn key(&self, kid: Option<&str>) -> anyhow::Result<Option<DecodingKey>> {
         const REFETCH_AFTER: Duration = Duration::from_secs(60);
@@ -264,28 +318,21 @@ impl Jwt {
             .is_none_or(|fetched| fetched.elapsed() >= REFETCH_AFTER);
         if let (None, Some(jwks_uri), true) = (&found, &self.fetch, stale) {
             keys.1 = Some(Instant::now());
-            let uri = match jwks_uri {
-                Some(uri) => uri.clone(),
-                None => {
-                    let issuer = self.issuer.trim_end_matches('/');
-                    let discovery = format!("{issuer}/.well-known/openid-configuration");
-                    let document: Value = self.http.get(&discovery).send().await?.json().await?;
-                    let uri = document["jwks_uri"].as_str();
-                    let uri = uri.with_context(|| format!("{discovery} names no jwks_uri"))?;
-                    uri.to_owned()
-                }
-            };
-            keys.0 = self
-                .http
-                .get(&uri)
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
+            keys.0 = self.fetch_keys(jwks_uri.as_deref()).await?;
             found = find(&keys.0);
         }
         Ok(found.map(|jwk| DecodingKey::from_jwk(&jwk)).transpose()?)
+    }
+}
+
+/// The users of a project's app, as its owner set its app auth.
+impl From<&AppAuth> for Jwt {
+    fn from(auth: &AppAuth) -> Jwt {
+        Jwt::new(
+            auth.issuer.clone(),
+            auth.audience.clone(),
+            auth.jwks_uri.clone(),
+        )
     }
 }
 

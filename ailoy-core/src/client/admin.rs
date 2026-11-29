@@ -109,7 +109,8 @@ impl Client {
     }
 
     /// Let the app users of the project `name` sign in as `auth` says, where the caller owns
-    /// it. Refused for an issuer or a key set at no `https` URL.
+    /// it. Refused for an issuer or a key set at no `https` URL, but on the server's loopback,
+    /// and where the server does not fetch the issuer's keys as it is set.
     pub async fn set_app_auth(
         &self,
         name: impl AsRef<str>,

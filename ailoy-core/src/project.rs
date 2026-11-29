@@ -57,15 +57,16 @@ pub struct ProjectMemberSetArgs {
 /// signed for `audience`, by its `sub`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AppAuth {
-    /// The issuer, as its tokens' `iss` has it: an `https` URL, its keys found through the
-    /// OpenID Connect discovery document under it, unless `jwks_uri` is given.
+    /// The issuer, as its tokens' `iss` has it: an `https` URL, or an `http` one on the server's
+    /// loopback, its keys found through the OpenID Connect discovery document under it, which
+    /// names it, unless `jwks_uri` is given.
     pub issuer: String,
 
     /// What the tokens' `aud` is, or holds.
     pub audience: String,
 
-    /// Where the issuer's keys are, as a JWK set: an `https` URL, for an issuer with no
-    /// discovery document.
+    /// Where the issuer's keys are, as a JWK set: an `https` URL, or an `http` one on the
+    /// server's loopback, for an issuer with no discovery document.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jwks_uri: Option<String>,
 }
