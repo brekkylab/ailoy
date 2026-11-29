@@ -17,7 +17,7 @@ dev = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "virtx", git = "https://github.com/brekkylab/virtx?subdirectory=virtx-py&rev=a78326959fd6d42703b5ea6e9a087fef05f5c401" }]
+requires-dist = [{ name = "virtx", git = "https://github.com/brekkylab/virtx?subdirectory=virtx-py&rev=2a9f3da7c82aa3c17d63a7cc862e3b35e5daa429" }]
 
 [package.metadata.requires-dev]
 dev = [
@@ -133,4 +133,4 @@ wheels = [
 [[package]]
 name = "virtx"
 version = "0.2.1"
-source = { git = "https://github.com/brekkylab/virtx?subdirectory=virtx-py&rev=a78326959fd6d42703b5ea6e9a087fef05f5c401#a78326959fd6d42703b5ea6e9a087fef05f5c401" }
+source = { git = "https://github.com/brekkylab/virtx?subdirectory=virtx-py&rev=2a9f3da7c82aa3c17d63a7cc862e3b35e5daa429#2a9f3da7c82aa3c17d63a7cc862e3b35e5daa429" }

@@ -202,8 +202,7 @@ async fn main() -> anyhow::Result<()> {
         let url = virtx.url.clone();
         // Connecting blocks until the client is made.
         let client = tokio::task::spawn_blocking(move || {
-            let headers: [(&str, &str); 0] = [];
-            virtx::Client::connect(&virtx.url, virtx.auth, virtx.project.as_deref(), headers)
+            virtx::Client::connect(&virtx.url, virtx.auth, virtx.project.as_deref())
         })
         .await?
         .with_context(|| format!("reaching virtx at {url}"))?;

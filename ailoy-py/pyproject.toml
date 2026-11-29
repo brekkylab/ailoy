@@ -36,4 +36,4 @@ asyncio_mode = "auto"
 testpaths = ["tests"]
 
 [tool.uv.sources]
-virtx = { git = "https://github.com/brekkylab/virtx", rev = "a78326959fd6d42703b5ea6e9a087fef05f5c401", subdirectory = "virtx-py" }
+virtx = { git = "https://github.com/brekkylab/virtx", rev = "2a9f3da7c82aa3c17d63a7cc862e3b35e5daa429", subdirectory = "virtx-py" }
