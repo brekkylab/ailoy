@@ -478,7 +478,9 @@ pub trait InferLangModel: Send + Sync {
         messages: &[Message],
         tools: &[ToolDesc],
         options: &LangModelOptions,
-    ) -> BoxStream<'static, anyhow::Result<MessageDeltaOutput>>;
+    ) -> BoxStream<'static, anyhow::Result<MessageDeltaOutput>> {
+        stream_infer_output(self.infer(messages, tools, options))
+    }
 }
 
 // Register it:
@@ -491,7 +493,7 @@ LangModelProvider::custom(|org: &str, name: Option<&str>| -> anyhow::Result<Arc<
 | Method | Required | Description |
 | --- | --- | --- |
 | `infer(messages, tools, options)` | Yes | Returns the model's whole reply as a [`MessageOutput`](/docs/sdk/types/#messageoutput). In Python and Node.js it may return an awaitable or a promise of one. |
-| `infer_stream(messages, tools, options)` (`inferStream`) | Python and Node.js: no. Rust: yes | Yields the reply in pieces as [`MessageDeltaOutput`](/docs/sdk/types/#messagedeltaoutput)s. Without it, streaming returns `infer`'s reply as one piece. A Python model that has it matches `StreamingCustomLangModel`. |
+| `infer_stream(messages, tools, options)` (`inferStream`) | No | Yields the reply in pieces as [`MessageDeltaOutput`](/docs/sdk/types/#messagedeltaoutput)s. Without it, streaming returns `infer`'s reply as one piece. A Python model that has it matches `StreamingCustomLangModel`. |
 
 | Argument | Type | Description |
 | --- | --- | --- |
