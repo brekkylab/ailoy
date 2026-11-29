@@ -56,11 +56,11 @@ use std::{
     collections::BTreeMap,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, RwLock},
 };
 
 use ailoy_core::{
-    agent::{AgentProvider, DEFAULT_PROJECT},
+    agent::DEFAULT_PROJECT,
     project::{AppAuth, is_project_name},
 };
 use ailoy_runner::{
@@ -68,7 +68,7 @@ use ailoy_runner::{
     agent::builtin_provider,
     membership::{Membership, ProjectRecord},
     model::Backend,
-    project::{ProjectMaker, Projects},
+    project::{Project, ProjectMaker, Projects},
 };
 use anyhow::Context as _;
 use clap::Parser;
@@ -260,9 +260,8 @@ struct ProjectsAt {
 }
 
 impl ProjectMaker for ProjectsAt {
-    fn make(&self, name: &str) -> anyhow::Result<AgentProvider> {
+    fn make(&self, name: &str) -> anyhow::Result<Project> {
         let mut provider = builtin_provider();
-        provider.store = Arc::new(FileStore::new(self.home.join("projects").join(name)));
         provider.virtx = self.virtx.clone();
         // A CLI runs as the login of this machine: the server's, which no project's is.
         for org in ["anthropic", "openai", "google"] {
@@ -272,7 +271,8 @@ impl ProjectMaker for ProjectsAt {
             provider.models.set(org.clone(), *backend);
         }
         provider.models.env_keys = false;
-        Ok(provider)
+        let store = FileStore::new(self.home.join("projects").join(name));
+        Ok(Project::new(name, Arc::new(RwLock::new(provider))).with_store(Arc::new(store)))
     }
 
     fn remove(&self, name: &str) -> anyhow::Result<()> {

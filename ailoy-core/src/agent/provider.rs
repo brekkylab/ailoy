@@ -1,13 +1,7 @@
-use std::{
-    collections::{HashMap, HashSet},
-    fmt,
-    sync::Arc,
-};
-
-use futures::future::{BoxFuture, FutureExt as _};
+use std::fmt;
 
 use crate::{
-    agent::{AgentPutArgs, AgentStore, MemoryStore},
+    agent::AgentPutArgs,
     model::{LangModelProvider, ModelKeyProvider},
     tool::ToolProvider,
 };
@@ -53,60 +47,22 @@ impl fmt::Display for Refusal {
 
 impl std::error::Error for Refusal {}
 
-/// The header a request names its project in: each project is an [`AgentProvider`] of its own
-/// on a server.
+/// The header a request names its project in: each project on a server has an
+/// [`AgentProvider`] of its own.
 pub const PROJECT_HEADER: &str = "ailoy-project";
 
 /// The project a request that names none is of.
 pub const DEFAULT_PROJECT: &str = "default";
 
-/// Who an app's user is, by the bearer token their requests send: the sign-in of the server,
-/// such as an issuer of JSON Web Tokens. A function of the token is one, for a sign-in that
-/// needs no waiting.
-pub trait AppAuthenticator: Send + Sync {
-    /// The user `token` names, by an id unique among this sign-in's users: `None` for a token
-    /// that names none. An `Err` is the sign-in's own failure, as its keys not fetched.
-    fn authenticate<'a>(&'a self, token: &'a str) -> BoxFuture<'a, anyhow::Result<Option<String>>>;
-}
-
-impl<F: Fn(&str) -> Option<String> + Send + Sync> AppAuthenticator for F {
-    fn authenticate<'a>(&'a self, token: &'a str) -> BoxFuture<'a, anyhow::Result<Option<String>>> {
-        futures::future::ready(Ok(self(token))).boxed()
-    }
-}
-
 /// What an agent runs with where it runs, one project's on a server: the providers of the models
-/// and tools a spec names, the virtx server its sessions' sandboxes are made on, who its apps'
-/// users are, and the store the agents put to it and their sessions are kept in. What is not kept, as which session has a turn running, is this
-/// process's alone.
+/// and tools a spec names, and the virtx server the sandbox it names is made on.
+#[derive(Default)]
 pub struct AgentProvider {
     pub tools: ToolProvider,
     pub models: LangModelProvider,
     /// A client of the virtx server that makes the sandboxes of the sessions, and their
     /// volumes.
     pub virtx: Option<virtx::Client>,
-    /// Who an app's user is: none lets no app's user in.
-    pub app_authenticator: Option<Arc<dyn AppAuthenticator>>,
-    /// Where the agents and their sessions are kept: in memory, unless set.
-    pub store: Arc<dyn AgentStore>,
-    /// The sessions with a turn running, by id.
-    running: HashSet<String>,
-    /// The sandboxes of the sessions reached since this process began, by session id.
-    sandboxes: HashMap<String, virtx::Sandbox>,
-}
-
-impl Default for AgentProvider {
-    fn default() -> Self {
-        AgentProvider {
-            tools: ToolProvider::default(),
-            models: LangModelProvider::default(),
-            virtx: None,
-            app_authenticator: None,
-            store: Arc::new(MemoryStore::default()),
-            running: HashSet::new(),
-            sandboxes: HashMap::new(),
-        }
-    }
 }
 
 impl AgentProvider {
@@ -129,34 +85,5 @@ impl AgentProvider {
             return Err(Refusal::NoTool(tool.clone()));
         }
         Ok(())
-    }
-
-    /// Begin a turn of the session `id`: refused while one runs in it, until
-    /// [`end_turn`](Self::end_turn).
-    pub fn begin_turn(&mut self, id: &str) -> Result<(), Refusal> {
-        match self.running.insert(id.to_owned()) {
-            true => Ok(()),
-            false => Err(Refusal::Busy(id.to_owned())),
-        }
-    }
-
-    /// End the turn running in the session `id`.
-    pub fn end_turn(&mut self, id: &str) {
-        self.running.remove(id);
-    }
-
-    /// The sandbox of the session `id`, if it was reached since this process began.
-    pub fn sandbox(&self, id: &str) -> Option<virtx::Sandbox> {
-        self.sandboxes.get(id).cloned()
-    }
-
-    /// Hold `sandbox` as the session `id`'s, for its turns to work in.
-    pub fn hold_sandbox(&mut self, id: &str, sandbox: virtx::Sandbox) {
-        self.sandboxes.insert(id.to_owned(), sandbox);
-    }
-
-    /// Let go of the sandbox of the session `id`, answering it, if it was held.
-    pub fn release_sandbox(&mut self, id: &str) -> Option<virtx::Sandbox> {
-        self.sandboxes.remove(id)
     }
 }

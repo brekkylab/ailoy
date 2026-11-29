@@ -1,5 +1,5 @@
-//! Projects: what a server keeps, each an [`AgentProvider`] of its own, with its own agents,
-//! sessions, tools, models and app users. [`Projects`] holds them, those its [`Membership`] has,
+//! Projects: what a server keeps, each with an [`AgentProvider`] of its own, its tools and
+//! models, and its own store of agents and sessions, and authenticator of app users. [`Projects`] holds them, those its [`Membership`] has,
 //! each made as it is first reached; makes and removes them, and gives and takes their members'
 //! roles, as the caller's own role lets. A request reaches the one it names in `ailoy-project`,
 //! as a [`Project`]: what
@@ -7,14 +7,14 @@
 //! with, and starts, runs and removes their sessions, each with its sandbox.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex, RwLock},
 };
 
 use ailoy_core::{
     agent::{
-        AgentListOutputItem, AgentProvider, AgentPutArgs, AgentState, AgentStore, AppAuthenticator,
-        DEFAULT_PROJECT, Refusal, SessionListOutputItem, SessionRecord,
+        AgentListOutputItem, AgentProvider, AgentPutArgs, AgentState, AgentStore, MemoryStore,
+        Refusal, SessionListOutputItem, SessionRecord,
     },
     message::{Message, MessageDeltaOutput},
     model::{ModelKeyProvider, ModelListOutputItem},
@@ -26,7 +26,7 @@ use futures::{Stream, StreamExt as _};
 use crate::{
     agent::AgentRuntime,
     membership::{Caller, Membership, MemoryMembership, ProjectRecord},
-    serve::Jwt,
+    serve::{AppAuthenticator, Jwt},
     tool::{MCPServer, MCPTransport},
 };
 
@@ -72,12 +72,12 @@ pub enum Error {
     Store(anyhow::Error),
 }
 
-/// What makes the provider of a project as it is first reached, as a server sets it up: its
-/// store, its sign-in, its tools and models; and removes what it kept, as the project is. A
-/// function of the project's name is one, which keeps nothing to remove.
+/// What makes a project as it is first reached, as a server sets it up: its store, its sign-in,
+/// its tools and models; and removes what it kept, as the project is. A function of the
+/// project's name is one, which keeps nothing to remove.
 pub trait ProjectMaker: Send + Sync {
-    /// The provider of the project `name`, which its [`Membership`] has.
-    fn make(&self, name: &str) -> anyhow::Result<AgentProvider>;
+    /// The project `name`, which its [`Membership`] has.
+    fn make(&self, name: &str) -> anyhow::Result<Project>;
 
     /// Remove what the project `name` kept, as its store's files: it is no longer reached.
     fn remove(&self, _name: &str) -> anyhow::Result<()> {
@@ -85,8 +85,8 @@ pub trait ProjectMaker: Send + Sync {
     }
 }
 
-impl<F: Fn(&str) -> anyhow::Result<AgentProvider> + Send + Sync> ProjectMaker for F {
-    fn make(&self, name: &str) -> anyhow::Result<AgentProvider> {
+impl<F: Fn(&str) -> anyhow::Result<Project> + Send + Sync> ProjectMaker for F {
+    fn make(&self, name: &str) -> anyhow::Result<Project> {
         self(name)
     }
 }
@@ -102,7 +102,7 @@ pub struct Projects {
 }
 
 impl Projects {
-    /// The projects `membership` has, whose providers `maker` makes.
+    /// The projects `membership` has, which `maker` makes.
     pub fn new(membership: Arc<dyn Membership>, maker: impl ProjectMaker + 'static) -> Projects {
         Projects {
             membership,
@@ -112,16 +112,14 @@ impl Projects {
         }
     }
 
-    /// The default project alone, of `provider`, with no members: what a program serves of its
-    /// own provider, to itself as the admin.
-    pub fn one(provider: Arc<RwLock<AgentProvider>>) -> Projects {
-        let project = Project {
-            name: DEFAULT_PROJECT.into(),
-            provider,
-        };
+    /// `project` alone, with no members: what a program serves of its own project, to itself
+    /// as the admin, the default project as its name is
+    /// [`DEFAULT_PROJECT`](ailoy_core::agent::DEFAULT_PROJECT).
+    pub fn one(project: Project) -> Projects {
+        let name = project.name().to_owned();
         Projects {
-            membership: Arc::new(MemoryMembership::of([DEFAULT_PROJECT])),
-            reached: Mutex::new(HashMap::from([(DEFAULT_PROJECT.to_owned(), project)])),
+            membership: Arc::new(MemoryMembership::of([name.as_str()])),
+            reached: Mutex::new(HashMap::from([(name, project)])),
             making: tokio::sync::Mutex::new(()),
             maker: Box::new(|name: &str| anyhow::bail!("no project {name:?} is made here")),
         }
@@ -310,11 +308,7 @@ impl Projects {
         let Some(record) = self.membership.project(name).await? else {
             return Ok(None);
         };
-        let provider = self.maker.make(name)?;
-        let project = Project {
-            name: name.into(),
-            provider: Arc::new(RwLock::new(provider)),
-        };
+        let project = self.maker.make(name)?;
         if let Some(auth) = &record.app_auth {
             project.auth_by(Some(auth));
         }
@@ -334,15 +328,49 @@ impl Projects {
     }
 }
 
-/// One project, as a request reaches it: its provider, whose store keeps its agents and their
-/// sessions, whose virtx makes each session's sandbox, and whose sign-in names its app's users.
+/// One project, as a request reaches it: its provider, which its agents run with, its store,
+/// which keeps its agents and their sessions, and its authenticator, which names its app's
+/// users; with the sessions that have a turn running, and the sandboxes held for them, while
+/// this process runs.
 #[derive(Clone)]
 pub struct Project {
     name: Arc<str>,
     provider: Arc<RwLock<AgentProvider>>,
+    store: Arc<dyn AgentStore>,
+    /// Who an app's user is: none lets no app's user in.
+    app_authenticator: Arc<RwLock<Option<Arc<dyn AppAuthenticator>>>>,
+    /// The sessions with a turn running, by id.
+    running: Arc<Mutex<HashSet<String>>>,
+    /// The sandboxes of the sessions reached since this process began, by session id.
+    sandboxes: Arc<Mutex<HashMap<String, virtx::Sandbox>>>,
 }
 
 impl Project {
+    /// The project `name`, its agents run with `provider` and kept in memory, which lets no
+    /// app's user in.
+    pub fn new(name: &str, provider: Arc<RwLock<AgentProvider>>) -> Project {
+        Project {
+            name: name.into(),
+            provider,
+            store: Arc::new(MemoryStore::default()),
+            app_authenticator: Default::default(),
+            running: Default::default(),
+            sandboxes: Default::default(),
+        }
+    }
+
+    /// Keep its agents and their sessions in `store`.
+    pub fn with_store(mut self, store: Arc<dyn AgentStore>) -> Project {
+        self.store = store;
+        self
+    }
+
+    /// Let in the app users `authenticator` names, until its owner sets its app auth.
+    pub fn with_app_authenticator(self, authenticator: Arc<dyn AppAuthenticator>) -> Project {
+        *self.app_authenticator.write().unwrap() = Some(authenticator);
+        self
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -350,6 +378,11 @@ impl Project {
     /// What its agents run with.
     pub fn provider(&self) -> &Arc<RwLock<AgentProvider>> {
         &self.provider
+    }
+
+    /// Where its agents and sessions are kept.
+    pub fn store(&self) -> &Arc<dyn AgentStore> {
+        &self.store
     }
 
     /// Let its app users sign in as `auth` says, or with none let none in.
@@ -362,7 +395,7 @@ impl Project {
             );
             Arc::new(jwt) as Arc<dyn AppAuthenticator>
         });
-        self.provider.write().unwrap().app_authenticator = users;
+        *self.app_authenticator.write().unwrap() = users;
     }
 
     /// Every agent it keeps.
@@ -548,9 +581,7 @@ impl Project {
         let session = SessionRecord::new(state, user);
         let kept = self.store().create_session(agent, &session).await;
         match (&kept, sandbox) {
-            (Ok(true), Some(sandbox)) => {
-                (self.provider.write().unwrap()).hold_sandbox(&session.state.id, sandbox)
-            }
+            (Ok(true), Some(sandbox)) => self.hold_sandbox(&session.state.id, sandbox),
             (_, Some(sandbox)) => drop(sandbox.remove().await),
             (_, None) => {}
         }
@@ -596,7 +627,7 @@ impl Project {
 
     /// The app's user `token` names, by the project's sign-in.
     pub async fn app_user(&self, token: Option<&str>) -> Result<String, Error> {
-        let users = self.provider.read().unwrap().app_authenticator.clone();
+        let users = self.app_authenticator.read().unwrap().clone();
         let users = users.ok_or(Error::Unauthorized("this project lets no app's user in"))?;
         let token = token.ok_or(Error::Unauthorized("no bearer token is sent"))?;
         match users.authenticate(token).await.map_err(Error::SignIn)? {
@@ -629,11 +660,11 @@ impl Project {
         query: Message,
         model_key: Option<&str>,
     ) -> Result<impl Stream<Item = anyhow::Result<MessageDeltaOutput>> + use<>, Error> {
-        self.provider.write().unwrap().begin_turn(id)?;
+        self.begin_turn(id)?;
         let (mut runtime, mut session) = match self.runtime(agent, id, model_key).await {
             Ok(begun) => begun,
             Err(e) => {
-                self.provider.write().unwrap().end_turn(id);
+                self.end_turn(id);
                 return Err(e);
             }
         };
@@ -641,7 +672,7 @@ impl Project {
         // Each state to keep, kept in order on a task of its own, as the turn does not wait on it.
         let (keeps, mut kept) = futures::channel::mpsc::unbounded::<AgentState>();
         let keeper = {
-            let (store, agent) = (self.store(), agent.to_owned());
+            let (store, agent) = (self.store.clone(), agent.to_owned());
             tokio::spawn(async move {
                 while let Some(state) = kept.next().await {
                     session.state = state;
@@ -660,7 +691,7 @@ impl Project {
         });
 
         let (deltas, stream) = futures::channel::mpsc::unbounded();
-        let (provider, id) = (self.provider.clone(), id.to_owned());
+        let (project, id) = (self.clone(), id.to_owned());
         tokio::spawn(async move {
             let mut failed = None;
             {
@@ -676,7 +707,7 @@ impl Project {
             let _ = keeps.unbounded_send(runtime.state.clone());
             drop((keeps, runtime));
             let _ = keeper.await;
-            provider.write().unwrap().end_turn(&id);
+            project.end_turn(&id);
             if let Some(failed) = failed {
                 let _ = deltas.unbounded_send(Err(failed));
             }
@@ -724,9 +755,31 @@ impl Project {
         Ok(provider.tools.set(server))
     }
 
-    /// Where its agents and sessions are kept, taken out of the lock to be awaited.
-    fn store(&self) -> Arc<dyn AgentStore> {
-        self.provider.read().unwrap().store.clone()
+    /// Begin a turn of the session `id`: refused while one runs in it, until
+    /// [`end_turn`](Self::end_turn).
+    fn begin_turn(&self, id: &str) -> Result<(), Refusal> {
+        match self.running.lock().unwrap().insert(id.to_owned()) {
+            true => Ok(()),
+            false => Err(Refusal::Busy(id.to_owned())),
+        }
+    }
+
+    /// End the turn running in the session `id`.
+    fn end_turn(&self, id: &str) {
+        self.running.lock().unwrap().remove(id);
+    }
+
+    /// Hold `sandbox` as the session `id`'s, for its turns to work in.
+    fn hold_sandbox(&self, id: &str, sandbox: virtx::Sandbox) {
+        self.sandboxes
+            .lock()
+            .unwrap()
+            .insert(id.to_owned(), sandbox);
+    }
+
+    /// Let go of the sandbox of the session `id`, answering it, if it was held.
+    fn release_sandbox(&self, id: &str) -> Option<virtx::Sandbox> {
+        self.sandboxes.lock().unwrap().remove(id)
     }
 
     /// The virtx its sandboxes are made on.
@@ -746,33 +799,24 @@ impl Project {
             return Ok(None);
         };
         let id = &session.state.id;
-        if let Some(held) = self.provider.read().unwrap().sandbox(id) {
+        let held = self.sandboxes.lock().unwrap().get(id).cloned();
+        if let Some(held) = held {
             return Ok(Some(held));
         }
         let sandbox = self.virtx()?.get_sandbox(sandbox_id).await?;
-        self.provider
-            .write()
-            .unwrap()
-            .hold_sandbox(id, sandbox.clone());
+        self.hold_sandbox(id, sandbox.clone());
         Ok(Some(sandbox))
     }
 
     /// Remove the sandbox of `session`, if it has one. One already gone, or not reached, is as
     /// good as removed.
     async fn remove_sandbox(&self, session: &SessionRecord) {
-        let held = self
-            .provider
-            .write()
-            .unwrap()
-            .release_sandbox(&session.state.id);
+        let held = self.release_sandbox(&session.state.id);
         let sandbox = match held {
             Some(held) => Some(held),
             None => self.reach_sandbox(session).await.ok().flatten(),
         };
-        self.provider
-            .write()
-            .unwrap()
-            .release_sandbox(&session.state.id);
+        self.release_sandbox(&session.state.id);
         if let Some(sandbox) = sandbox {
             let _ = sandbox.remove().await;
         }
@@ -781,7 +825,7 @@ impl Project {
 
 #[cfg(test)]
 mod tests {
-    use ailoy_core::agent::MemoryStore;
+    use ailoy_core::agent::DEFAULT_PROJECT;
 
     use super::*;
     use crate::tool::r#impl::mcp::tests::served_over_http;
@@ -789,10 +833,9 @@ mod tests {
     /// Projects whose `default`, its one, keeps what it keeps in `store`.
     fn over(store: Arc<MemoryStore>) -> Projects {
         let membership = Arc::new(MemoryMembership::of([DEFAULT_PROJECT]));
-        Projects::new(membership, move |_: &str| {
-            let mut provider = AgentProvider::new();
-            provider.store = store.clone();
-            Ok(provider)
+        Projects::new(membership, move |name: &str| {
+            let provider = Arc::new(RwLock::new(AgentProvider::new()));
+            Ok(Project::new(name, provider).with_store(store.clone()))
         })
     }
 
@@ -931,14 +974,7 @@ mod tests {
             .await
             .unwrap();
         let reached = projects.get(&alice, "acme", Role::Member).await.unwrap();
-        let let_in = || {
-            reached
-                .provider()
-                .read()
-                .unwrap()
-                .app_authenticator
-                .is_some()
-        };
+        let let_in = || reached.app_authenticator.read().unwrap().is_some();
         assert!(!let_in());
 
         let auth = AppAuth::new("https://accounts.example", "my-app");

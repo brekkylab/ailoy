@@ -1,6 +1,6 @@
 //! Where an agent runs: the run loop ([`agent`]), the models it calls ([`model`]), the tools it
 //! makes ([`tool`]) and the sandbox it works in ([`console`]). An
-//! [`AgentProvider`](agent::AgentProvider) is one [`project`]'s, and [`Projects`](project::Projects)
+//! [`AgentProvider`](agent::AgentProvider) is what one [`project`]'s agents run with, and [`Projects`](project::Projects)
 //! are served over HTTP by two routers: [`admin_router`], to `ailoy_core::Client`, and
 //! [`router`], to `ailoy_core::AppClient`; and over TCP to a program elsewhere by a [`Server`] of
 //! both.
@@ -19,7 +19,7 @@ pub mod tool;
 
 pub use ailoy_core::{datatype, message, to_value, tool_func};
 pub use router::{admin_router, router};
-pub use serve::{Jwt, Server, Tls};
+pub use serve::{AppAuthenticator, Jwt, Server, Tls};
 
 /// A sandbox of its own, for tests, on one virtx server per test process.
 ///

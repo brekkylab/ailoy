@@ -21,8 +21,8 @@ mod state;
 use std::sync::{Arc, LazyLock, RwLock};
 
 pub use ailoy_core::agent::{
-    AgentListOutputItem, AgentProvider, AgentPutArgs, AgentSpec, AgentState, AppAuthenticator,
-    AppSessionCreateArgs, Refusal, SessionCreateArgs, SessionListOutputItem, TruncationPolicy,
+    AgentListOutputItem, AgentProvider, AgentPutArgs, AgentSpec, AgentState, AppSessionCreateArgs,
+    Refusal, SessionCreateArgs, SessionListOutputItem, TruncationPolicy,
 };
 pub use rt::*;
 

@@ -1,8 +1,7 @@
 //! [`Server`]: [`Projects`] served over TCP to a program elsewhere, [`router`] to an app's users
 //! on one listener and [`admin_router`] to the code that manages them on another, let in with
-//! the admin token alone. What a project keeps is its provider's store's: a server keeps it in
-//! files, or a database, by the [`AgentStore`](ailoy_core::agent::AgentStore) it sets each
-//! project's provider. An app's user is who the project's [`AppAuthenticator`] says, such as [`Jwt`]'s.
+//! the admin token alone. What a project keeps is its store's: a server keeps it in files, or a
+//! database, by the [`AgentStore`](ailoy_core::agent::AgentStore) it sets each project. An app's user is who the project's [`AppAuthenticator`] says, such as [`Jwt`]'s.
 
 use std::{
     future::Future,
@@ -12,7 +11,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ailoy_core::agent::AppAuthenticator;
 use anyhow::{Context as _, bail};
 use axum::{
     Json, Router,
@@ -183,6 +181,21 @@ fn same(sent: &[u8], token: &[u8]) -> bool {
     sent.len() == token.len() && differ == 0
 }
 
+/// Who a user is, by the bearer token their requests send: a project's app users, or a
+/// server's members, as a sign-in such as an issuer of JSON Web Tokens ([`Jwt`]) names them. A
+/// function of the token is one, for a sign-in that needs no waiting.
+pub trait AppAuthenticator: Send + Sync {
+    /// The user `token` names, by an id unique among this sign-in's users: `None` for a token
+    /// that names none. An `Err` is the sign-in's own failure, as its keys not fetched.
+    fn authenticate<'a>(&'a self, token: &'a str) -> BoxFuture<'a, anyhow::Result<Option<String>>>;
+}
+
+impl<F: Fn(&str) -> Option<String> + Send + Sync> AppAuthenticator for F {
+    fn authenticate<'a>(&'a self, token: &'a str) -> BoxFuture<'a, anyhow::Result<Option<String>>> {
+        futures::future::ready(Ok(self(token))).boxed()
+    }
+}
+
 /// The users of an issuer of JSON Web Tokens, as a project's app users or a server's members
 /// sign in: a token the issuer signed for `audience`, and not expired, names its user by its
 /// `sub`, or by another claim it is told ([`claim`](Self::claim)).
@@ -327,7 +340,7 @@ mod tests {
     use ailoy_core::agent::{AgentProvider, DEFAULT_PROJECT};
 
     use super::*;
-    use crate::membership::MemoryMembership;
+    use crate::{membership::MemoryMembership, project::Project};
 
     const TOKEN: &str = "admin-secret";
 
@@ -363,29 +376,29 @@ mod tests {
         Message::new(Role::User).with_contents([Part::text("ping")])
     }
 
-    /// A provider whose `parrot` org's models are [`Parrot`]s, and whose apps' users are those
-    /// [`jwt`] signs for.
-    fn parrots() -> Arc<RwLock<AgentProvider>> {
+    /// The default project, whose `parrot` org's models are [`Parrot`]s, and whose apps' users
+    /// are those [`jwt`] signs for.
+    fn parrots() -> Project {
         let mut provider = AgentProvider::new();
-        provider.app_authenticator = Some(Arc::new(users()));
         provider.models.set(
             "parrot",
             |_: &str, _: Option<&str>| -> anyhow::Result<Arc<dyn InferLangModel>> {
                 Ok(Arc::new(Parrot))
             },
         );
-        Arc::new(RwLock::new(provider))
+        Project::new(DEFAULT_PROJECT, Arc::new(RwLock::new(provider)))
+            .with_app_authenticator(Arc::new(users()))
     }
 
     fn loopback() -> SocketAddr {
         "127.0.0.1:0".parse().unwrap()
     }
 
-    /// `provider` served on this machine's loopback until the sender is dropped or sent; and
+    /// `project` served on this machine's loopback until the sender is dropped or sent; and
     /// the base URLs of its app's and its admin's listeners.
-    async fn served(provider: Arc<RwLock<AgentProvider>>) -> (oneshot::Sender<()>, String, String) {
+    async fn served(project: Project) -> (oneshot::Sender<()>, String, String) {
         let token = TOKEN.to_owned();
-        let projects = Arc::new(Projects::one(provider));
+        let projects = Arc::new(Projects::one(project));
         let server = Server::bind(projects, loopback(), loopback(), token, None)
             .await
             .unwrap();
@@ -460,11 +473,11 @@ mod tests {
         session.close().await.unwrap();
     }
 
-    /// What the provider keeps outlives a server of it, for the next to go on with.
+    /// What the project keeps outlives a server of it, for the next to go on with.
     #[tokio::test]
     async fn test_what_is_kept_outlives_the_server() {
-        let provider = parrots();
-        let (stop, _, url) = served(provider.clone()).await;
+        let project = parrots();
+        let (stop, _, url) = served(project.clone()).await;
         let client = admin(&url);
         let spec = AgentSpec::new("parrot/x");
         client
@@ -475,7 +488,7 @@ mod tests {
         let session = client.create_session("c", &args).await.unwrap();
         stop.send(()).unwrap();
 
-        let (_stop, _, url) = served(provider).await;
+        let (_stop, _, url) = served(project).await;
         let deltas: Vec<_> = admin(&url)
             .run_stream("c", &session.id, &ping())
             .collect()
@@ -547,13 +560,13 @@ mod tests {
     #[tokio::test]
     async fn test_a_member_reaches_the_projects_they_have_a_role_in() {
         let membership = Arc::new(MemoryMembership::of([DEFAULT_PROJECT]));
-        let projects = Projects::new(membership, |_: &str| {
+        let projects = Projects::new(membership, |name: &str| {
             let mut provider = AgentProvider::new();
             let parrot = |_: &str, _: Option<&str>| -> anyhow::Result<Arc<dyn InferLangModel>> {
                 Ok(Arc::new(Parrot))
             };
             provider.models.set("parrot", parrot);
-            Ok(provider)
+            Ok(Project::new(name, Arc::new(RwLock::new(provider))))
         });
         let server = Server::bind(
             Arc::new(projects),

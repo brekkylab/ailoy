@@ -27,7 +27,7 @@ impl SessionRecord {
     }
 }
 
-/// Where an [`AgentProvider`](crate::agent::AgentProvider) keeps the agents put to it, by name,
+/// Where a project on a server keeps the agents put to it, by name,
 /// each one's sessions, by id, the MCP servers it is given the tools of, by name, and the key
 /// its models of each org are called with, by the org: in memory ([`MemoryStore`]), in files, or in a database, as
 /// the server chooses. An `Err` is the store's own failure, not a refusal: what is not there is

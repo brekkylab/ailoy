@@ -10,14 +10,14 @@
 pub use ailoy_core::Error;
 use ailoy_core::{
     Client,
-    agent::{AgentPutArgs, AgentSpec, SessionCreateArgs},
+    agent::{AgentPutArgs, AgentSpec, DEFAULT_PROJECT, SessionCreateArgs},
     message::{Message, MessageDeltaOutput, MessageOutput, into_messages},
 };
 pub use ailoy_runner::{
     agent, console, datatype, message, model, project, to_value, tool, tool_func,
 };
 use futures::{Stream, StreamExt as _};
-use project::Projects;
+use project::{Project, Projects};
 use std::sync::Arc;
 
 /// An agent of a spec, with one session: what it says and does in each turn, the history it
@@ -39,7 +39,7 @@ impl Agent {
     /// refuses making the sandbox. Must be called inside a tokio runtime.
     pub async fn from_spec(spec: AgentSpec, history: Vec<Message>) -> Result<Self, Error> {
         let provider = agent::default_provider().clone();
-        let projects = Projects::one(provider);
+        let projects = Projects::one(Project::new(DEFAULT_PROJECT, provider));
         let client = Client::embed(ailoy_runner::admin_router(Arc::new(projects)));
 
         let name = uuid::Uuid::new_v4().to_string();

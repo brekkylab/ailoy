@@ -507,14 +507,14 @@ mod tests {
 
     use std::sync::RwLock;
 
-    use ailoy_core::agent::AgentProvider;
+    use ailoy_core::agent::{AgentProvider, DEFAULT_PROJECT};
 
     use super::*;
-    use crate::membership::MemoryMembership;
+    use crate::{membership::MemoryMembership, project::Project};
 
-    /// `provider` as the default project alone.
-    fn one(provider: Arc<RwLock<AgentProvider>>) -> Arc<Projects> {
-        Arc::new(Projects::one(provider))
+    /// `project` alone.
+    fn one(project: Project) -> Arc<Projects> {
+        Arc::new(Projects::one(project))
     }
 
     /// Provides one tool, `echo`.
@@ -542,7 +542,8 @@ mod tests {
         for org in ["anthropic", "openai"] {
             provider.models.set(org, crate::model::Backend::Api);
         }
-        Client::embed(admin_router(one(Arc::new(RwLock::new(provider)))))
+        let provider = Arc::new(RwLock::new(provider));
+        Client::embed(admin_router(one(Project::new(DEFAULT_PROJECT, provider))))
     }
 
     /// A client of a provider that keeps the agent `a`.
@@ -783,15 +784,15 @@ mod tests {
         }
     }
 
-    /// A provider whose `parrot` org's models are [`Parrot`]s, failing ones under
-    /// `parrot/fails` and slow ones under `parrot/slow`, whose agent `p` is of `spec`, whose
-    /// sandboxes are made through `virtx`, and whose apps' users are [`as_user`]'s.
-    fn parrots(spec: AgentSpec, virtx: Option<virtx::Client>) -> Arc<RwLock<AgentProvider>> {
-        Arc::new(RwLock::new(parrot_provider(spec, virtx)))
+    /// The default project of [`parrot_project`].
+    fn parrots(spec: AgentSpec, virtx: Option<virtx::Client>) -> Project {
+        parrot_project(DEFAULT_PROJECT, spec, virtx)
     }
 
-    /// The provider [`parrots`] holds.
-    fn parrot_provider(spec: AgentSpec, virtx: Option<virtx::Client>) -> AgentProvider {
+    /// The project `name`, whose `parrot` org's models are [`Parrot`]s, failing ones under
+    /// `parrot/fails` and slow ones under `parrot/slow`, whose agent `p` is of `spec`, whose
+    /// sandboxes are made through `virtx`, and whose apps' users are [`as_user`]'s.
+    fn parrot_project(name: &str, spec: AgentSpec, virtx: Option<virtx::Client>) -> Project {
         let mut provider = AgentProvider::new();
         provider.models.set(
             "parrot",
@@ -806,10 +807,11 @@ mod tests {
         // The tools a sandbox brings.
         provider.tools.set(crate::tool::Console);
         provider.virtx = virtx;
-        provider.app_authenticator = Some(Arc::new(as_user));
-        futures::executor::block_on(provider.store.put_agent("p", &AgentPutArgs::new(spec)))
+        let project = Project::new(name, Arc::new(RwLock::new(provider)))
+            .with_app_authenticator(Arc::new(as_user));
+        futures::executor::block_on(project.store().put_agent("p", &AgentPutArgs::new(spec)))
             .unwrap();
-        provider
+        project
     }
 
     /// The user `as-<user>` names: a sign-in for tests.
@@ -891,14 +893,18 @@ mod tests {
 
     /// [`parrots`], with the `keyed` org's models made by [`Keyed`], and its agent `k` of
     /// `keyed/x` on the client's key.
-    fn keyed() -> Arc<RwLock<AgentProvider>> {
-        let provider = parrots(AgentSpec::new("parrot/x"), None);
-        provider.write().unwrap().models.set("keyed", Keyed);
+    fn keyed() -> Project {
+        let project = parrots(AgentSpec::new("parrot/x"), None);
+        project
+            .provider()
+            .write()
+            .unwrap()
+            .models
+            .set("keyed", Keyed);
         let args = AgentPutArgs::new(AgentSpec::new("keyed/x"))
             .model_key_provider(ModelKeyProvider::Client);
-        let store = provider.read().unwrap().store.clone();
-        futures::executor::block_on(store.put_agent("k", &args)).unwrap();
-        provider
+        futures::executor::block_on(project.store().put_agent("k", &args)).unwrap();
+        project
     }
 
     /// A project's model key is what its models are called with, in place of the environment's,
@@ -906,11 +912,10 @@ mod tests {
     /// project's is refused.
     #[tokio::test]
     async fn test_a_project_s_model_key_calls_its_models() {
-        let provider = keyed();
+        let project = keyed();
         let args = AgentPutArgs::new(AgentSpec::new("keyed/x"));
-        let store = provider.read().unwrap().store.clone();
-        store.put_agent("own", &args).await.unwrap();
-        let client = Client::embed(admin_router(one(provider.clone())));
+        project.store().put_agent("own", &args).await.unwrap();
+        let client = Client::embed(admin_router(one(project.clone())));
         /// What the model of a new session of `own` says, or why it failed.
         async fn said(client: &Client) -> Result<String, String> {
             let id = client
@@ -936,7 +941,7 @@ mod tests {
         assert_eq!(error.code(), Some("no_client_key"));
 
         client.remove_model_key("keyed").await.unwrap();
-        provider.write().unwrap().models.env_keys = false;
+        project.provider().write().unwrap().models.env_keys = false;
         let error = said(&client).await.err().unwrap();
         assert!(error.contains("no key is set"), "{error}");
     }
@@ -968,20 +973,17 @@ mod tests {
     /// refused without one.
     #[tokio::test]
     async fn test_a_turn_on_the_client_s_key_calls_the_model_with_the_key_sent() {
-        let provider = keyed();
+        let project = keyed();
         let args = AppSessionCreateArgs::new("k");
-        let bare = AppClient::over(
-            signed_in(router(one(provider.clone())), Some("as-a")),
-            &args,
-        )
-        .await
-        .unwrap();
+        let bare = AppClient::over(signed_in(router(one(project.clone())), Some("as-a")), &args)
+            .await
+            .unwrap();
         let outcomes: Vec<_> = bare.run_stream(&ping()).collect().await;
         let error = outcomes[0].as_ref().err().unwrap();
         assert_eq!(error.status(), Some(400));
         assert_eq!(error.code(), Some("no_model_key"));
 
-        let raw = signed_in(router(one(provider.clone())), Some("as-a"));
+        let raw = signed_in(router(one(project.clone())), Some("as-a"));
         let key = header::HeaderValue::from_static("sk-secret");
         raw.set_header(header::HeaderName::from_static(MODEL_KEY_HEADER), Some(key));
         let keyed = AppClient::over(raw, &args).await.unwrap();
@@ -1006,7 +1008,8 @@ mod tests {
         assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
 
         let second = parrots(spec, Some(virtx.clone()));
-        second.write().unwrap().store = first.read().unwrap().store.clone();
+        let second = Project::new(DEFAULT_PROJECT, second.provider().clone())
+            .with_store(first.store().clone());
         let client = Client::embed(admin_router(one(second)));
         let outcomes: Vec<_> = client.run_stream("p", &session.id, &ping()).collect().await;
         assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
@@ -1024,8 +1027,8 @@ mod tests {
     async fn test_a_session_works_in_the_sandbox_made_for_it_until_it_goes() {
         let virtx = crate::test_sandbox().await.client().clone();
         let spec = AgentSpec::new("parrot/x").sandbox(sandbox_args(None));
-        let provider = parrots(spec, Some(virtx.clone()));
-        let client = Client::embed(admin_router(one(provider)));
+        let project = parrots(spec, Some(virtx.clone()));
+        let client = Client::embed(admin_router(one(project)));
         let session = (client.create_session("p", &SessionCreateArgs::new()).await).unwrap();
         let sandbox = session.sandbox_id.clone().unwrap();
         assert!(virtx.get_sandbox(&sandbox).await.is_ok());
@@ -1120,15 +1123,12 @@ mod tests {
     /// An app's session runs its turns, is kept as its user's, and goes as they close it.
     #[tokio::test]
     async fn test_an_app_reaches_its_session_and_removes_it() {
-        let provider = parrots(AgentSpec::new("parrot/x"), None);
-        let client = Client::embed(admin_router(one(provider.clone())));
+        let project = parrots(AgentSpec::new("parrot/x"), None);
+        let client = Client::embed(admin_router(one(project.clone())));
         let args = AppSessionCreateArgs::new("p");
-        let app = AppClient::over(
-            signed_in(router(one(provider.clone())), Some("as-a")),
-            &args,
-        )
-        .await
-        .unwrap();
+        let app = AppClient::over(signed_in(router(one(project.clone())), Some("as-a")), &args)
+            .await
+            .unwrap();
 
         let outcomes: Vec<_> = app.run_stream(&ping()).collect().await;
         assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
@@ -1144,8 +1144,8 @@ mod tests {
             2
         );
 
-        let store = provider.read().unwrap().store.clone();
-        let kept = store.get_session("p", app.id()).await.unwrap().unwrap();
+        let kept = project.store().get_session("p", app.id()).await.unwrap();
+        let kept = kept.unwrap();
         assert_eq!(kept.user.as_deref(), Some("a"));
 
         let id = app.id().to_owned();
@@ -1185,13 +1185,14 @@ mod tests {
         }
     }
 
-    /// A provider without a sign-in lets no app's user in.
+    /// A project without a sign-in lets no app's user in.
     #[tokio::test]
     async fn test_no_app_s_user_is_let_in_without_a_sign_in() {
-        let provider = parrots(AgentSpec::new("parrot/x"), None);
-        provider.write().unwrap().app_authenticator = None;
+        let parrots = parrots(AgentSpec::new("parrot/x"), None);
+        let project = Project::new(DEFAULT_PROJECT, parrots.provider().clone())
+            .with_store(parrots.store().clone());
         let args = AppSessionCreateArgs::new("p");
-        let error = AppClient::over(signed_in(router(one(provider)), Some("as-a")), &args).await;
+        let error = AppClient::over(signed_in(router(one(project)), Some("as-a")), &args).await;
         let error = error.err().unwrap();
         assert_eq!(error.status(), Some(401));
         assert!(error.to_string().contains("no app's user"), "{error}");
@@ -1204,12 +1205,11 @@ mod tests {
     async fn test_a_request_reaches_the_project_its_header_names() {
         let membership = MemoryMembership::of(["default", "other"]);
         let projects = Projects::new(Arc::new(membership), |name: &str| match name {
-            "default" => Ok(parrot_provider(AgentSpec::new("parrot/x"), None)),
+            "default" => Ok(parrot_project(name, AgentSpec::new("parrot/x"), None)),
             _ => {
-                let mut provider = parrot_provider(AgentSpec::new("parrot/fails"), None);
                 let users = |token: &str| token.strip_prefix("other-").map(str::to_owned);
-                provider.app_authenticator = Some(Arc::new(users));
-                Ok(provider)
+                let project = parrot_project(name, AgentSpec::new("parrot/fails"), None);
+                Ok(project.with_app_authenticator(Arc::new(users)))
             }
         });
         let projects = Arc::new(projects);
@@ -1248,11 +1248,11 @@ mod tests {
     /// Each router serves its own client's paths and none of the other's.
     #[tokio::test]
     async fn test_the_routers_share_no_path() {
-        let provider = parrots(AgentSpec::new("parrot/x"), None);
-        let client = Client::embed(router(one(provider.clone())));
+        let project = parrots(AgentSpec::new("parrot/x"), None);
+        let client = Client::embed(router(one(project.clone())));
         assert_eq!(client.list_agent().await.err().unwrap().status(), Some(404));
         let args = AppSessionCreateArgs::new("p");
-        let error = AppClient::embed(admin_router(one(provider)), &args).await;
+        let error = AppClient::embed(admin_router(one(project)), &args).await;
         assert_eq!(error.err().unwrap().status(), Some(404));
     }
 }
