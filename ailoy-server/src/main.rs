@@ -48,6 +48,14 @@
 //!   through its OpenID Connect discovery document, or at `jwks_uri` where given. A project with
 //!   none lets no app's user in.
 //!
+//! What it does is logged to stderr, by `RUST_LOG` (`info` unless given). Where
+//! `OTEL_EXPORTER_OTLP_ENDPOINT` is set, it also sends its traces, metrics and logs there over
+//! OTLP (HTTP), as the `OTEL_SERVICE_NAME` (`ailoy-server` unless given): a span for each turn
+//! (`invoke_agent`), with one under it for each of its model's calls (`chat`), their usage among
+//! them, and each of its tools' (`execute_tool`), and the tokens each model is called with and
+//! answers in as the `gen_ai.client.token.usage` metric. The other `OTEL_*` variables of the
+//! OpenTelemetry SDK apply.
+//!
 //! A project's models are called with its own keys (`PUT /models/{org}/key`), or a client's, sent
 //! with a run: never with a key of the server's environment, nor a CLI's login, so the
 //! `anthropic`, `openai` and `google` models run on their APIs unless `models` says otherwise.
@@ -65,14 +73,26 @@ use ailoy_core::{
 };
 use ailoy_runner::{
     Jwt, Server, Tls,
-    agent::builtin_provider,
+    agent::{METRICS_TARGET, builtin_provider},
     membership::{Membership, ProjectRecord},
     model::Backend,
     project::{Project, ProjectMaker, Projects},
 };
 use anyhow::Context as _;
 use clap::Parser;
+use opentelemetry::trace::TracerProvider as _;
+use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
+use opentelemetry_sdk::{
+    Resource, logs::SdkLoggerProvider, metrics::SdkMeterProvider, trace::SdkTracerProvider,
+};
 use serde::Deserialize;
+use tracing_opentelemetry::MetricsLayer;
+use tracing_subscriber::{
+    EnvFilter, Layer as _,
+    filter::{FilterExt as _, filter_fn},
+    layer::SubscriberExt as _,
+    util::SubscriberInitExt as _,
+};
 
 mod membership;
 mod store;
@@ -187,6 +207,64 @@ enum Command {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let Command::Serve { config } = Command::parse();
+    // Logged to stderr, and sent over OTLP where `OTEL_EXPORTER_OTLP_ENDPOINT` is set, as the
+    // crate's docs say.
+    let directives = std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_owned());
+    // The metrics' events go to the meter alone.
+    let logged = || EnvFilter::new(&directives).and(filter_fn(|m| m.target() != METRICS_TARGET));
+    let stderr = tracing_subscriber::fmt::layer()
+        .with_writer(std::io::stderr)
+        .with_filter(logged())
+        .boxed();
+    let mut telemetry = None;
+    if std::env::var_os("OTEL_EXPORTER_OTLP_ENDPOINT").is_none() {
+        tracing_subscriber::registry().with(stderr).try_init()?;
+    } else {
+        let mut resource = Resource::builder();
+        if std::env::var_os("OTEL_SERVICE_NAME").is_none() {
+            resource = resource.with_service_name("ailoy-server");
+        }
+        let resource = resource.build();
+        let spans = opentelemetry_otlp::SpanExporter::builder()
+            .with_http()
+            .build()?;
+        let tracer = SdkTracerProvider::builder()
+            .with_batch_exporter(spans)
+            .with_resource(resource.clone())
+            .build();
+        let metrics = opentelemetry_otlp::MetricExporter::builder()
+            .with_http()
+            .build()?;
+        let meter = SdkMeterProvider::builder()
+            .with_periodic_exporter(metrics)
+            .with_resource(resource.clone())
+            .build();
+        let logs = opentelemetry_otlp::LogExporter::builder()
+            .with_http()
+            .build()?;
+        let logger = SdkLoggerProvider::builder()
+            .with_batch_exporter(logs)
+            .with_resource(resource)
+            .build();
+
+        let traces = tracing_opentelemetry::layer()
+            .with_tracer(tracer.tracer("ailoy"))
+            .with_filter(logged())
+            .boxed();
+        let metrics = MetricsLayer::new(meter.clone())
+            .with_filter(filter_fn(|m| m.target() == METRICS_TARGET))
+            .boxed();
+        // Not what the exporter's own HTTP client logs, which would be sent in turn.
+        let logs = OpenTelemetryTracingBridge::new(&logger).with_filter(
+            EnvFilter::new(format!(
+                "{directives},hyper=off,h2=off,reqwest=off,opentelemetry=off"
+            ))
+            .and(filter_fn(|m| m.target() != METRICS_TARGET)),
+        );
+        let layers = vec![stderr, traces, metrics, logs.boxed()];
+        tracing_subscriber::registry().with(layers).try_init()?;
+        telemetry = Some((tracer, meter, logger));
+    }
     let config = Config::read(&config)?;
     let token = std::env::var("AILOY_ADMIN_TOKEN")
         .context("AILOY_ADMIN_TOKEN is not set: the token the code managing this server sends")?;
@@ -247,7 +325,16 @@ async fn main() -> anyhow::Result<()> {
         server.local_addr()?,
         server.admin_addr()?
     );
-    server.run(stopped()).await
+    let served = server.run(stopped()).await;
+    // What the exporters hold is sent as they shut down.
+    if let Some((tracer, meter, logger)) = telemetry {
+        for shut in [tracer.shutdown(), meter.shutdown(), logger.shutdown()] {
+            if let Err(e) = shut {
+                eprintln!("shutting telemetry down: {e}");
+            }
+        }
+    }
+    served
 }
 
 /// Each project the built-in provider, with its files under `home/projects/<name>/`, and the

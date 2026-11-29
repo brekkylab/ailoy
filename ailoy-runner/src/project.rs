@@ -23,6 +23,7 @@ use ailoy_core::{
 };
 use futures::{Stream, StreamExt as _};
 use sha2::{Digest as _, Sha256};
+use tracing::{Instrument as _, Span, field::Empty};
 
 use crate::{
     agent::AgentRuntime,
@@ -666,13 +667,35 @@ impl Project {
         model_key: Option<&str>,
     ) -> Result<impl Stream<Item = anyhow::Result<MessageDeltaOutput>> + use<>, Error> {
         self.begin_turn(id)?;
-        let (mut runtime, mut session) = match self.runtime(agent, id, model_key).await {
+        // The turn's span, its sandbox reached and its runtime made in it, then its model's
+        // calls and tools'.
+        let span = tracing::info_span!(
+            "invoke_agent",
+            otel.name = %format!("invoke_agent {agent}"),
+            otel.status_code = Empty,
+            otel.status_description = Empty,
+            gen_ai.operation.name = "invoke_agent",
+            gen_ai.agent.name = agent,
+            gen_ai.conversation.id = id,
+            ailoy.project = %self.name,
+            enduser.id = Empty,
+        );
+        let begun = self
+            .runtime(agent, id, model_key)
+            .instrument(span.clone())
+            .await;
+        let (mut runtime, mut session) = match begun {
             Ok(begun) => begun,
             Err(e) => {
+                span.record("otel.status_code", "ERROR");
+                span.record("otel.status_description", e.to_string());
                 self.end_turn(id);
                 return Err(e);
             }
         };
+        if let Some(user) = &session.user {
+            span.record("enduser.id", user.as_str());
+        }
 
         // Each state to keep, kept in order on a task of its own, as the turn does not wait on it.
         let (keeps, mut kept) = futures::channel::mpsc::unbounded::<AgentState>();
@@ -697,26 +720,32 @@ impl Project {
 
         let (deltas, stream) = futures::channel::mpsc::unbounded();
         let (project, id) = (self.clone(), id.to_owned());
-        tokio::spawn(async move {
-            let mut failed = None;
-            {
-                let mut turn = runtime.run_stream(query);
-                while let Some(delta) = turn.next().await {
-                    match delta {
-                        // A reader gone leaves the turn to finish.
-                        Ok(delta) => drop(deltas.unbounded_send(Ok(delta))),
-                        Err(e) => failed = Some(e),
+        tokio::spawn(
+            async move {
+                let mut failed = None;
+                {
+                    let mut turn = runtime.run_stream(query);
+                    while let Some(delta) = turn.next().await {
+                        match delta {
+                            // A reader gone leaves the turn to finish.
+                            Ok(delta) => drop(deltas.unbounded_send(Ok(delta))),
+                            Err(e) => failed = Some(e),
+                        }
                     }
                 }
+                let _ = keeps.unbounded_send(runtime.state.clone());
+                drop((keeps, runtime));
+                let _ = keeper.await;
+                project.end_turn(&id);
+                if let Some(failed) = failed {
+                    let span = Span::current();
+                    span.record("otel.status_code", "ERROR");
+                    span.record("otel.status_description", format!("{failed:#}"));
+                    let _ = deltas.unbounded_send(Err(failed));
+                }
             }
-            let _ = keeps.unbounded_send(runtime.state.clone());
-            drop((keeps, runtime));
-            let _ = keeper.await;
-            project.end_turn(&id);
-            if let Some(failed) = failed {
-                let _ = deltas.unbounded_send(Err(failed));
-            }
-        });
+            .instrument(span),
+        );
         Ok(stream)
     }
 

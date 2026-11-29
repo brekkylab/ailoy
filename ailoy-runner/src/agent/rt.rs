@@ -10,6 +10,7 @@ use futures::{
     FutureExt as _, StreamExt as _,
     stream::{BoxStream, FuturesUnordered},
 };
+use tracing::{Instrument as _, Span, field::Empty};
 
 use super::{
     AgentProvider, AgentSpec, AgentState, image::fit_images_off_runtime, skill::render_skills,
@@ -21,6 +22,10 @@ use crate::{
     model::{InferLangModel, LangModelOptions, RequestRefused},
     tool::{BROWSER_ABIN, ToolDesc, ToolFunc, browser_tool_names, sandbox_tool_names},
 };
+
+/// The target of the events a turn reports its metrics by, as OpenTelemetry names them
+/// (`histogram.gen_ai.client.token.usage`), for a subscriber to send them to its meter alone.
+pub const METRICS_TARGET: &str = "ailoy::metrics";
 
 /// The org a desc names (`"anthropic"` of `"anthropic/claude-sonnet-5-5"`) and the name
 /// after it.
@@ -188,6 +193,19 @@ impl AgentRuntime {
     fn commit(&mut self, output: &MessageOutput) {
         if let Some(usage) = &output.usage {
             self.state.context_tokens = Some(usage.input_tokens);
+            for (kind, tokens) in [
+                ("input", usage.input_tokens),
+                ("output", usage.output_tokens),
+            ] {
+                tracing::event!(
+                    target: METRICS_TARGET,
+                    tracing::Level::INFO,
+                    histogram.gen_ai.client.token.usage = tokens,
+                    gen_ai.token.type = kind,
+                    gen_ai.operation.name = "chat",
+                    gen_ai.request.model = %self.spec.model,
+                );
+            }
         }
         self.push(output.message.clone());
     }
@@ -206,13 +224,27 @@ impl AgentRuntime {
             // replaced, while that stands: a second refusal puts them back and ends the turn.
             let mut refused: Option<Vec<Message>> = None;
             loop {
+                let chat = tracing::info_span!(
+                    "chat",
+                    otel.name = %format!("chat {}", self.spec.model),
+                    otel.kind = "client",
+                    otel.status_code = Empty,
+                    otel.status_description = Empty,
+                    gen_ai.operation.name = "chat",
+                    gen_ai.request.model = %self.spec.model,
+                    gen_ai.usage.input_tokens = Empty,
+                    gen_ai.usage.output_tokens = Empty,
+                );
                 let output = match self
                     .model
                     .infer(&self.state.history, &self.tool_descs, &self.options)
+                    .instrument(chat.clone())
                     .await
                 {
                     Ok(output) => output,
                     Err(e) => {
+                        chat.record("otel.status_code", "ERROR");
+                        chat.record("otel.status_description", format!("{e:#}"));
                         if let Some(saved) = refused.take() {
                             restore_results(&mut self.state.history, saved);
                         } else if let Some(saved) = mend_refusal(&mut self.state.history, &e) {
@@ -225,6 +257,11 @@ impl AgentRuntime {
                         Err(e)?
                     }
                 };
+                if let Some(usage) = &output.usage {
+                    chat.record("gen_ai.usage.input_tokens", usage.input_tokens);
+                    chat.record("gen_ai.usage.output_tokens", usage.output_tokens);
+                }
+                drop(chat);
                 refused = None;
                 self.commit(&output);
                 committed = true;
@@ -261,6 +298,17 @@ impl AgentRuntime {
             let mut committed = false;
             let mut refused: Option<Vec<Message>> = None;
             loop {
+                let chat = tracing::info_span!(
+                    "chat",
+                    otel.name = %format!("chat {}", self.spec.model),
+                    otel.kind = "client",
+                    otel.status_code = Empty,
+                    otel.status_description = Empty,
+                    gen_ai.operation.name = "chat",
+                    gen_ai.request.model = %self.spec.model,
+                    gen_ai.usage.input_tokens = Empty,
+                    gen_ai.usage.output_tokens = Empty,
+                );
                 let mut deltas =
                     self.model
                         .infer_stream(&self.state.history, &self.tool_descs, &self.options);
@@ -292,6 +340,8 @@ impl AgentRuntime {
                 let output = match failure.map_or_else(|| acc.finish(), Err) {
                     Ok(output) => output,
                     Err(e) => {
+                        chat.record("otel.status_code", "ERROR");
+                        chat.record("otel.status_description", format!("{e:#}"));
                         if let Some(saved) = refused.take() {
                             restore_results(&mut self.state.history, saved);
                         } else if let Some(saved) = mend_refusal(&mut self.state.history, &e) {
@@ -304,6 +354,11 @@ impl AgentRuntime {
                         Err(e)?
                     }
                 };
+                if let Some(usage) = &output.usage {
+                    chat.record("gen_ai.usage.input_tokens", usage.input_tokens);
+                    chat.record("gen_ai.usage.output_tokens", usage.output_tokens);
+                }
+                drop(chat);
                 let mut last = held.unwrap_or_default();
                 last.finish_reason = Some(output.finish_reason.clone());
                 yield last;
@@ -351,6 +406,15 @@ impl AgentRuntime {
             .filter_map(Part::as_function)
             .map(|(id, name, args)| {
                 let tool = self.tools.get(name).cloned();
+                let span = tracing::info_span!(
+                    "execute_tool",
+                    otel.name = %format!("execute_tool {name}"),
+                    otel.status_code = Empty,
+                    otel.status_description = Empty,
+                    gen_ai.operation.name = "execute_tool",
+                    gen_ai.tool.name = name,
+                    gen_ai.tool.call.id = id,
+                );
                 call_tool(
                     id.to_owned(),
                     name.to_owned(),
@@ -358,6 +422,7 @@ impl AgentRuntime {
                     tool,
                     sandbox.clone(),
                 )
+                .instrument(span)
             })
             .collect::<FuturesUnordered<_>>()
             .map(Ok)
@@ -522,31 +587,37 @@ async fn call_tool(
     tool: Option<ToolFunc>,
     sandbox: Option<Sandbox>,
 ) -> Message {
-    let Some(tool) = tool else {
-        return tool_error(id, format!("there is no tool named '{name}'"));
-    };
-
     async fn last<T>(_: Option<T>, item: T) -> Option<T> {
         Some(item)
     }
     let call_id = id.clone();
-    let run = async move {
-        match tool.call_pure(args.clone(), call_id.clone()) {
-            Some(stream) => Ok(stream.fold(None, last).await),
+    let run = async {
+        let Some(tool) = tool else {
+            return Err(format!("there is no tool named '{name}'"));
+        };
+        let output = match tool.call_pure(args.clone(), call_id.clone()) {
+            Some(stream) => stream.fold(None, last).await,
             None => {
                 let Some(sandbox) = sandbox.as_ref() else {
-                    return Err("it needs a sandbox, and the agent has none");
+                    return Err(format!(
+                        "tool '{name}' failed: it needs a sandbox, and the agent has none"
+                    ));
                 };
-                Ok(tool.call(args, call_id, sandbox).fold(None, last).await)
+                tool.call(args, call_id, sandbox).fold(None, last).await
             }
-        }
+        };
+        output.ok_or_else(|| format!("tool '{name}' produced no output"))
     };
 
-    let mut message = match AssertUnwindSafe(run).catch_unwind().await {
-        Ok(Ok(Some(output))) => output.message,
-        Ok(Ok(None)) => return tool_error(id, format!("tool '{name}' produced no output")),
-        Ok(Err(e)) => return tool_error(id, format!("tool '{name}' failed: {e}")),
-        Err(_) => return tool_error(id, format!("tool '{name}' panicked")),
+    let ran = AssertUnwindSafe(run).catch_unwind().await;
+    let mut message = match ran.unwrap_or_else(|_| Err(format!("tool '{name}' panicked"))) {
+        Ok(output) => output.message,
+        Err(text) => {
+            let span = Span::current();
+            span.record("otel.status_code", "ERROR");
+            span.record("otel.status_description", text.as_str());
+            return tool_error(id, text);
+        }
     };
     message.role = Role::Tool;
     message.id.get_or_insert(id);

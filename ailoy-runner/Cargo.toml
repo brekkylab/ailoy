@@ -71,6 +71,7 @@ uuid = { version = "1.18.0", features = ["v4"] }
 # feature leaving default is a silent behavior change.
 wreq = { version = "=6.0.0-rc.31", features = ["brotli", "charset", "deflate", "gzip", "stream", "system-proxy", "zstd"] }
 wreq-util = { version = "=3.0.0-rc.14", features = ["emulation-compression"] }
+tracing = "0.1.44"
 
 [dev-dependencies]
 ailoy-core = { path = "../ailoy-core", features = ["embed"] }

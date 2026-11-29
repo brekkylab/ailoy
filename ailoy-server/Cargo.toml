@@ -15,9 +15,15 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 dirs = "7"
 futures = "0.3"
+opentelemetry = "0.33.1"
+opentelemetry-appender-tracing = "0.33.1"
+opentelemetry-otlp = "0.33.1"
+opentelemetry_sdk = "0.33.1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1.0", features = ["macros", "rt-multi-thread", "signal", "sync"] }
+tracing-opentelemetry = "0.34.0"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 virtx = { workspace = true }
 
 [dev-dependencies]
