@@ -2,7 +2,7 @@
 //! on one listener and [`admin_router`] to the code that manages them on another, let in with
 //! the admin token alone. What a project keeps is its provider's store's: a server keeps it in
 //! files, or a database, by the [`AgentStore`](ailoy_core::agent::AgentStore) it sets each
-//! project's provider. An app's user is who the project's [`AppUsers`] says, such as [`Jwt`]'s.
+//! project's provider. An app's user is who the project's [`AppAuthenticator`] says, such as [`Jwt`]'s.
 
 use std::{
     future::Future,
@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ailoy_core::agent::AppUsers;
+use ailoy_core::agent::AppAuthenticator;
 use anyhow::{Context as _, bail};
 use axum::{
     Json, Router,
@@ -44,7 +44,7 @@ pub struct Server {
 struct AdminSignIn {
     admin_token: Arc<str>,
     /// Who the projects' members are: none lets in the admin alone.
-    members: Option<Arc<dyn AppUsers>>,
+    members: Option<Arc<dyn AppAuthenticator>>,
 }
 
 impl AdminSignIn {
@@ -55,7 +55,7 @@ impl AdminSignIn {
             return Ok(Some(Caller::Admin));
         }
         match &self.members {
-            Some(members) => Ok(members.user(token).await?.map(Caller::User)),
+            Some(members) => Ok(members.authenticate(token).await?.map(Caller::User)),
             None => Ok(None),
         }
     }
@@ -102,7 +102,7 @@ impl Server {
 
     /// Let in to the admin's listener, beside the admin, each user `members` names by the bearer
     /// token they send, to reach the projects they have a role in.
-    pub fn members(mut self, members: Arc<dyn AppUsers>) -> Server {
+    pub fn members(mut self, members: Arc<dyn AppAuthenticator>) -> Server {
         self.sign_in.members = Some(members);
         self
     }
@@ -276,8 +276,8 @@ impl Jwt {
     }
 }
 
-impl AppUsers for Jwt {
-    fn user<'a>(&'a self, token: &'a str) -> BoxFuture<'a, anyhow::Result<Option<String>>> {
+impl AppAuthenticator for Jwt {
+    fn authenticate<'a>(&'a self, token: &'a str) -> BoxFuture<'a, anyhow::Result<Option<String>>> {
         async move {
             let Ok(header) = jsonwebtoken::decode_header(token) else {
                 return Ok(None);
@@ -367,7 +367,7 @@ mod tests {
     /// [`jwt`] signs for.
     fn parrots() -> Arc<RwLock<AgentProvider>> {
         let mut provider = AgentProvider::new();
-        provider.app_users = Some(Arc::new(users()));
+        provider.app_authenticator = Some(Arc::new(users()));
         provider.models.set(
             "parrot",
             |_: &str, _: Option<&str>| -> anyhow::Result<Arc<dyn InferLangModel>> {
@@ -515,7 +515,7 @@ mod tests {
     async fn test_a_jwt_names_its_sub_where_the_issuer_signed_it_for_the_audience() {
         let users = users();
         let claims = json!({"iss": ISSUER, "aud": "app", "sub": "u1", "exp": later()});
-        let user = users.user(&jwt(claims.clone())).await.unwrap();
+        let user = users.authenticate(&jwt(claims.clone())).await.unwrap();
         assert_eq!(user.as_deref(), Some("u1"));
 
         let mut refused = Vec::new();
@@ -537,7 +537,7 @@ mod tests {
         refused.push(jsonwebtoken::encode(&other_key, &claims, &key).unwrap());
         refused.push("not a token".to_owned());
         for token in refused {
-            assert_eq!(users.user(&token).await.unwrap(), None, "{token}");
+            assert_eq!(users.authenticate(&token).await.unwrap(), None, "{token}");
         }
     }
 

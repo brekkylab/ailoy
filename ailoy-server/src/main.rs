@@ -18,7 +18,7 @@
 //!   "members": { "issuer": "https://accounts.example", "audience": "ailoy-console" },
 //!   "projects": {
 //!     "default": {},
-//!     "acme": { "app_users": { "issuer": "https://accounts.example", "audience": "my-app" } }
+//!     "acme": { "app_auth": { "issuer": "https://accounts.example", "audience": "my-app" } }
 //!   }
 //! }
 //! ```
@@ -36,13 +36,13 @@
 //!   project.
 //! - `members` is who a project's members are, signed in to the admin's listener: one whose
 //!   bearer token is a JSON Web Token `issuer` signed for `audience`, by its verified `email`,
-//!   or the `claim` given; the issuer's keys as `app_users`' below. A member makes projects,
+//!   or the `claim` given; the issuer's keys as `app_auth`' below. A member makes projects,
 //!   which they own (`POST /projects/`), and reaches those they have a role in. Without it, the
 //!   admin alone is let in.
 //! - `projects` are the projects made as the server starts, where they are not here, with no
 //!   members, by name, `default` among them whether or not it is given. A name is lower-case
 //!   letters, digits, `.`, `_` and `-`, starting with neither `.` nor `-`. A project's
-//!   `app_users` is how an app's user of it signs in, set in place of how it was
+//!   `app_auth` is how an app's user of it signs in, set in place of how it was
 //!   (`PUT /projects/{name}/app-auth`, which its owner sets otherwise): one whose bearer token
 //!   is a JSON Web Token `issuer` signed for `audience`, by its `sub`, the issuer's keys found
 //!   through its OpenID Connect discovery document, or at `jwks_uri` where given. A project with
@@ -132,7 +132,7 @@ struct ProjectConfig {
     /// How an app's user of the project signs in, in place of how it was set
     /// (`PUT /projects/{name}/app-auth`).
     #[serde(default)]
-    app_users: Option<AppAuth>,
+    app_auth: Option<AppAuth>,
 }
 
 #[derive(Deserialize)]
@@ -224,7 +224,7 @@ async fn main() -> anyhow::Result<()> {
                 made
             }
         };
-        if let Some(auth) = project.app_users {
+        if let Some(auth) = project.app_auth {
             kept.app_auth = Some(auth);
             membership.update(&kept).await?;
         }

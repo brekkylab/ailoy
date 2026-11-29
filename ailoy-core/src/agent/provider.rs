@@ -63,14 +63,14 @@ pub const DEFAULT_PROJECT: &str = "default";
 /// Who an app's user is, by the bearer token their requests send: the sign-in of the server,
 /// such as an issuer of JSON Web Tokens. A function of the token is one, for a sign-in that
 /// needs no waiting.
-pub trait AppUsers: Send + Sync {
+pub trait AppAuthenticator: Send + Sync {
     /// The user `token` names, by an id unique among this sign-in's users: `None` for a token
     /// that names none. An `Err` is the sign-in's own failure, as its keys not fetched.
-    fn user<'a>(&'a self, token: &'a str) -> BoxFuture<'a, anyhow::Result<Option<String>>>;
+    fn authenticate<'a>(&'a self, token: &'a str) -> BoxFuture<'a, anyhow::Result<Option<String>>>;
 }
 
-impl<F: Fn(&str) -> Option<String> + Send + Sync> AppUsers for F {
-    fn user<'a>(&'a self, token: &'a str) -> BoxFuture<'a, anyhow::Result<Option<String>>> {
+impl<F: Fn(&str) -> Option<String> + Send + Sync> AppAuthenticator for F {
+    fn authenticate<'a>(&'a self, token: &'a str) -> BoxFuture<'a, anyhow::Result<Option<String>>> {
         futures::future::ready(Ok(self(token))).boxed()
     }
 }
@@ -86,7 +86,7 @@ pub struct AgentProvider {
     /// volumes.
     pub virtx: Option<virtx::Client>,
     /// Who an app's user is: none lets no app's user in.
-    pub app_users: Option<Arc<dyn AppUsers>>,
+    pub app_authenticator: Option<Arc<dyn AppAuthenticator>>,
     /// Where the agents and their sessions are kept: in memory, unless set.
     pub store: Arc<dyn AgentStore>,
     /// The sessions with a turn running, by id.
@@ -101,7 +101,7 @@ impl Default for AgentProvider {
             tools: ToolProvider::default(),
             models: LangModelProvider::default(),
             virtx: None,
-            app_users: None,
+            app_authenticator: None,
             store: Arc::new(MemoryStore::default()),
             running: HashSet::new(),
             sandboxes: HashMap::new(),

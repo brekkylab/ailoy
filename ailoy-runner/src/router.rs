@@ -61,9 +61,7 @@ pub fn admin_router(projects: Arc<Projects>) -> Router {
         .route("/projects/{name}", axum::routing::delete(remove_project))
         .route(
             "/projects/{name}/app-auth",
-            get(get_app_auth)
-                .put(set_app_auth)
-                .delete(remove_app_auth),
+            get(get_app_auth).put(set_app_auth).delete(remove_app_auth),
         )
         .route("/projects/{name}/members/", get(list_members))
         .route(
@@ -808,7 +806,7 @@ mod tests {
         // The tools a sandbox brings.
         provider.tools.set(crate::tool::Console);
         provider.virtx = virtx;
-        provider.app_users = Some(Arc::new(as_user));
+        provider.app_authenticator = Some(Arc::new(as_user));
         futures::executor::block_on(provider.store.put_agent("p", &AgentPutArgs::new(spec)))
             .unwrap();
         provider
@@ -1191,7 +1189,7 @@ mod tests {
     #[tokio::test]
     async fn test_no_app_s_user_is_let_in_without_a_sign_in() {
         let provider = parrots(AgentSpec::new("parrot/x"), None);
-        provider.write().unwrap().app_users = None;
+        provider.write().unwrap().app_authenticator = None;
         let args = AppSessionCreateArgs::new("p");
         let error = AppClient::over(signed_in(router(one(provider)), Some("as-a")), &args).await;
         let error = error.err().unwrap();
@@ -1210,7 +1208,7 @@ mod tests {
             _ => {
                 let mut provider = parrot_provider(AgentSpec::new("parrot/fails"), None);
                 let users = |token: &str| token.strip_prefix("other-").map(str::to_owned);
-                provider.app_users = Some(Arc::new(users));
+                provider.app_authenticator = Some(Arc::new(users));
                 Ok(provider)
             }
         });

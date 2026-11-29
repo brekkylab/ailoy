@@ -13,14 +13,12 @@ use std::{
 
 use ailoy_core::{
     agent::{
-        AgentListOutputItem, AgentProvider, AgentPutArgs, AgentState, AgentStore, AppUsers,
+        AgentListOutputItem, AgentProvider, AgentPutArgs, AgentState, AgentStore, AppAuthenticator,
         DEFAULT_PROJECT, Refusal, SessionListOutputItem, SessionRecord,
     },
     message::{Message, MessageDeltaOutput},
     model::{ModelKeyProvider, ModelListOutputItem},
-    project::{
-        AppAuth, ProjectListOutputItem, ProjectMemberListOutputItem, Role, is_project_name,
-    },
+    project::{AppAuth, ProjectListOutputItem, ProjectMemberListOutputItem, Role, is_project_name},
     tool::{MCPServerListOutputItem, MCPServerPutArgs, ToolDesc},
 };
 use futures::{Stream, StreamExt as _};
@@ -245,11 +243,7 @@ impl Projects {
     }
 
     /// How the app users of the project `name` sign in, where `caller` is a member of it.
-    pub async fn app_auth(
-        &self,
-        caller: &Caller,
-        name: &str,
-    ) -> Result<Option<AppAuth>, Error> {
+    pub async fn app_auth(&self, caller: &Caller, name: &str) -> Result<Option<AppAuth>, Error> {
         Ok(self.record(caller, name, Role::Member).await?.app_auth)
     }
 
@@ -366,9 +360,9 @@ impl Project {
                 auth.audience.clone(),
                 auth.jwks_uri.clone(),
             );
-            Arc::new(jwt) as Arc<dyn AppUsers>
+            Arc::new(jwt) as Arc<dyn AppAuthenticator>
         });
-        self.provider.write().unwrap().app_users = users;
+        self.provider.write().unwrap().app_authenticator = users;
     }
 
     /// Every agent it keeps.
@@ -602,10 +596,10 @@ impl Project {
 
     /// The app's user `token` names, by the project's sign-in.
     pub async fn app_user(&self, token: Option<&str>) -> Result<String, Error> {
-        let users = self.provider.read().unwrap().app_users.clone();
+        let users = self.provider.read().unwrap().app_authenticator.clone();
         let users = users.ok_or(Error::Unauthorized("this project lets no app's user in"))?;
         let token = token.ok_or(Error::Unauthorized("no bearer token is sent"))?;
-        match users.user(token).await.map_err(Error::SignIn)? {
+        match users.authenticate(token).await.map_err(Error::SignIn)? {
             Some(user) => Ok(user),
             None => Err(Error::Unauthorized(
                 "the token names no user of this project",
@@ -937,7 +931,14 @@ mod tests {
             .await
             .unwrap();
         let reached = projects.get(&alice, "acme", Role::Member).await.unwrap();
-        let let_in = || reached.provider().read().unwrap().app_users.is_some();
+        let let_in = || {
+            reached
+                .provider()
+                .read()
+                .unwrap()
+                .app_authenticator
+                .is_some()
+        };
         assert!(!let_in());
 
         let auth = AppAuth::new("https://accounts.example", "my-app");
@@ -953,16 +954,10 @@ mod tests {
             .set_app_auth(&alice, "acme", Some(auth.clone()))
             .await
             .unwrap();
-        assert_eq!(
-            projects.app_auth(&bob, "acme").await.unwrap(),
-            Some(auth)
-        );
+        assert_eq!(projects.app_auth(&bob, "acme").await.unwrap(), Some(auth));
         assert!(let_in());
 
-        projects
-            .set_app_auth(&alice, "acme", None)
-            .await
-            .unwrap();
+        projects.set_app_auth(&alice, "acme", None).await.unwrap();
         assert_eq!(projects.app_auth(&bob, "acme").await.unwrap(), None);
         assert!(!let_in());
     }
