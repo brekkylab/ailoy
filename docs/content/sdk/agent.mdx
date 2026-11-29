@@ -48,9 +48,9 @@ for await (const output of agent.run('What is 2 + 2?')) {
 <TabItem label="Rust" icon="seti:rust">
 
 ```rust
-fn run(&mut self, query: Message) -> BoxStream<'_, anyhow::Result<MessageOutput>>
+fn run(&mut self, query: impl Into<Message>) -> BoxStream<'_, anyhow::Result<MessageOutput>>
 
-let mut stream = agent.run(Message::new(Role::User).with_contents([Part::text("What is 2 + 2?")]));
+let mut stream = agent.run("What is 2 + 2?");
 while let Some(output) = stream.next().await {
     println!("{:?}", output?.message);
 }
@@ -61,7 +61,7 @@ while let Some(output) = stream.next().await {
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `query` | string or [`Message`](/docs/sdk/types/#message) | A string becomes a user message with one text part. Rust takes a `Message` only. |
+| `query` | string or [`Message`](/docs/sdk/types/#message) | A string becomes a user message with one text part. Rust accepts `&str`, `String`, or `Message`. |
 
 **Returns** an async iterator of [`MessageOutput`](/docs/sdk/types/#messageoutput).
 
@@ -91,7 +91,7 @@ agent.runStream(query: string | Message): AsyncIterableIterator<MessageDeltaOutp
 <TabItem label="Rust" icon="seti:rust">
 
 ```rust
-fn run_stream(&mut self, query: Message) -> BoxStream<'_, anyhow::Result<MessageDeltaOutput>>
+fn run_stream(&mut self, query: impl Into<Message>) -> BoxStream<'_, anyhow::Result<MessageDeltaOutput>>
 ```
 
 </TabItem>
