@@ -102,8 +102,9 @@ const OWN_TOOL_ITEMS: &[&str] = &[
 
 /// Runs GPT through the `codex` CLI's app server instead of calling the API directly.
 ///
-/// The CLI's login (ChatGPT account or API key) is used as is, but nothing
-/// else of the user's Codex setup: the CLI runs with a Codex home of ailoy's
+/// The CLI runs on its login (`codex login`: a ChatGPT account or an API key), with
+/// `OPENAI_BASE_URL` left out of its environment, and on nothing else of the
+/// user's Codex setup: the CLI runs with a Codex home of ailoy's
 /// own (under the user's cache directory, e.g. `~/.cache/ailoy/codex-home`)
 /// that holds only a link to the login in `$CODEX_HOME/auth.json`
 /// (`~/.codex/auth.json` by default). So the user's `config.toml`, with its
@@ -156,6 +157,11 @@ impl CodexCliModel {
         self
     }
 
+    /// Whether the CLI is logged in: the user's `auth.json` exists.
+    pub fn logged_in(&self) -> bool {
+        user_login().is_ok_and(|path| path.exists())
+    }
+
     /// The model catalog for direct tool calls, read from the CLI on first use.
     async fn catalog(&self) -> anyhow::Result<&str> {
         let catalog = self
@@ -199,6 +205,8 @@ impl CodexCliModel {
         }
         command
             .env("CODEX_HOME", home)
+            // Codex would send the login's requests there instead of to OpenAI.
+            .env_remove("OPENAI_BASE_URL")
             // An empty directory, so no AGENTS.md or project config is picked up.
             .current_dir(workdir)
             .stdin(Stdio::piped())
@@ -863,6 +871,20 @@ mod tests {
                 .with_id("c1")
                 .with_contents([Part::text("sunny")]),
         ]
+    }
+
+    #[test]
+    fn the_cli_runs_without_the_environments_base_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = CodexCliModel::new()
+            .command(dir.path(), dir.path(), &dir.path().join("catalog.json"))
+            .unwrap();
+        assert!(
+            command
+                .as_std()
+                .get_envs()
+                .any(|(name, value)| name == "OPENAI_BASE_URL" && value.is_none())
+        );
     }
 
     #[test]

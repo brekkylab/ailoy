@@ -7,7 +7,8 @@
 //! ```ignore
 //! use ailoy::model::*;
 //!
-//! // By default, each model runs through its CLI.
+//! // By default, Claude and GPT run through their CLI when it is logged in, else through
+//! // their API when its key is set; Gemini runs through its CLI.
 //! let model = create_lang_model("anthropic/claude-sonnet-5-5").await?;
 //! let output = model.infer(&messages, &tools, &LangModelOptions::default()).await?;
 //!
@@ -61,8 +62,10 @@
 //! | any other     | —                  | [`BedrockApiModel`], [`OpenRouterApiModel`], [`OpenAiCompatibleModel`]                       |
 //!
 //! `cli` and `api` know the orgs in the table; `bedrock`, `openrouter` and `self-hosted` build
-//! a model for any org. The default is the CLI where there is one, otherwise the org's own
-//! API. The own APIs read their key from `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
+//! a model for any org. An org without a provider set takes its default (see
+//! [`get_lang_model_provider`]). Claude Code and Codex run on their login, not on keys in the
+//! environment.
+//! The own APIs read their key from `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
 //! `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`, `KIMI_API_KEY`, `ZAI_API_KEY`, `DASHSCOPE_API_KEY`
 //! and `EXAONE_API_KEY`; Bedrock from `AWS_BEARER_TOKEN_BEDROCK` (and `AWS_REGION`);
 //! OpenRouter from `OPENROUTER_API_KEY`; a server you run yourself from
@@ -429,26 +432,51 @@ async fn build(
     })
 }
 
-/// Providers keyed by org, seeded to run each one through its CLI, or its API when it has
-/// no CLI.
+/// The backend an org runs through until one is set for it: for Claude and GPT, the CLI
+/// when it is logged in, else the API when its key is set, else the CLI; for Gemini, the
+/// CLI; for the other orgs in the table, their own API. `None` for any other org.
+fn default_backend(org: &str) -> Option<Backend> {
+    let (logged_in, key) = match org {
+        "anthropic" => (ClaudeCliModel::new().logged_in(), "ANTHROPIC_API_KEY"),
+        "openai" => (CodexCliModel::new().logged_in(), "OPENAI_API_KEY"),
+        "google" => return Some(Backend::Cli),
+        "deepseek-ai" | "moonshotai" | "zai-org" | "Qwen" | "LGAI-EXAONE" => {
+            return Some(Backend::Api);
+        }
+        _ => return None,
+    };
+    Some(choose_backend(logged_in, env_var(key).is_some()))
+}
+
+/// The default backend of an org with a CLI.
+fn choose_backend(logged_in: bool, has_key: bool) -> Backend {
+    if !logged_in && has_key {
+        Backend::Api
+    } else {
+        Backend::Cli
+    }
+}
+
+/// Providers keyed by org. An org gets its default on first use (see [`provider_for`]).
 static LANG_MODEL_PROVIDERS: LazyLock<RwLock<HashMap<String, LangModelProvider>>> =
-    LazyLock::new(|| {
-        RwLock::new(
-            [
-                ("anthropic", Backend::Cli),
-                ("openai", Backend::Cli),
-                ("google", Backend::Cli),
-                ("deepseek-ai", Backend::Api),
-                ("moonshotai", Backend::Api),
-                ("zai-org", Backend::Api),
-                ("Qwen", Backend::Api),
-                ("LGAI-EXAONE", Backend::Api),
-            ]
-            .into_iter()
-            .map(|(org, backend)| (org.to_owned(), backend.into()))
-            .collect(),
-        )
-    });
+    LazyLock::new(RwLock::default);
+
+/// The provider set for `org`, else its default, which is set for it from then on.
+fn provider_for(org: &str) -> Option<LangModelProvider> {
+    if let Some(provider) = LANG_MODEL_PROVIDERS.read().unwrap().get(org) {
+        return Some(provider.clone());
+    }
+    // Outside the lock, as it may run the CLI.
+    let backend = default_backend(org)?;
+    Some(
+        LANG_MODEL_PROVIDERS
+            .write()
+            .unwrap()
+            .entry(org.to_owned())
+            .or_insert(backend.into())
+            .clone(),
+    )
+}
 
 /// Runs the models of `org` through `provider`, replacing the provider it had.
 pub fn set_lang_model_provider(org: impl Into<String>, provider: impl Into<LangModelProvider>) {
@@ -458,14 +486,21 @@ pub fn set_lang_model_provider(org: impl Into<String>, provider: impl Into<LangM
         .insert(org.into(), provider.into());
 }
 
-/// The provider a desc's model is built through, the one set for its org, if there is one.
-/// The desc is as [`create_lang_model`] takes it: `<org>` or `<org>/<name>`.
+/// The provider a desc's model is built through. The desc is as [`create_lang_model`] takes
+/// it: `<org>` or `<org>/<name>`.
+///
+/// An org with no provider set takes its default, decided on its first use, here or in
+/// [`create_lang_model`], and kept: for Claude and GPT, [`Backend::Cli`] when the org's CLI
+/// is logged in, else [`Backend::Api`] when its key is set, else [`Backend::Cli`]; for
+/// Gemini, [`Backend::Cli`]; for the other orgs in the module's table, [`Backend::Api`].
+/// `None` for an org with no default.
 pub fn get_lang_model_provider(desc: &str) -> Option<LangModelProvider> {
     let org = desc.split_once('/').map_or(desc, |(org, _)| org);
-    LANG_MODEL_PROVIDERS.read().unwrap().get(org).cloned()
+    provider_for(org)
 }
 
-/// Removes the provider for `org`, returning it if there was one.
+/// Removes the provider for `org`, returning it if there was one. An org with a default
+/// takes it again on its next use.
 pub fn remove_lang_model_provider(org: &str) -> Option<LangModelProvider> {
     LANG_MODEL_PROVIDERS.write().unwrap().remove(org)
 }
@@ -479,12 +514,10 @@ pub async fn create_lang_model(desc: &str) -> anyhow::Result<Arc<dyn InferLangMo
         Some((org, name)) => (org, Some(name)),
         None => (desc, None),
     };
-    // Clone out so the lock is not held while building.
-    let provider = LANG_MODEL_PROVIDERS
-        .read()
-        .unwrap()
-        .get(org)
-        .cloned()
+    // Deciding a default may run a CLI.
+    let owned = org.to_owned();
+    let provider = tokio::task::spawn_blocking(move || provider_for(&owned))
+        .await?
         .ok_or_else(|| anyhow::anyhow!("no provider set for lang model org '{org}'"))?;
     match provider {
         LangModelProvider::Backend(backend) => build(backend, org, name).await,
@@ -523,13 +556,26 @@ mod tests {
     }
 
     #[test]
+    fn test_the_default_takes_the_api_only_for_a_key_without_a_login() {
+        assert_eq!(choose_backend(true, true), Backend::Cli);
+        assert_eq!(choose_backend(true, false), Backend::Cli);
+        assert_eq!(choose_backend(false, true), Backend::Api);
+        assert_eq!(choose_backend(false, false), Backend::Cli);
+    }
+
+    #[test]
     fn test_a_provider_reads_back_as_it_was_set() {
         let is = |org| match get_lang_model_provider(org) {
             Some(LangModelProvider::Backend(backend)) => Some(backend),
             _ => None,
         };
-        assert_eq!(is("anthropic"), Some(Backend::Cli));
-        assert_eq!(is("anthropic/claude-sonnet-5-5"), Some(Backend::Cli));
+        // The default depends on the CLI's login and the key, but is kept once decided.
+        let default = is("anthropic");
+        assert!(
+            matches!(default, Some(Backend::Cli | Backend::Api)),
+            "{default:?}"
+        );
+        assert_eq!(is("anthropic/claude-sonnet-5-5"), default);
         assert_eq!(is("LGAI-EXAONE/k-exaone_v2.5"), Some(Backend::Api));
         for backend in [
             Backend::Cli,
@@ -541,6 +587,10 @@ mod tests {
             assert_eq!(serde_json::to_value(backend).unwrap(), backend.to_string());
         }
         assert_eq!(Backend::SelfHosted.to_string(), "self-hosted");
+        set_lang_model_provider("moonshotai", Backend::Bedrock);
+        assert_eq!(is("moonshotai"), Some(Backend::Bedrock));
+        remove_lang_model_provider("moonshotai");
+        assert_eq!(is("moonshotai"), Some(Backend::Api));
         set_lang_model_provider("provider-read-back", Backend::Bedrock);
         assert_eq!(is("provider-read-back/some-model"), Some(Backend::Bedrock));
         remove_lang_model_provider("provider-read-back");

@@ -471,8 +471,10 @@ test('a memory shapes the system message', async (t) => {
 })
 
 test('a provider reads back as it was set', () => {
-  assert.equal(getLangModelProvider('anthropic'), 'cli')
-  assert.equal(getLangModelProvider('anthropic/claude-sonnet-5-5'), 'cli')
+  // Decided by the CLI's login and the key, then kept.
+  const fallback = getLangModelProvider('anthropic')
+  assert.ok(['cli', 'api'].includes(fallback), fallback)
+  assert.equal(getLangModelProvider('anthropic/claude-sonnet-5-5'), fallback)
   setLangModelProvider('read-back', 'bedrock')
   assert.equal(getLangModelProvider('read-back/some-model'), 'bedrock')
   setLangModelProvider('read-back', (org, name) => new Echo(name))
