@@ -4615,7 +4615,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "virtx"
 version = "0.2.1"
-source = "git+https://github.com/brekkylab/virtx?rev=2a9f3da7c82aa3c17d63a7cc862e3b35e5daa429#2a9f3da7c82aa3c17d63a7cc862e3b35e5daa429"
+source = "git+https://github.com/brekkylab/virtx?rev=49e99c487349cc15039c59e5b27d9606f2f8d959#49e99c487349cc15039c59e5b27d9606f2f8d959"
 dependencies = [
  "futures-core",
  "libloading 0.8.9",
@@ -4628,7 +4628,7 @@ dependencies = [
 [[package]]
 name = "virtx-core"
 version = "0.2.1"
-source = "git+https://github.com/brekkylab/virtx?rev=2a9f3da7c82aa3c17d63a7cc862e3b35e5daa429#2a9f3da7c82aa3c17d63a7cc862e3b35e5daa429"
+source = "git+https://github.com/brekkylab/virtx?rev=49e99c487349cc15039c59e5b27d9606f2f8d959#49e99c487349cc15039c59e5b27d9606f2f8d959"
 dependencies = [
  "anyhow",
  "async-stream",
