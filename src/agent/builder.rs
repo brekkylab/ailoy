@@ -251,11 +251,8 @@ mod tests {
     /// `sandbox()` puts the supplied sandbox into `state.sandbox`.
     #[tokio::test]
     async fn test_builder_sandbox_is_applied() {
-        let agent = builder()
-            .sandbox(test_sandbox().await)
-            .build()
-            .await
-            .unwrap();
+        let made = test_sandbox().await;
+        let agent = builder().sandbox(made.clone()).build().await.unwrap();
         assert!(agent.tool_descs.iter().any(|t| t.name == "shell"));
 
         let sandbox = agent
@@ -285,7 +282,6 @@ mod tests {
             .await
             .unwrap();
         with_abin.remove().await.ok();
-        sandbox.remove().await.ok();
 
         let text = system_text(&agent).expect("a system message");
         assert!(text.starts_with("You are a test agent."), "{text}");

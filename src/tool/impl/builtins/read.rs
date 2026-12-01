@@ -217,7 +217,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_read_missing_path() {
-        let msg = call(&test_sandbox().await, to_value!({})).await;
+        let sandbox = test_sandbox().await;
+        let msg = call(&sandbox, to_value!({})).await;
         let phase = msg.contents[0]
             .as_value()
             .unwrap()
@@ -229,8 +230,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_read_nonexistent_returns_io_error() {
+        let sandbox = test_sandbox().await;
         let msg = call(
-            &test_sandbox().await,
+            &sandbox,
             to_value!({ "path": "/this/path/does/not/exist/xyz" }),
         )
         .await;
