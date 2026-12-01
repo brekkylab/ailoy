@@ -8,7 +8,7 @@
   "files": [
     "ailoy.darwin-arm64.node"
   ],
-  "description": "Agents that drive a language model through tool-augmented turns, in a virtx console.",
+  "description": "Agents that drive a language model through tool-augmented turns, in a virtx sandbox.",
   "homepage": "https://github.com/brekkylab/ailoy#readme",
   "license": "Apache-2.0",
   "engines": {
