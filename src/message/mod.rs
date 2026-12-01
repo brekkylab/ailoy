@@ -1,3 +1,5 @@
+//! Message, part, and delta types used across the SDK.
+
 mod delta;
 mod marshal;
 #[allow(clippy::module_inception)]
