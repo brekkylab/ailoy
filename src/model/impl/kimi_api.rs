@@ -360,7 +360,7 @@ fn parse_usage(usage: &serde_json::Value) -> TokenUsage {
     TokenUsage {
         input_tokens: count("prompt_tokens").unwrap_or(0),
         output_tokens: count("completion_tokens").unwrap_or(0),
-        cache_creation_input_tokens: None,
+        cache_creation_input_tokens: usage["prompt_tokens_details"]["cache_write_tokens"].as_u64(),
         // The API documents the cache count both in `prompt_tokens_details` and as a flat
         // `cached_tokens`; the breakdown is the one that sums with the cache-write count.
         cache_read_input_tokens: usage["prompt_tokens_details"]["cached_tokens"]
@@ -514,6 +514,21 @@ mod tests {
             "completion_tokens": 13,
             "prompt_tokens_details": {}
         }));
+        assert_eq!(usage.cache_read_input_tokens, None);
+    }
+
+    #[test]
+    fn parse_usage_reads_cache_writes_from_prompt_tokens_details() {
+        // The final chunk's usage in the streaming example of Kimi's Chat Completions docs.
+        let usage = parse_usage(&serde_json::json!({
+            "prompt_tokens": 373,
+            "completion_tokens": 93,
+            "total_tokens": 466,
+            "completion_tokens_details": { "reasoning_tokens": 71 },
+            "prompt_tokens_details": { "cache_write_tokens": 256 }
+        }));
+        assert_eq!(usage.input_tokens, 373);
+        assert_eq!(usage.cache_creation_input_tokens, Some(256));
         assert_eq!(usage.cache_read_input_tokens, None);
     }
 }
