@@ -19,7 +19,7 @@ use crate::convert::{from_py, to_py};
 pub fn tool_func(func: Py<PyAny>) -> ToolFunc {
     let func = Arc::new(func);
     tool_func!(async |args: Value| -> Result<Value, String> with [func = func.clone()] {
-        call(func, args).await.map_err(|error| Python::attach(|py| error.value(py).to_string()))
+        call(func, args).await.map_err(|error| error.to_string())
     })
 }
 

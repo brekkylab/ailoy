@@ -247,7 +247,7 @@ async fn main() -> anyhow::Result<()> {
 
 Your function must return JSON-compatible data: null, a boolean, a number, a string, or a list or object of those.
 
-If a Python or Node.js function raises an exception (or its promise rejects), the run continues. The model receives the error as the result, as a text part, for example `error: 'no order B-9'`, and can try something else.
+If a Python or Node.js function raises an exception (or its promise rejects), or a Rust closure returns `Err`, the run continues. The model receives the error as the result, as a text part, for example `error: KeyError: 'no order B-9'`, and can try something else.
 
 Tool calls the model makes in one step run at the same time, so your function may be called again before an earlier call has returned.
 

@@ -537,34 +537,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fallible_tool_outputs_keep_the_call_id_and_part_type() {
-        let tool = tool_func!(|args: Value| -> Result<Value, &'static str> {
+    async fn test_fallible_tool_outputs_keep_the_call_id_and_part_type() {
+        let sync = tool_func!(|args: Value| -> Result<Value, &'static str> {
             if matches!(args, Value::Null) {
                 Err("missing input")
             } else {
                 Ok(args)
             }
         });
-        let output = tool
-            .call_pure(Value::Null, "bad")
-            .unwrap()
-            .next()
-            .await
-            .unwrap();
-        assert_eq!(output.message.role, Role::Tool);
-        assert_eq!(output.message.id.as_deref(), Some("bad"));
-        assert_eq!(
-            output.message.contents[0].as_text(),
-            Some("error: missing input")
-        );
-        let ok = Value::string("error: this is data");
-        let output = tool
-            .call_pure(ok.clone(), "ok")
-            .unwrap()
-            .next()
-            .await
-            .unwrap();
-        assert_eq!(output.message.contents[0].as_value(), Some(&ok));
+        let late = tool_func!(async |args: Value| -> Result<Value, String> {
+            if matches!(args, Value::Null) {
+                Err("missing input".to_owned())
+            } else {
+                Ok(args)
+            }
+        });
+        let data = Value::string("error: this is data");
+        for tool in [sync, late] {
+            let failed = tool
+                .call_pure(Value::Null, "bad")
+                .unwrap()
+                .next()
+                .await
+                .unwrap();
+            assert_eq!(failed.message.role, Role::Tool);
+            assert_eq!(failed.message.id.as_deref(), Some("bad"));
+            assert_eq!(
+                failed.message.contents[0].as_text(),
+                Some("error: missing input")
+            );
+            let output = tool
+                .call_pure(data.clone(), "ok")
+                .unwrap()
+                .next()
+                .await
+                .unwrap();
+            assert_eq!(output.message.contents[0].as_value(), Some(&data));
+        }
     }
 
     #[tokio::test]

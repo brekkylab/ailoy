@@ -107,4 +107,4 @@ In Rust, joining streamed pieces fails on two different roles, a message with no
 | `register_mcp_stdio` | The command isn't installed, or the server exited at startup. | [MCP troubleshooting](/docs/guides/using-mcp/#troubleshooting) |
 | Creating a sandbox | The machine can't run a VM, or the image doesn't exist. | [Installation troubleshooting](/docs/guides/installation/#troubleshooting), [Sandbox troubleshooting](/docs/guides/sandbox/#troubleshooting) |
 
-A callback failure or a tool call the agent can't execute produces a tool result with one text part containing `error: <reason>`. The model can try something else.
+A tool that fails during a turn doesn't raise. A callback failure, or a tool call the agent can't execute, becomes a tool result with one text part, `error: <reason>`, and the model can try something else.
