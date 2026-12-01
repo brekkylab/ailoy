@@ -257,13 +257,10 @@ async fn send(api_key: &str, body: &serde_json::Value) -> anyhow::Result<reqwest
 /// `None` until a blank line ends one. Comments (keep-alives) and events without data come
 /// back empty.
 fn next_event(buf: &mut Vec<u8>) -> Option<String> {
-    // A stream may mix line endings, so the earliest boundary ends the event, not the
-    // first kind searched for.
+    // A blank line is the `\n` that ends a line, then an empty line ended by `\n` or `\r\n`.
+    // A stream may mix the two, so the earlier match ends the event.
     let lf = buf.windows(2).position(|w| w == b"\n\n").map(|p| (p, 2));
-    let crlf = buf
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|p| (p, 4));
+    let crlf = buf.windows(3).position(|w| w == b"\n\r\n").map(|p| (p, 3));
     let (pos, len) = [lf, crlf].into_iter().flatten().min_by_key(|&(p, _)| p)?;
     let raw: Vec<u8> = buf.drain(..pos + len).collect();
     Some(
@@ -492,5 +489,13 @@ mod tests {
         assert_eq!(next_event(&mut buf), None);
         buf.extend_from_slice(b"\r\n");
         assert_eq!(next_event(&mut buf).as_deref(), Some("one"));
+    }
+
+    #[test]
+    fn next_event_splits_a_lf_line_before_a_crlf_blank_line() {
+        let mut buf = b"data: one\n\r\ndata: two\r\n\n".to_vec();
+        assert_eq!(next_event(&mut buf).as_deref(), Some("one"));
+        assert_eq!(next_event(&mut buf).as_deref(), Some("two"));
+        assert_eq!(next_event(&mut buf), None);
     }
 }
