@@ -19,7 +19,7 @@ use crate::{
     datatype::Value,
     message::{Delta as _, FinishReason, Message, MessageDeltaOutput, MessageOutput, Part, Role},
     model::{InferLangModel, LangModelOptions, RequestRefused, create_lang_model},
-    tool::{ToolDesc, ToolFunc, create_tool, r#impl::get_web_search_tool_factory},
+    tool::{ToolDesc, ToolFunc, create_tool, r#impl::get_web_search_tool_factory, tool_error},
 };
 
 /// Per-part size limit for tool results, past which the middle is cut out.
@@ -174,7 +174,11 @@ impl Agent {
     /// of the history, so the agent can be run again. What the model's API refuses in a tool
     /// result goes back to the model as an error saying so, once per batch. A reply the
     /// model's output limit cut short is yielded and then ends the turn with an error.
-    pub fn run(&mut self, query: Message) -> BoxStream<'_, anyhow::Result<MessageOutput>> {
+    pub fn run(
+        &mut self,
+        query: impl Into<Message>,
+    ) -> BoxStream<'_, anyhow::Result<MessageOutput>> {
+        let query = query.into();
         Box::pin(async_stream::try_stream! {
             self.begin_turn(query).await;
             let mut committed = false;
@@ -230,8 +234,9 @@ impl Agent {
     /// end of a message.
     pub fn run_stream(
         &mut self,
-        query: Message,
+        query: impl Into<Message>,
     ) -> BoxStream<'_, anyhow::Result<MessageDeltaOutput>> {
+        let query = query.into();
         Box::pin(async_stream::try_stream! {
             self.begin_turn(query).await;
             let mut committed = false;
@@ -482,12 +487,6 @@ fn mend_refusal(history: &mut [Message], error: &anyhow::Error) -> Option<Vec<Me
 fn restore_results(history: &mut [Message], saved: Vec<Message>) {
     let from = history.len() - saved.len();
     history[from..].clone_from_slice(&saved);
-}
-
-fn tool_error(id: String, text: impl Into<String>) -> Message {
-    Message::new(Role::Tool)
-        .with_contents([Part::text(text)])
-        .with_id(id)
 }
 
 /// Run one tool call to its result, the last message its stream yields.
@@ -760,6 +759,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_a_string_query_is_a_user_message() {
+        let (model, spec) = scripted("test-agent-string-turns", [answer("one"), answer("two")]);
+        let mut agent = Agent::try_new(spec).await.unwrap();
+        agent
+            .run("borrowed")
+            .for_each(|result| async {
+                result.unwrap();
+            })
+            .await;
+        agent
+            .run_stream(String::from("owned"))
+            .for_each(|result| async {
+                result.unwrap();
+            })
+            .await;
+
+        let seen = model.seen.lock().unwrap();
+        for (request, expected) in seen.iter().zip(["borrowed", "owned"]) {
+            let message = request.last().unwrap();
+            assert_eq!(message.role, Role::User);
+            assert_eq!(message.contents.len(), 1);
+            assert_eq!(message.contents[0].as_text(), Some(expected));
+        }
+        assert_eq!(seen.len(), 2);
+    }
+
+    #[tokio::test]
     async fn test_run_calls_tools_until_the_model_answers() {
         let name = "test-agent-run";
         let (model, spec) = scripted(name, [calls(&[("c1", "echo")]), answer("done")]);
@@ -842,8 +868,12 @@ mod tests {
             .map(|m| (m.id.clone().unwrap(), m.clone()))
             .collect();
         assert_eq!(results.len(), 4);
-        assert!(text_of(&results["c2"]).contains("panicked"));
-        assert!(text_of(&results["c3"]).contains("no tool named"));
+        assert_eq!(text_of(&results["c2"]), "error: tool 'boom' panicked");
+        assert_eq!(
+            text_of(&results["c3"]),
+            "error: there is no tool named 'missing'"
+        );
+        assert!(text_of(&results["c4"]).starts_with("error: tool 'sandbox_only' failed: "));
         assert!(text_of(&results["c4"]).contains("needs a sandbox"));
         assert_eq!(text_of(agent.history().last().unwrap()), "done");
     }

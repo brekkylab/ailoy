@@ -79,7 +79,7 @@ main()
 ```rust
 use ailoy::{
     agent::AgentBuilder,
-    message::{Message, Part, Role},
+    message::{Part, Role},
     tool::register_mcp_stdio,
 };
 use futures::StreamExt as _;
@@ -93,8 +93,7 @@ async fn main() -> anyhow::Result<()> {
         .build()
         .await?;
 
-    let query = Message::new(Role::User)
-        .with_contents([Part::text("Summarize https://modelcontextprotocol.io in three sentences.")]);
+    let query = "Summarize https://modelcontextprotocol.io in three sentences.";
     let mut stream = agent.run(query);
     while let Some(output) = stream.next().await {
         let message = output?.message;

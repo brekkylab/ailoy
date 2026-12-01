@@ -188,7 +188,7 @@ main()
 use ailoy::{
     agent::AgentBuilder,
     datatype::Value,
-    message::{Message, Part, Role},
+    message::{Part, Role},
     to_value, tool_func,
     tool::{ToolDescBuilder, set_tool_provider},
 };
@@ -206,11 +206,11 @@ async fn main() -> anyhow::Result<()> {
         .build();
     set_tool_provider(
         "order_status",
-        tool_func!(|args: Value| -> Value {
+        tool_func!(|args: Value| -> Result<Value, String> {
             match args.pointer("/order_id").and_then(Value::as_str) {
-                Some("A-1001") => to_value!({"status": "shipped", "eta": "2026-10-24"}),
-                Some(id) => Value::string(format!("error: no order {id}")),
-                None => Value::string("error: no order_id"),
+                Some("A-1001") => Ok(to_value!({"status": "shipped", "eta": "2026-10-24"})),
+                Some(id) => Err(format!("no order {id}")),
+                None => Err("no order_id".to_owned()),
             }
         }),
     );
@@ -220,7 +220,7 @@ async fn main() -> anyhow::Result<()> {
         .build()
         .await?;
 
-    let query = Message::new(Role::User).with_contents([Part::text("When does order A-1001 arrive?")]);
+    let query = "When does order A-1001 arrive?";
     let mut stream = agent.run(query);
     while let Some(output) = stream.next().await {
         let message = output?.message;
@@ -247,7 +247,7 @@ async fn main() -> anyhow::Result<()> {
 
 Your function must return JSON-compatible data: null, a boolean, a number, a string, or a list or object of those.
 
-If a Python or Node.js function raises an exception (or its promise rejects), the run continues. The model receives the error as the result, for example `error: KeyError: 'no order B-9'`, and can try something else.
+If a Python or Node.js function raises an exception (or its promise rejects), or a Rust closure returns `Err`, the run continues. The model receives the error as the result, as a text part, for example `error: KeyError: 'no order B-9'`, and can try something else.
 
 Tool calls the model makes in one step run at the same time, so your function may be called again before an earlier call has returned.
 

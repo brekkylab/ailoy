@@ -1,3 +1,9 @@
+//! Ailoy is an open-source SDK for building AI agents that work in their own Linux VM sandboxes.
+//!
+//! Start with [`agent::AgentBuilder`]. See the
+//! [Rust quickstart in the README](https://github.com/brekkylab/ailoy#quickstart)
+//! and the [guides](https://ailoy.co/docs/).
+
 // Lets proc-macro expansions use the `ailoy::` prefix inside this crate.
 extern crate self as ailoy;
 
