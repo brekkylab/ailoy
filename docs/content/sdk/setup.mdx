@@ -144,16 +144,13 @@ A CommonJS file can't use `await` at the top level, so put it in an `async` func
 Ailoy's async functions run on tokio, which `#[tokio::main]` starts. `agent.run` returns a `Stream`; read it with `StreamExt::next`.
 
 ```rust
-use ailoy::{
-    agent::AgentBuilder,
-    message::{Message, Part, Role},
-};
+use ailoy::agent::AgentBuilder;
 use futures::StreamExt as _;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let mut agent = AgentBuilder::new("anthropic/claude-haiku-5-5").build().await?;
-    let mut stream = agent.run(Message::new(Role::User).with_contents([Part::text("Hello")]));
+    let mut stream = agent.run("Hello");
     while let Some(output) = stream.next().await {
         println!("{:?}", output?.message.contents);
     }

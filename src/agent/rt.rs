@@ -765,7 +765,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn strings_start_user_turns() {
+    async fn test_a_string_query_is_a_user_message() {
         let (model, spec) = scripted("test-agent-string-turns", [answer("one"), answer("two")]);
         let mut agent = Agent::try_new(spec).await.unwrap();
         agent
