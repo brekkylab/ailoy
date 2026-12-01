@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "ailoy-py"
 dynamic = ["version"]
-description = "Agents that drive a language model through tool-augmented turns, in a virtx console."
+description = "Agents that drive a language model through tool-augmented turns, in a virtx sandbox."
 readme = "../../README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
