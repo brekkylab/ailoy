@@ -430,6 +430,14 @@ test('history throws during a turn and is readable after it ends', async (t) => 
     agent.history.map((m) => m.role),
     ['user', 'assistant'],
   )
+
+  const outputs = []
+  for await (const output of agent.run('next')) outputs.push(output)
+  assert.deepEqual(textOf(outputs), ['echo: next'])
+  assert.deepEqual(
+    agent.history.map((m) => m.role),
+    ['user', 'assistant', 'user', 'assistant'],
+  )
 })
 
 test('a memory shapes the system message', async (t) => {
