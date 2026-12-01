@@ -3,7 +3,7 @@
 //! A [`Message`] crosses both ways as the JSON ailoy writes, `{ role: 'assistant', ... }`,
 //! except that bytes (an embedded image) are a `Buffer` rather than base64.
 
-use ailoy::message::{Message, Part, Role};
+use ailoy::message::Message;
 use napi::{
     Env, JsValue, ValueType,
     bindgen_prelude::{FromNapiValue, ToNapiValue, Unknown},
@@ -43,7 +43,7 @@ pub fn from_js<T: DeserializeOwned>(env: &Env, value: Unknown<'_>, what: &str) -
 pub fn query(env: &Env, value: Unknown<'_>) -> Result<Message> {
     if value.get_type().map_err(|e| invalid(e.reason))? == ValueType::String {
         let text: String = from_js(env, value, "a string")?;
-        return Ok(Message::new(Role::User).with_contents([Part::text(text)]));
+        return Ok(Message::from(text));
     }
     from_js(env, value, "a message")
 }

@@ -68,6 +68,20 @@ pub struct Message {
     pub signature: Option<String>,
 }
 
+/// A user message with `text` as its one part.
+impl From<String> for Message {
+    fn from(text: String) -> Self {
+        Self::new(Role::User).with_contents([Part::text(text)])
+    }
+}
+
+/// A user message with `text` as its one part.
+impl From<&str> for Message {
+    fn from(text: &str) -> Self {
+        Self::from(text.to_owned())
+    }
+}
+
 impl Message {
     pub fn new(role: Role) -> Self {
         Self {
