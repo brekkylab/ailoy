@@ -45,6 +45,13 @@ test('an unserved model is refused', async () => {
   await assert.rejects(new AgentBuilder('nobody/serves-this').build(), { code: 'AILOY_ERROR' })
 })
 
+test('an unknown thinking effort is refused', () => {
+  assert.throws(() => new AgentBuilder('m').thinkingEffort('extreme'), {
+    code: 'INVALID_ARG',
+    message: /thinking effort/,
+  })
+})
+
 test('an unregistered tool is refused', async (t) => {
   setLangModelProvider('tooled-missing', (org, name) => new Echo(name))
   t.after(() => removeLangModelProvider('tooled-missing'))
@@ -53,11 +60,24 @@ test('an unregistered tool is refused', async (t) => {
   await assert.rejects(new AgentBuilder('tooled-missing/model').tool(missing).build(), { code: 'AILOY_ERROR' })
 })
 
+test('registerTool refuses a tool description without a name', () => {
+  assert.throws(() => registerTool({ description: 'no name' }, () => null), {
+    code: 'INVALID_ARG',
+    message: /not a tool description: missing field `name`/,
+  })
+})
+
 test('an object that does not fit says what was expected', () => {
   assert.throws(() => new AgentBuilder('m').tool({ description: 'no name' }), {
     code: 'INVALID_ARG',
     message: /not a tool description/,
   })
+})
+
+test('a tool func that is not a function is refused', () => {
+  const refused = { code: 'INVALID_ARG', message: /a tool's func has to be a function/ }
+  assert.throws(() => registerTool({ name: 'x', parameters: {} }, 'not callable'), refused)
+  assert.throws(() => setToolProvider('x', 'not callable'), refused)
 })
 
 /**
@@ -388,6 +408,29 @@ class StreamingEcho extends Echo {
 }
 
 const textOf = (outputs) => outputs.map((o) => o.message.contents[0].text)
+
+test('history throws during a turn and is readable after it ends', async (t) => {
+  setLangModelProvider('history-echo', (_, name) => new Echo(name))
+  t.after(() => removeLangModelProvider('history-echo'))
+
+  const agent = await new AgentBuilder('history-echo/echo').build()
+  const run = agent.run('hi')
+  try {
+    const first = await run.next()
+    assert.equal(first.done, false)
+    assert.throws(() => agent.history, {
+      code: 'AILOY_ERROR',
+      message: /in the middle of a turn/,
+    })
+  } finally {
+    await run.return()
+  }
+
+  assert.deepEqual(
+    agent.history.map((m) => m.role),
+    ['user', 'assistant'],
+  )
+})
 
 test('a memory shapes the system message', async (t) => {
   setLangModelProvider('memory-echo', (_, name) => new Echo(name))
