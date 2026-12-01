@@ -514,7 +514,7 @@ mod tests {
     }
 
     #[test]
-    fn next_event_joins_data_lines_and_keeps_a_missing_space() {
+    fn next_event_joins_data_lines_with_or_without_a_space() {
         let mut buf = b"event: message\ndata: one\ndata:two\n\n".to_vec();
         assert_eq!(next_event(&mut buf).as_deref(), Some("one\ntwo"));
     }
