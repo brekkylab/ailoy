@@ -430,6 +430,14 @@ test('history throws during a turn and is readable after it ends', async (t) => 
     agent.history.map((m) => m.role),
     ['user', 'assistant'],
   )
+
+  const outputs = []
+  for await (const output of agent.run('next')) outputs.push(output)
+  assert.deepEqual(textOf(outputs), ['echo: next'])
+  assert.deepEqual(
+    agent.history.map((m) => m.role),
+    ['user', 'assistant', 'user', 'assistant'],
+  )
 })
 
 test('a memory shapes the system message', async (t) => {
@@ -512,27 +520,7 @@ test('a custom provider may hand back a built-in model', async (t) => {
   assert.equal((await model.infer(messages, [ADD])).finish_reason.type, 'tool_call')
 })
 
-test('agent.history throws mid-turn and then works after turn ends', async (t) => {
-  setLangModelProvider('history-echo', (_, name) => new Echo(name))
-  t.after(() => removeLangModelProvider('history-echo'))
-  const agent = await new AgentBuilder('history-echo/echo').build()
-
-  // Start a turn and take its first output.
-  const run = agent.run('hi')
-  await run.next()
-
-  // Accessing history mid-turn should throw AILOY_ERROR.
-  assert.throws(() => agent.history, { code: 'AILOY_ERROR' })
-
-  // End the turn.
-  await run.return()
-
-  // Now history should be readable, and the next turn should run.
-  const outputs = []
-  for await (const output of agent.run('next')) outputs.push(output)
-  assert.deepEqual(textOf(outputs), ['echo: next'])
-  assert.ok(Array.isArray(agent.history) && agent.history.length > 0)
-})
+test('a removed tool provider no longer builds', async (t) => {
   setLangModelProvider('tooled', (org, name) => new Echo(name))
   t.after(() => removeLangModelProvider('tooled'))
   const desc = { name: 'fleeting', parameters: { type: 'object' } }
