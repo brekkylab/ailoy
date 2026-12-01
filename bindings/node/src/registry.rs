@@ -74,9 +74,9 @@ pub fn register_tool(
 #[napi(ts_return_type = "Promise<Array<ToolDesc>>")]
 pub fn register_mcp_stdio<'env>(
     env: &'env Env,
-    prefix: Unknown<'_>,
-    command: Unknown<'_>,
-    args: Option<Unknown<'_>>,
+    #[napi(ts_arg_type = "string")] prefix: Unknown<'_>,
+    #[napi(ts_arg_type = "string")] command: Unknown<'_>,
+    #[napi(ts_arg_type = "Array<string> | null")] args: Option<Unknown<'_>>,
 ) -> napi::Result<PromiseRaw<'env, Json<Vec<ToolDesc>>>> {
     let prepared = (|| -> Result<_> {
         Ok((
@@ -99,8 +99,8 @@ pub fn register_mcp_stdio<'env>(
 #[napi(ts_return_type = "Promise<Array<ToolDesc>>")]
 pub fn register_mcp_streamable_http<'env>(
     env: &'env Env,
-    prefix: Unknown<'_>,
-    url: Unknown<'_>,
+    #[napi(ts_arg_type = "string")] prefix: Unknown<'_>,
+    #[napi(ts_arg_type = "string")] url: Unknown<'_>,
 ) -> napi::Result<PromiseRaw<'env, Json<Vec<ToolDesc>>>> {
     let prepared = (|| -> Result<_> { Ok((string(prefix, "prefix")?, string(url, "url")?)) })();
     let (prefix, url) = prepared.map_err(|e| thrown(env, e))?;
@@ -115,7 +115,7 @@ pub fn register_mcp_streamable_http<'env>(
 /// Drop the tools registered under `prefix` and end that server's session. Answers with how
 /// many were removed.
 #[napi]
-pub fn unregister_mcp(prefix: Unknown<'_>) -> Result<u32> {
+pub fn unregister_mcp(#[napi(ts_arg_type = "string")] prefix: Unknown<'_>) -> Result<u32> {
     let prefix = string(prefix, "prefix")?;
     // Off the runtime is fine for the registry, but ending the session cancels a task on it.
     Ok(within_runtime_if_available(|| unregister_mcp_rs(&prefix)) as u32)

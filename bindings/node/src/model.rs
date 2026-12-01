@@ -91,7 +91,7 @@ impl JsLangModel {
     #[napi(ts_return_type = "Promise<LangModel>")]
     pub fn create<'env>(
         env: &'env Env,
-        desc: Unknown<'_>,
+        #[napi(ts_arg_type = "string")] desc: Unknown<'_>,
     ) -> napi::Result<PromiseRaw<'env, JsLangModel>> {
         let desc = string(desc, "model").map_err(|e| thrown(env, e))?;
         promise(env, async move {
@@ -336,7 +336,7 @@ fn custom(factory: Factory) -> LangModelProvider {
 #[napi]
 pub fn set_lang_model_provider(
     env: &Env,
-    org: Unknown<'_>,
+    #[napi(ts_arg_type = "string")] org: Unknown<'_>,
     #[napi(
         ts_arg_type = "Backend | LangModelServer | ((org: string, name: string | null) => LangModel | CustomLangModel)"
     )]
@@ -371,7 +371,9 @@ pub fn set_lang_model_provider(
 /// (`'self-hosted'` for a server of your own), `'custom'` for a factory, or
 /// `null` when its org has no provider.
 #[napi(ts_return_type = "Backend | 'custom' | null")]
-pub fn get_lang_model_provider(desc: Unknown<'_>) -> Result<Option<String>> {
+pub fn get_lang_model_provider(
+    #[napi(ts_arg_type = "string")] desc: Unknown<'_>,
+) -> Result<Option<String>> {
     let desc = string(desc, "model")?;
     Ok(
         get_lang_model_provider_rs(&desc).map(|provider| match provider {
@@ -384,7 +386,9 @@ pub fn get_lang_model_provider(desc: Unknown<'_>) -> Result<Option<String>> {
 
 /// Stop building the models of `org`. Answers whether it had a provider.
 #[napi]
-pub fn remove_lang_model_provider(org: Unknown<'_>) -> Result<bool> {
+pub fn remove_lang_model_provider(
+    #[napi(ts_arg_type = "string")] org: Unknown<'_>,
+) -> Result<bool> {
     let org = string(org, "org")?;
     Ok(remove_lang_model_provider_rs(&org).is_some())
 }

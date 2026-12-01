@@ -30,7 +30,13 @@ test('virtx is a dependency, not re-exported', () => {
 })
 
 test('an agent takes only a virtx sandbox', () => {
-  assert.throws(() => new AgentBuilder('any/model').sandbox({}), { code: 'INVALID_ARG' })
+  const invalidSandbox = {
+    code: 'INVALID_ARG',
+    message: 'expected a Sandbox from @brekkylab/virtx',
+  }
+  for (const value of [undefined, null, 42, [], {}]) {
+    assert.throws(() => new AgentBuilder('any/model').sandbox(value), invalidSandbox)
+  }
 })
 
 // ---- the builder and the registries --------------------------------------------------------

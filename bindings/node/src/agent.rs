@@ -138,7 +138,7 @@ impl JsAgentBuilder {
     /// A builder for `model`, such as `'anthropic/claude-sonnet-5-5'`: `<org>/<name>`, built
     /// through the provider set for `<org>`.
     #[napi(constructor)]
-    pub fn new(model: Unknown<'_>) -> Result<Self> {
+    pub fn new(#[napi(ts_arg_type = "string")] model: Unknown<'_>) -> Result<Self> {
         let model = string(model, "model")?;
         Ok(JsAgentBuilder(Some(AgentBuilder::new(model))))
     }
@@ -147,7 +147,7 @@ impl JsAgentBuilder {
     pub fn instruction<'env>(
         &mut self,
         this: This<'env>,
-        instruction: Unknown<'_>,
+        #[napi(ts_arg_type = "string")] instruction: Unknown<'_>,
     ) -> Result<This<'env>> {
         let instruction = string(instruction, "instruction")?;
         self.update(this, |b| Ok(b.instruction(instruction)))
@@ -215,8 +215,10 @@ impl JsAgentBuilder {
         this: This<'env>,
         #[napi(ts_arg_type = "Sandbox")] sandbox: Unknown<'_>,
     ) -> Result<This<'env>> {
-        let sandbox = object(Some(sandbox), "sandbox")?
-            .ok_or_else(|| invalid("sandbox must be a Sandbox from @brekkylab/virtx"))?;
+        let sandbox = object(Some(sandbox), "sandbox")
+            .ok()
+            .flatten()
+            .ok_or_else(|| invalid("expected a Sandbox from @brekkylab/virtx"))?;
         let sandbox = console::sandbox(env, &sandbox)?;
         self.update(this, |b| Ok(b.sandbox(sandbox)))
     }
@@ -229,7 +231,7 @@ impl JsAgentBuilder {
     pub fn browser<'env>(
         &mut self,
         this: This<'env>,
-        options: Option<Unknown<'_>>,
+        #[napi(ts_arg_type = "BrowserOptions | null")] options: Option<Unknown<'_>>,
     ) -> Result<This<'env>> {
         let options =
             options_of::<BrowserOptions>(options, "browser options")?.unwrap_or(BrowserOptions {
@@ -295,7 +297,11 @@ impl JsAgentBuilder {
     }
 
     #[napi]
-    pub fn skill<'env>(&mut self, this: This<'env>, dir: Unknown<'_>) -> Result<This<'env>> {
+    pub fn skill<'env>(
+        &mut self,
+        this: This<'env>,
+        #[napi(ts_arg_type = "string")] dir: Unknown<'_>,
+    ) -> Result<This<'env>> {
         let dir = string(dir, "skill dir")?;
         self.update(this, |b| Ok(b.skill(dir)))
     }
@@ -304,7 +310,7 @@ impl JsAgentBuilder {
     pub fn context_manager<'env>(
         &mut self,
         this: This<'env>,
-        options: Option<Unknown<'_>>,
+        #[napi(ts_arg_type = "ContextManagerOptions | null")] options: Option<Unknown<'_>>,
     ) -> Result<This<'env>> {
         let default = ContextManager::default();
         let options = options_of::<ContextManagerOptions>(options, "context manager options")?

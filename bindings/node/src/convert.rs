@@ -50,7 +50,7 @@ pub fn string(value: Unknown<'_>, what: &str) -> Result<String> {
     unsafe { value.cast::<String>() }.map_err(|e| invalid(format!("{what}: {}", e.reason)))
 }
 
-/// A list of strings, absent when `undefined` or `null`, `INVALID_ARG` for anything else but an
+/// A list of strings: empty when `undefined` or `null`, `INVALID_ARG` for anything else but an
 /// array of strings.
 pub fn strings(value: Option<Unknown<'_>>, what: &str) -> Result<Vec<String>> {
     let Some(value) = value else {
