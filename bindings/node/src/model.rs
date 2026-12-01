@@ -45,7 +45,7 @@ use tokio::runtime::Handle;
 
 use crate::{
     agent::{Item, JsAgentRun, OnRuntime},
-    convert::{Json, from_js},
+    convert::{Json, from_js, string},
     error::{self, Result, invalid, promise, thrown},
     tool::{Returned, reason},
 };
@@ -91,8 +91,9 @@ impl JsLangModel {
     #[napi(ts_return_type = "Promise<LangModel>")]
     pub fn create<'env>(
         env: &'env Env,
-        desc: String,
+        desc: Unknown<'_>,
     ) -> napi::Result<PromiseRaw<'env, JsLangModel>> {
+        let desc = string(desc, "model").map_err(|e| thrown(env, e))?;
         promise(env, async move {
             let model = create_lang_model(&desc).await.map_err(error::anyhow)?;
             Ok(JsLangModel {
@@ -335,12 +336,13 @@ fn custom(factory: Factory) -> LangModelProvider {
 #[napi]
 pub fn set_lang_model_provider(
     env: &Env,
-    org: String,
+    org: Unknown<'_>,
     #[napi(
         ts_arg_type = "Backend | LangModelServer | ((org: string, name: string | null) => LangModel | CustomLangModel)"
     )]
     provider: Unknown<'_>,
 ) -> Result<()> {
+    let org = string(org, "org")?;
     let provider = match provider.get_type().map_err(|e| invalid(e.reason))? {
         ValueType::String => {
             LangModelProvider::from(from_js::<Backend>(env, provider, "a backend")?)
@@ -369,16 +371,20 @@ pub fn set_lang_model_provider(
 /// (`'self-hosted'` for a server of your own), `'custom'` for a factory, or
 /// `null` when its org has no provider.
 #[napi(ts_return_type = "Backend | 'custom' | null")]
-pub fn get_lang_model_provider(desc: String) -> Option<String> {
-    get_lang_model_provider_rs(&desc).map(|provider| match provider {
-        LangModelProvider::Backend(backend) => backend.to_string(),
-        LangModelProvider::Server(_) => Backend::SelfHosted.to_string(),
-        LangModelProvider::Custom(_) => "custom".to_string(),
-    })
+pub fn get_lang_model_provider(desc: Unknown<'_>) -> Result<Option<String>> {
+    let desc = string(desc, "model")?;
+    Ok(
+        get_lang_model_provider_rs(&desc).map(|provider| match provider {
+            LangModelProvider::Backend(backend) => backend.to_string(),
+            LangModelProvider::Server(_) => Backend::SelfHosted.to_string(),
+            LangModelProvider::Custom(_) => "custom".to_string(),
+        }),
+    )
 }
 
 /// Stop building the models of `org`. Answers whether it had a provider.
 #[napi]
-pub fn remove_lang_model_provider(org: String) -> bool {
-    remove_lang_model_provider_rs(&org).is_some()
+pub fn remove_lang_model_provider(org: Unknown<'_>) -> Result<bool> {
+    let org = string(org, "org")?;
+    Ok(remove_lang_model_provider_rs(&org).is_some())
 }

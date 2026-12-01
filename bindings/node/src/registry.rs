@@ -17,8 +17,8 @@ use napi::{
 use napi_derive::napi;
 
 use crate::{
-    convert::{Json, from_js},
-    error::{self, Result, promise},
+    convert::{Json, from_js, string, strings},
+    error::{self, Result, promise, thrown},
     tool::{Callback, tool_func},
 };
 
@@ -35,9 +35,10 @@ fn tool_callback(env: &Env, func: Unknown<'_>) -> Result<Callback> {
 #[napi]
 pub fn set_tool_provider(
     env: &Env,
-    name: String,
+    #[napi(ts_arg_type = "string")] name: Unknown<'_>,
     #[napi(ts_arg_type = "(args: any) => unknown")] func: Unknown<'_>,
 ) -> Result<()> {
+    let name = string(name, "name")?;
     let func = tool_callback(env, func)?;
     set_tool_provider_rs(name, tool_func(func));
     Ok(())
@@ -45,8 +46,9 @@ pub fn set_tool_provider(
 
 /// Stop building the tool `name`. Answers whether it had a provider.
 #[napi]
-pub fn remove_tool_provider(name: String) -> bool {
-    remove_tool_provider_rs(&name).is_some()
+pub fn remove_tool_provider(#[napi(ts_arg_type = "string")] name: Unknown<'_>) -> Result<bool> {
+    let name = string(name, "name")?;
+    Ok(remove_tool_provider_rs(&name).is_some())
 }
 
 /// Build the tool `desc` describes by calling `func`, and hand `desc` back.
@@ -72,11 +74,18 @@ pub fn register_tool(
 #[napi(ts_return_type = "Promise<Array<ToolDesc>>")]
 pub fn register_mcp_stdio<'env>(
     env: &'env Env,
-    prefix: String,
-    command: String,
-    args: Option<Vec<String>>,
+    prefix: Unknown<'_>,
+    command: Unknown<'_>,
+    args: Option<Unknown<'_>>,
 ) -> napi::Result<PromiseRaw<'env, Json<Vec<ToolDesc>>>> {
-    let args = args.unwrap_or_default();
+    let prepared = (|| -> Result<_> {
+        Ok((
+            string(prefix, "prefix")?,
+            string(command, "command")?,
+            strings(args, "args")?,
+        ))
+    })();
+    let (prefix, command, args) = prepared.map_err(|e| thrown(env, e))?;
     promise(env, async move {
         register_mcp_stdio_rs(&prefix, &command, &args)
             .await
@@ -90,9 +99,11 @@ pub fn register_mcp_stdio<'env>(
 #[napi(ts_return_type = "Promise<Array<ToolDesc>>")]
 pub fn register_mcp_streamable_http<'env>(
     env: &'env Env,
-    prefix: String,
-    url: String,
+    prefix: Unknown<'_>,
+    url: Unknown<'_>,
 ) -> napi::Result<PromiseRaw<'env, Json<Vec<ToolDesc>>>> {
+    let prepared = (|| -> Result<_> { Ok((string(prefix, "prefix")?, string(url, "url")?)) })();
+    let (prefix, url) = prepared.map_err(|e| thrown(env, e))?;
     promise(env, async move {
         register_mcp_streamable_http_rs(&prefix, &url)
             .await
@@ -104,7 +115,8 @@ pub fn register_mcp_streamable_http<'env>(
 /// Drop the tools registered under `prefix` and end that server's session. Answers with how
 /// many were removed.
 #[napi]
-pub fn unregister_mcp(prefix: String) -> u32 {
+pub fn unregister_mcp(prefix: Unknown<'_>) -> Result<u32> {
+    let prefix = string(prefix, "prefix")?;
     // Off the runtime is fine for the registry, but ending the session cancels a task on it.
-    within_runtime_if_available(|| unregister_mcp_rs(&prefix)) as u32
+    Ok(within_runtime_if_available(|| unregister_mcp_rs(&prefix)) as u32)
 }
