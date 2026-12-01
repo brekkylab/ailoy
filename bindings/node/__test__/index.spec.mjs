@@ -258,7 +258,7 @@ test('a tool that throws answers with the error, and the turn goes on', async (t
   for await (const output of agent.run({ role: 'user', contents: [{ type: 'text', text: '2 + 3?' }] })) {
     outputs.push(output)
   }
-  assert.equal(outputs[1].message.contents[0].value, 'error: no adding today')
+  assert.deepEqual(outputs[1].message.contents, [{ type: 'text', text: 'error: no adding today' }])
   assert.equal(outputs.length, 3)
 })
 

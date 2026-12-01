@@ -19,7 +19,7 @@ use crate::{
     datatype::Value,
     message::{Delta as _, FinishReason, Message, MessageDeltaOutput, MessageOutput, Part, Role},
     model::{InferLangModel, LangModelOptions, RequestRefused, create_lang_model},
-    tool::{ToolDesc, ToolFunc, create_tool, r#impl::get_web_search_tool_factory},
+    tool::{ToolDesc, ToolFunc, create_tool, r#impl::get_web_search_tool_factory, tool_error},
 };
 
 /// Per-part size limit for tool results, past which the middle is cut out.
@@ -489,12 +489,6 @@ fn restore_results(history: &mut [Message], saved: Vec<Message>) {
     history[from..].clone_from_slice(&saved);
 }
 
-fn tool_error(id: String, text: impl Into<String>) -> Message {
-    Message::new(Role::Tool)
-        .with_contents([Part::text(text)])
-        .with_id(id)
-}
-
 /// Run one tool call to its result, the last message its stream yields.
 ///
 /// Whatever goes wrong (an unknown tool, a missing sandbox, a panic) becomes the result,
@@ -874,8 +868,12 @@ mod tests {
             .map(|m| (m.id.clone().unwrap(), m.clone()))
             .collect();
         assert_eq!(results.len(), 4);
-        assert!(text_of(&results["c2"]).contains("panicked"));
-        assert!(text_of(&results["c3"]).contains("no tool named"));
+        assert_eq!(text_of(&results["c2"]), "error: tool 'boom' panicked");
+        assert_eq!(
+            text_of(&results["c3"]),
+            "error: there is no tool named 'missing'"
+        );
+        assert!(text_of(&results["c4"]).starts_with("error: tool 'sandbox_only' failed: "));
         assert!(text_of(&results["c4"]).contains("needs a sandbox"));
         assert_eq!(text_of(agent.history().last().unwrap()), "done");
     }
