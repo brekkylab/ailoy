@@ -162,7 +162,7 @@ virtx = "0.2"
 ```rust
 use ailoy::{
     agent::AgentBuilder,
-    message::{Message, Part, Role},
+    message::{Part, Role},
 };
 use futures::StreamExt as _;
 use virtx::{Client, Files as _, SandboxCreateArgs};
@@ -183,7 +183,7 @@ async fn main() -> anyhow::Result<()> {
         .build()
         .await?;
 
-    let query = Message::new(Role::User).with_contents([Part::text("Create a bar chart comparing the populations of European countries and save it to /artifacts/population.png.")]);
+    let query = "Create a bar chart comparing the populations of European countries and save it to /artifacts/population.png.";
     let mut stream = agent.run(query);
     while let Some(output) = stream.next().await {
         let message = output?.message;

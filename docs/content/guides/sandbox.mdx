@@ -95,10 +95,7 @@ main()
 <TabItem label="Rust" icon="seti:rust">
 
 ```rust
-use ailoy::{
-    agent::AgentBuilder,
-    message::{Message, Part, Role},
-};
+use ailoy::agent::AgentBuilder;
 use futures::StreamExt as _;
 use virtx::{Client, Files as _, Recipe, SandboxCreateArgs};
 
@@ -119,8 +116,7 @@ async fn main() -> anyhow::Result<()> {
         .sandbox(sandbox.clone())
         .build()
         .await?;
-    let query = Message::new(Role::User)
-        .with_contents([Part::text("Plot y = x^2 for x from -5 to 5 into /artifacts/square.png.")]);
+    let query = "Plot y = x^2 for x from -5 to 5 into /artifacts/square.png.";
     let mut stream = agent.run(query);
     while let Some(output) = stream.next().await {
         output?;

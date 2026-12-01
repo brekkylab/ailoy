@@ -188,7 +188,7 @@ main()
 use ailoy::{
     agent::AgentBuilder,
     datatype::Value,
-    message::{Message, Part, Role},
+    message::{Part, Role},
     to_value, tool_func,
     tool::{ToolDescBuilder, set_tool_provider},
 };
@@ -220,7 +220,7 @@ async fn main() -> anyhow::Result<()> {
         .build()
         .await?;
 
-    let query = Message::new(Role::User).with_contents([Part::text("When does order A-1001 arrive?")]);
+    let query = "When does order A-1001 arrive?";
     let mut stream = agent.run(query);
     while let Some(output) = stream.next().await {
         let message = output?.message;

@@ -60,7 +60,7 @@ for await (const { delta } of agent.runStream('Explain what a microVM is.')) {
 <TabItem label="Rust" icon="seti:rust">
 
 ```rust
-let query = Message::new(Role::User).with_contents([Part::text("Explain what a microVM is.")]);
+let query = "Explain what a microVM is.";
 let mut stream = agent.run_stream(query);
 while let Some(output) = stream.next().await {
     for part in &output?.delta.contents {

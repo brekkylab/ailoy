@@ -12,7 +12,7 @@ use std::io::Write as _;
 
 use ailoy::{
     agent::{Agent, AgentSpec},
-    message::{Message, Part, Role},
+    message::{Part, Role},
 };
 use futures::StreamExt as _;
 
@@ -29,8 +29,7 @@ async fn main() -> anyhow::Result<()> {
     let mut agent = Agent::try_new(AgentSpec::new(&model)).await?;
     println!("model  {model}\n");
 
-    let query = Message::new(Role::User).with_contents([Part::text(QUERY)]);
-    let mut stream = agent.run(query);
+    let mut stream = agent.run(QUERY);
     while let Some(output) = stream.next().await {
         let output = output?;
         let message = &output.message;
