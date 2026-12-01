@@ -257,15 +257,14 @@ async fn send(api_key: &str, body: &serde_json::Value) -> anyhow::Result<reqwest
 /// `None` until a blank line ends one. Comments (keep-alives) and events without data come
 /// back empty.
 fn next_event(buf: &mut Vec<u8>) -> Option<String> {
-    let (pos, len) = buf
-        .windows(2)
-        .position(|w| w == b"\n\n")
-        .map(|p| (p, 2))
-        .or_else(|| {
-            buf.windows(4)
-                .position(|w| w == b"\r\n\r\n")
-                .map(|p| (p, 4))
-        })?;
+    // A stream may mix line endings, so the earliest boundary ends the event, not the
+    // first kind searched for.
+    let lf = buf.windows(2).position(|w| w == b"\n\n").map(|p| (p, 2));
+    let crlf = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| (p, 4));
+    let (pos, len) = [lf, crlf].into_iter().flatten().min_by_key(|&(p, _)| p)?;
     let raw: Vec<u8> = buf.drain(..pos + len).collect();
     Some(
         String::from_utf8_lossy(&raw)
@@ -464,5 +463,34 @@ fn value_text(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
         other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_event_splits_mixed_line_endings() {
+        let mut buf = b"data: one\r\n\r\ndata: two\n\n".to_vec();
+        assert_eq!(next_event(&mut buf).as_deref(), Some("one"));
+        assert_eq!(next_event(&mut buf).as_deref(), Some("two"));
+        assert_eq!(next_event(&mut buf), None);
+    }
+
+    #[test]
+    fn next_event_splits_mixed_line_endings_lf_first() {
+        let mut buf = b"data: one\n\ndata: two\r\n\r\n".to_vec();
+        assert_eq!(next_event(&mut buf).as_deref(), Some("one"));
+        assert_eq!(next_event(&mut buf).as_deref(), Some("two"));
+        assert_eq!(next_event(&mut buf), None);
+    }
+
+    #[test]
+    fn next_event_waits_for_a_blank_line() {
+        let mut buf = b"data: one\r\n".to_vec();
+        assert_eq!(next_event(&mut buf), None);
+        buf.extend_from_slice(b"\r\n");
+        assert_eq!(next_event(&mut buf).as_deref(), Some("one"));
     }
 }
