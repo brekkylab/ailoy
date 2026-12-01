@@ -727,4 +727,13 @@ mod tests {
             "a tool message has no id to match its call"
         );
     }
+
+    #[test]
+    fn chat_messages_leaves_out_an_empty_user_text() {
+        let messages = [Message::new(Role::User).with_contents([Part::text(""), Part::text("Hi")])];
+        assert_eq!(
+            json(chat_messages(&messages).unwrap()),
+            serde_json::json!([{"role": "user", "content": [{"type": "text", "text": "Hi"}]}])
+        );
+    }
 }
