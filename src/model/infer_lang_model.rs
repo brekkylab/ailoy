@@ -1,4 +1,8 @@
-use futures::{future::BoxFuture, stream::BoxStream};
+use futures::{
+    StreamExt as _, TryFutureExt as _,
+    future::BoxFuture,
+    stream::{self, BoxStream},
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -66,11 +70,71 @@ pub trait InferLangModel: Send + Sync {
         options: &LangModelOptions,
     ) -> BoxFuture<'static, anyhow::Result<MessageOutput>>;
 
-    /// Run the model and yield its output as deltas while it is generated.
+    /// Yield deltas as the model generates them, or one complete delta from [`Self::infer`] by default.
     fn infer_stream(
         &self,
         messages: &[Message],
         tools: &[ToolDesc],
         options: &LangModelOptions,
-    ) -> BoxStream<'static, anyhow::Result<MessageDeltaOutput>>;
+    ) -> BoxStream<'static, anyhow::Result<MessageDeltaOutput>> {
+        stream_infer_output(self.infer(messages, tools, options))
+    }
+}
+
+/// [`InferLangModel::infer_stream`]'s default: `output` as a stream of one item, the whole reply
+/// as one delta or the error. An override that streams only some of the time can return it.
+pub fn stream_infer_output(
+    output: BoxFuture<'static, anyhow::Result<MessageOutput>>,
+) -> BoxStream<'static, anyhow::Result<MessageDeltaOutput>> {
+    stream::once(output.map_ok(MessageDeltaOutput::from)).boxed()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::message::{Delta as _, FinishReason, Part, Role, TokenUsage};
+
+    struct InferOnly;
+
+    impl InferLangModel for InferOnly {
+        fn infer(
+            &self,
+            messages: &[Message],
+            _: &[ToolDesc],
+            _: &LangModelOptions,
+        ) -> BoxFuture<'static, anyhow::Result<MessageOutput>> {
+            let message = messages.first().cloned();
+            Box::pin(async move {
+                Ok(MessageOutput {
+                    message: message.ok_or_else(|| anyhow::anyhow!("empty input"))?,
+                    finish_reason: FinishReason::Stop {},
+                    usage: Some(TokenUsage {
+                        output_tokens: 3,
+                        ..Default::default()
+                    }),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn infer_only_model_streams_one_result() {
+        let options = LangModelOptions::default();
+        let answer = Message::new(Role::Assistant).with_contents([Part::text("hello")]);
+        let mut stream = InferOnly.infer_stream(&[answer], &[], &options);
+        let delta = stream.next().await.unwrap().unwrap();
+        assert_eq!(delta.finish_reason, Some(FinishReason::Stop {}));
+        assert_eq!(delta.usage.unwrap().output_tokens, 3);
+        let message = delta.delta.finish().unwrap();
+        assert_eq!(message.role, Role::Assistant);
+        assert_eq!(message.contents[0].as_text(), Some("hello"));
+        assert!(stream.next().await.is_none());
+
+        let mut stream = InferOnly.infer_stream(&[], &[], &options);
+        assert_eq!(
+            stream.next().await.unwrap().unwrap_err().to_string(),
+            "empty input"
+        );
+        assert!(stream.next().await.is_none());
+    }
 }

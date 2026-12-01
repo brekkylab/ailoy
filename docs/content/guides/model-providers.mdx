@@ -360,11 +360,11 @@ const agent = await new AgentBuilder('mine/echo').build()
 use std::sync::Arc;
 
 use ailoy::{
-    message::{FinishReason, Message, MessageDeltaOutput, MessageOutput, Role},
+    message::{FinishReason, Message, MessageOutput, Role},
     model::{InferLangModel, LangModelOptions, LangModelProvider, set_lang_model_provider},
     tool::ToolDesc,
 };
-use futures::{future::BoxFuture, stream::{self, BoxStream}, StreamExt as _};
+use futures::future::BoxFuture;
 
 struct Echo;
 
@@ -383,16 +383,6 @@ impl InferLangModel for Echo {
                 usage: None,
             })
         })
-    }
-
-    fn infer_stream(
-        &self,
-        messages: &[Message],
-        tools: &[ToolDesc],
-        options: &LangModelOptions,
-    ) -> BoxStream<'static, anyhow::Result<MessageDeltaOutput>> {
-        let output = self.infer(messages, tools, options);
-        stream::once(async move { output.await.map(MessageDeltaOutput::from) }).boxed()
     }
 }
 
