@@ -81,7 +81,8 @@ pub trait InferLangModel: Send + Sync {
     }
 }
 
-/// Yield one complete delta or the inference error when a backend does not stream.
+/// [`InferLangModel::infer_stream`]'s default: `output` as a stream of one item, the whole reply
+/// as one delta or the error. An override that streams only some of the time can return it.
 pub fn stream_infer_output(
     output: BoxFuture<'static, anyhow::Result<MessageOutput>>,
 ) -> BoxStream<'static, anyhow::Result<MessageDeltaOutput>> {
