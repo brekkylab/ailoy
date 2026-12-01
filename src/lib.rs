@@ -24,8 +24,8 @@ pub use indexmap as __indexmap;
 /// A sandbox of its own, for tests, on one virtx server per test process.
 ///
 /// The server is virtx's default, `$VIRTX_STDIO` when set, and `.env` is read for it; the image
-/// is pulled once. A machine that did not boot is booted again, as `booted` has it. Panics on
-/// failure: a sandbox that cannot be made should stop the test run loudly.
+/// is pulled once. A machine that did not boot is booted again a second later, as `booted` has
+/// it. Panics on failure: a sandbox that cannot be made should stop the test run loudly.
 #[cfg(test)]
 pub(crate) async fn test_sandbox() -> virtx::Sandbox {
     const IMAGE: &str = "python:3.12-slim";
@@ -48,25 +48,32 @@ pub(crate) async fn test_sandbox() -> virtx::Sandbox {
     args.memory_mib = Some(1024);
     // Stderr itself, which shows in a passing test's run too: the test harness keeps what
     // `eprintln!` prints unless the test fails.
-    booted(|| client.create_sandbox(&args), std::io::stderr())
-        .await
-        .unwrap_or_else(|e| panic!("making a test sandbox: {e}"))
+    booted(
+        || client.create_sandbox(&args),
+        || tokio::time::sleep(std::time::Duration::from_secs(1)),
+        std::io::stderr(),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("making a test sandbox: {e}"))
 }
 
-/// What `boot` answers, called `BOOTS` times at most: again while it answers `boot_failed`, after
-/// a line to `log` each time.
+/// What `boot` answers, called `BOOTS` times at most: again while it answers `boot_failed`, each
+/// time after a line to `log` and then `pause`.
 ///
 /// On GitHub's `ubuntu-24.04` runner a sandbox's machine now and then ends before it is up, with
-/// `KVM_EXIT_FAIL_ENTRY`.
+/// `KVM_EXIT_FAIL_ENTRY`, and a machine booted right after it has ended the same way: `pause`
+/// keeps the boots apart.
 #[cfg(test)]
-async fn booted<T, F>(
+async fn booted<T, F, P>(
     mut boot: impl FnMut() -> F,
+    mut pause: impl FnMut() -> P,
     mut log: impl std::io::Write,
 ) -> Result<T, virtx::Error>
 where
     F: Future<Output = Result<T, virtx::Error>>,
+    P: Future<Output = ()>,
 {
-    const BOOTS: u32 = 3;
+    const BOOTS: u32 = 5;
     let mut nth = 1;
     loop {
         match boot().await {
@@ -75,6 +82,7 @@ where
                     log,
                     "test sandbox: boot {nth} of {BOOTS} failed, booting again: {e}"
                 );
+                pause().await;
                 nth += 1;
             }
             answer => return answer,
@@ -84,6 +92,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
     use super::booted;
 
     fn refused(code: &str) -> virtx::Error {
@@ -95,49 +105,60 @@ mod tests {
         }
     }
 
-    /// What `booted` answers when its boots answer `answers` in turn, how many it made and what
-    /// it logged.
+    /// What `booted` answers when its boots answer `answers` in turn, the boots and pauses it
+    /// made, in order, and what it logged.
     async fn boots(
         answers: &[Result<u8, virtx::Error>],
-    ) -> (Result<u8, virtx::Error>, usize, String) {
-        let (mut made, mut log) = (0, Vec::new());
+    ) -> (Result<u8, virtx::Error>, Vec<&'static str>, String) {
+        let (made, mut answers, mut log) = (RefCell::new(Vec::new()), answers.iter(), Vec::new());
         let answer = booted(
             || {
-                made += 1;
-                std::future::ready(answers[made - 1].clone())
+                made.borrow_mut().push("boot");
+                std::future::ready(answers.next().unwrap().clone())
+            },
+            || {
+                made.borrow_mut().push("pause");
+                std::future::ready(())
             },
             &mut log,
         )
         .await;
-        (answer, made, String::from_utf8(log).unwrap())
+        (answer, made.into_inner(), String::from_utf8(log).unwrap())
     }
 
     #[tokio::test]
-    async fn test_a_machine_that_did_not_boot_is_booted_again() {
+    async fn test_a_machine_that_did_not_boot_is_booted_again_after_a_pause() {
         let failed = Err(refused("boot_failed"));
         let (answer, made, log) = boots(&[failed.clone(), failed, Ok(7)]).await;
-        assert_eq!((answer, made), (Ok(7), 3));
+        assert_eq!(answer, Ok(7));
+        assert_eq!(made, ["boot", "pause", "boot", "pause", "boot"]);
         assert_eq!(
             log,
-            "test sandbox: boot 1 of 3 failed, booting again: refused with boot_failed\n\
-             test sandbox: boot 2 of 3 failed, booting again: refused with boot_failed\n"
+            "test sandbox: boot 1 of 5 failed, booting again: refused with boot_failed\n\
+             test sandbox: boot 2 of 5 failed, booting again: refused with boot_failed\n"
         );
     }
 
     #[tokio::test]
-    async fn test_the_last_boot_answers_its_failure() {
+    async fn test_the_fifth_boot_answers_its_failure() {
         let failed = Err(refused("boot_failed"));
-        let (answer, made, _) =
-            boots(&[failed.clone(), failed.clone(), failed.clone(), Ok(7)]).await;
-        assert_eq!((answer, made), (failed, 3));
+        let mut answers = vec![failed.clone(); 5];
+        answers.push(Ok(7));
+        let (answer, made, log) = boots(&answers).await;
+        assert_eq!(answer, failed);
+        assert_eq!(
+            made,
+            [
+                "boot", "pause", "boot", "pause", "boot", "pause", "boot", "pause", "boot"
+            ]
+        );
+        assert_eq!(log.lines().count(), 4);
     }
 
     #[tokio::test]
     async fn test_another_failure_is_not_booted_again() {
         let (answer, made, log) = boots(&[Err(refused("not_found")), Ok(7)]).await;
-        assert_eq!(
-            (answer, made, log.as_str()),
-            (Err(refused("not_found")), 1, "")
-        );
+        assert_eq!(answer, Err(refused("not_found")));
+        assert_eq!((made, log.as_str()), (vec!["boot"], ""));
     }
 }
