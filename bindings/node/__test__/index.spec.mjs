@@ -30,7 +30,13 @@ test('virtx is a dependency, not re-exported', () => {
 })
 
 test('an agent takes only a virtx sandbox', () => {
-  assert.throws(() => new AgentBuilder('any/model').sandbox({}), { code: 'INVALID_ARG' })
+  const invalidSandbox = {
+    code: 'INVALID_ARG',
+    message: 'expected a Sandbox from @brekkylab/virtx',
+  }
+  for (const value of [undefined, null, 42, [], {}]) {
+    assert.throws(() => new AgentBuilder('any/model').sandbox(value), invalidSandbox)
+  }
 })
 
 // ---- the builder and the registries --------------------------------------------------------
@@ -568,4 +574,38 @@ test('an agent runs its console tools in the caller’s sandbox, until it is rem
   await agent.close()
   await later.close()
   await fromSpec.close()
+})
+
+test('an argument of the wrong JavaScript type is INVALID_ARG', () => {
+  const {
+    registerMcpStdio,
+    registerMcpStreamableHttp,
+    unregisterMcp,
+  } = ailoy
+  const b = () => new AgentBuilder('m')
+  const invalid = { code: 'INVALID_ARG' }
+  assert.throws(() => new AgentBuilder(42), invalid)
+  assert.throws(() => b().instruction(42), invalid)
+  assert.throws(() => b().memory(42), invalid)
+  assert.throws(() => b().memory('/tmp', { limit: 'x' }), invalid)
+  assert.throws(() => b().memory('/tmp', 42), invalid)
+  assert.throws(() => b().skill(42), invalid)
+  assert.throws(() => b().browser({ headless: 'x' }), invalid)
+  assert.throws(() => b().browser({ startUrl: 42 }), invalid)
+  assert.throws(() => b().browser(42), invalid)
+  assert.throws(() => b().browser([]), invalid)
+  assert.throws(() => b().contextManager({ maxInputTokens: 'x' }), invalid)
+  assert.throws(() => b().contextManager('x'), invalid)
+  assert.throws(() => b().sandbox(undefined), invalid)
+  assert.throws(() => getLangModelProvider(42), invalid)
+  assert.throws(() => setLangModelProvider(42, () => null), invalid)
+  assert.throws(() => removeLangModelProvider(42), invalid)
+  assert.throws(() => setToolProvider(42, () => null), invalid)
+  assert.throws(() => removeToolProvider(42), invalid)
+  assert.throws(() => registerMcpStdio(42, 'cmd'), invalid)
+  assert.throws(() => registerMcpStdio('p', 'cmd', 'not an array'), invalid)
+  assert.throws(() => registerMcpStreamableHttp(42, 'http://127.0.0.1:9'), invalid)
+  assert.throws(() => unregisterMcp(42), invalid)
+  assert.throws(() => LangModel.create(42), invalid)
+  assert.throws(() => Agent.fromSpec({ model: 'm' }, 42), invalid)
 })
