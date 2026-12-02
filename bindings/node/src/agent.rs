@@ -35,7 +35,7 @@ use tokio::{runtime::Handle, sync::Mutex};
 
 use crate::{
     console,
-    convert::{Json, from_js, query},
+    convert::{Json, from_js, object, options_of, query, string},
     error::{self, Result, invalid, promise, thrown, unsigned},
 };
 
@@ -138,16 +138,18 @@ impl JsAgentBuilder {
     /// A builder for `model`, such as `'anthropic/claude-sonnet-5-5'`: `<org>/<name>`, built
     /// through the provider set for `<org>`.
     #[napi(constructor)]
-    pub fn new(model: String) -> Self {
-        JsAgentBuilder(Some(AgentBuilder::new(model)))
+    pub fn new(#[napi(ts_arg_type = "string")] model: Unknown<'_>) -> Result<Self> {
+        let model = string(model, "model")?;
+        Ok(JsAgentBuilder(Some(AgentBuilder::new(model))))
     }
 
     #[napi]
     pub fn instruction<'env>(
         &mut self,
         this: This<'env>,
-        instruction: String,
+        #[napi(ts_arg_type = "string")] instruction: Unknown<'_>,
     ) -> Result<This<'env>> {
+        let instruction = string(instruction, "instruction")?;
         self.update(this, |b| Ok(b.instruction(instruction)))
     }
 
@@ -211,8 +213,12 @@ impl JsAgentBuilder {
         &mut self,
         env: &Env,
         this: This<'env>,
-        #[napi(ts_arg_type = "Sandbox")] sandbox: Object<'_>,
+        #[napi(ts_arg_type = "Sandbox")] sandbox: Unknown<'_>,
     ) -> Result<This<'env>> {
+        let sandbox = object(Some(sandbox), "sandbox")
+            .ok()
+            .flatten()
+            .ok_or_else(|| invalid("expected a Sandbox from @brekkylab/virtx"))?;
         let sandbox = console::sandbox(env, &sandbox)?;
         self.update(this, |b| Ok(b.sandbox(sandbox)))
     }
@@ -225,17 +231,18 @@ impl JsAgentBuilder {
     pub fn browser<'env>(
         &mut self,
         this: This<'env>,
-        options: Option<BrowserOptions>,
+        #[napi(ts_arg_type = "BrowserOptions | null")] options: Option<Unknown<'_>>,
     ) -> Result<This<'env>> {
-        let options = options.unwrap_or(BrowserOptions {
-            isolated: None,
-            headless: None,
-            executable: None,
-            profile: None,
-            user_browser: None,
-            careful: None,
-            start_url: None,
-        });
+        let options =
+            options_of::<BrowserOptions>(options, "browser options")?.unwrap_or(BrowserOptions {
+                isolated: None,
+                headless: None,
+                executable: None,
+                profile: None,
+                user_browser: None,
+                careful: None,
+                start_url: None,
+            });
         let mut browser = if options.isolated.unwrap_or(false) {
             Browser::isolated()
         } else {
@@ -277,9 +284,11 @@ impl JsAgentBuilder {
     pub fn memory<'env>(
         &mut self,
         this: This<'env>,
-        dir: String,
-        options: Option<MemoryOptions>,
+        dir: Unknown<'_>,
+        options: Option<Unknown<'_>>,
     ) -> Result<This<'env>> {
+        let dir = string(dir, "memory dir")?;
+        let options = options_of::<MemoryOptions>(options, "memory options")?;
         let mut memory = Memory::new(dir);
         if let Some(limit) = unsigned(options.and_then(|o| o.limit), "limit")? {
             memory = memory.with_limit(limit as usize);
@@ -288,7 +297,12 @@ impl JsAgentBuilder {
     }
 
     #[napi]
-    pub fn skill<'env>(&mut self, this: This<'env>, dir: String) -> Result<This<'env>> {
+    pub fn skill<'env>(
+        &mut self,
+        this: This<'env>,
+        #[napi(ts_arg_type = "string")] dir: Unknown<'_>,
+    ) -> Result<This<'env>> {
+        let dir = string(dir, "skill dir")?;
         self.update(this, |b| Ok(b.skill(dir)))
     }
 
@@ -296,15 +310,16 @@ impl JsAgentBuilder {
     pub fn context_manager<'env>(
         &mut self,
         this: This<'env>,
-        options: Option<ContextManagerOptions>,
+        #[napi(ts_arg_type = "ContextManagerOptions | null")] options: Option<Unknown<'_>>,
     ) -> Result<This<'env>> {
         let default = ContextManager::default();
-        let options = options.unwrap_or(ContextManagerOptions {
-            max_input_tokens: None,
-            preserve_recent_turns: None,
-            max_images: None,
-            preserve_recent_images: None,
-        });
+        let options = options_of::<ContextManagerOptions>(options, "context manager options")?
+            .unwrap_or(ContextManagerOptions {
+                max_input_tokens: None,
+                preserve_recent_turns: None,
+                max_images: None,
+                preserve_recent_images: None,
+            });
         let cm = ContextManager {
             max_input_tokens: unsigned(options.max_input_tokens, "maxInputTokens")?
                 .unwrap_or(default.max_input_tokens),
@@ -441,12 +456,12 @@ impl JsAgent {
     pub fn from_spec<'env>(
         env: &'env Env,
         spec: Unknown<'_>,
-        options: Option<Object<'_>>,
+        options: Option<Unknown<'_>>,
     ) -> napi::Result<PromiseRaw<'env, JsAgent>> {
         let prepared = (|| -> Result<_> {
             let spec: AgentSpec = from_js(env, spec, "an agent spec")?;
             let mut state = AgentState::new();
-            if let Some(options) = options {
+            if let Some(options) = object(options, "options")? {
                 let get = |e: napi::Error| invalid(e.reason);
                 if let Some(history) = options.get::<Unknown>("history").map_err(get)? {
                     state = state.with_history(from_js::<Vec<Message>>(

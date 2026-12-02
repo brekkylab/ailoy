@@ -27,7 +27,7 @@ pub use indexmap as __indexmap;
 /// is pulled once. Panics on failure: a sandbox that cannot be made should stop the test run
 /// loudly.
 #[cfg(test)]
-pub(crate) async fn test_sandbox() -> virtx::Sandbox {
+pub(crate) async fn test_sandbox() -> TestSandbox {
     const IMAGE: &str = "python:3.12-slim";
     static CLIENT: tokio::sync::OnceCell<virtx::Client> = tokio::sync::OnceCell::const_new();
     let client = CLIENT
@@ -49,5 +49,46 @@ pub(crate) async fn test_sandbox() -> virtx::Sandbox {
     client
         .create_sandbox(&args)
         .await
+        .map(TestSandbox)
         .unwrap_or_else(|e| panic!("making a test sandbox: {e}"))
+}
+
+/// A test's sandbox, removed when the test drops it, so its machine is alive only while the test
+/// runs.
+///
+/// virtx leaves a dropped `virtx::Sandbox` as it is, so a run's machines would add up until the
+/// test process ends, and a GitHub-hosted `ubuntu-24.04` runner that is an AWS machine fails VM
+/// entries with `KVM_EXIT_FAIL_ENTRY` once enough are alive together, ending a machine before it
+/// is up or after. Measured 2026-12-01: none with 8 kept alive, some with 16.
+#[cfg(test)]
+pub(crate) struct TestSandbox(virtx::Sandbox);
+
+#[cfg(test)]
+impl std::ops::Deref for TestSandbox {
+    type Target = virtx::Sandbox;
+
+    fn deref(&self) -> &virtx::Sandbox {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestSandbox {
+    fn drop(&mut self) {
+        // The virtx library runs its calls itself, so waiting here needs no runtime of the test's.
+        let _ = futures::executor::block_on(self.0.remove());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn test_a_test_sandbox_is_removed_when_dropped() {
+        let made = super::test_sandbox().await;
+        let (client, id) = (made.client().clone(), made.id().to_owned());
+        assert!(client.get_sandbox(&id).await.is_ok());
+        drop(made);
+        let gone = client.get_sandbox(&id).await.map(|_| ()).unwrap_err();
+        assert_eq!(gone.code(), Some("not_found"));
+    }
 }
