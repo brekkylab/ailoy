@@ -257,29 +257,7 @@ async fn send(api_key: &str, body: &serde_json::Value) -> anyhow::Result<reqwest
     unreachable!("retry loop returns or bails on every path")
 }
 
-/// Cuts the next complete SSE event out of `buf` and returns its joined `data:` lines;
-/// `None` until a blank line ends one. Comments (OpenRouter's keep-alives) and events
-/// without data come back empty.
-fn next_event(buf: &mut Vec<u8>) -> Option<String> {
-    let (pos, len) = buf
-        .windows(2)
-        .position(|w| w == b"\n\n")
-        .map(|p| (p, 2))
-        .or_else(|| {
-            buf.windows(4)
-                .position(|w| w == b"\r\n\r\n")
-                .map(|p| (p, 4))
-        })?;
-    let raw: Vec<u8> = buf.drain(..pos + len).collect();
-    Some(
-        String::from_utf8_lossy(&raw)
-            .lines()
-            .filter_map(|line| line.strip_prefix("data:"))
-            .map(|data| data.strip_prefix(' ').unwrap_or(data))
-            .collect::<Vec<_>>()
-            .join("\n"),
-    )
-}
+use super::next_event;
 
 /// Parses one stream chunk into a delta, gathering its `reasoning_details` into `details`;
 /// chunks that carry nothing else give `None`.
