@@ -493,4 +493,353 @@ mod tests {
         assert!(body.get("reasoning_effort").is_none());
         assert!(body.get("chat_template_kwargs").is_none());
     }
+
+    #[test]
+    fn next_event_extracts_complete_event_and_preserves_remaining_buffer() {
+        let mut buf = b"data: {\"id\":1}\n\ndata: {\"id\":".to_vec();
+
+        assert_eq!(next_event(&mut buf).as_deref(), Some(r#"{"id":1}"#));
+        assert_eq!(buf, b"data: {\"id\":");
+
+        assert_eq!(next_event(&mut buf), None);
+        assert_eq!(buf, b"data: {\"id\":");
+
+        buf.extend_from_slice(b"2}\n\n");
+        assert_eq!(next_event(&mut buf).as_deref(), Some(r#"{"id":2}"#));
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn next_event_supports_crlf_delimiter() {
+        let mut buf = b"data: {\"a\":1}\r\n\r\ndata: {\"b\":2}\r\n".to_vec();
+
+        assert_eq!(next_event(&mut buf).as_deref(), Some(r#"{"a":1}"#));
+        assert_eq!(buf, b"data: {\"b\":2}\r\n");
+
+        buf.extend_from_slice(b"\r\n");
+        assert_eq!(next_event(&mut buf).as_deref(), Some(r#"{"b":2}"#));
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn next_event_extracts_multiple_complete_events_independently() {
+        let mut buf = b"data: first\n\ndata: second\n\ndata: [DONE]\n\n".to_vec();
+
+        assert_eq!(next_event(&mut buf).as_deref(), Some("first"));
+        assert_eq!(next_event(&mut buf).as_deref(), Some("second"));
+        assert_eq!(next_event(&mut buf).as_deref(), Some("[DONE]"));
+        assert_eq!(next_event(&mut buf), None);
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn next_event_returns_empty_for_comment_keep_alive() {
+        let mut buf = b": keep-alive\n\ndata: payload\n\n".to_vec();
+
+        assert_eq!(next_event(&mut buf).as_deref(), Some(""));
+        assert_eq!(buf, b"data: payload\n\n");
+
+        assert_eq!(next_event(&mut buf).as_deref(), Some("payload"));
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn next_event_returns_none_for_incomplete_event_without_consuming_buffer() {
+        let mut buf = b"data: {\"partial\":true}\n".to_vec();
+
+        assert_eq!(next_event(&mut buf), None);
+        assert_eq!(buf, b"data: {\"partial\":true}\n");
+    }
+
+    #[test]
+    fn next_event_joins_multiple_data_lines() {
+        let mut buf = b"event: message\ndata: line1\ndata:line2\n\n".to_vec();
+
+        assert_eq!(next_event(&mut buf).as_deref(), Some("line1\nline2"));
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn parse_chunk_returns_none_for_empty_and_done_markers() {
+        assert!(parse_chunk("").unwrap().is_none());
+        assert!(parse_chunk("[DONE]").unwrap().is_none());
+        assert!(
+            parse_chunk(r#"{"choices":[{"delta":{"role":"assistant"}}]}"#)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn parse_chunk_parses_content_delta() {
+        let out = parse_chunk(r#"{"choices":[{"delta":{"role":"assistant","content":"hello"}}]}"#)
+            .unwrap()
+            .expect("content delta should produce output");
+
+        assert_eq!(out.delta.role, Some(Role::Assistant));
+        assert_eq!(
+            out.delta.contents,
+            vec![PartDelta::Text {
+                text: "hello".into(),
+            }]
+        );
+        assert!(out.delta.thinking.is_none());
+        assert!(out.delta.tool_calls.is_empty());
+        assert!(out.finish_reason.is_none());
+        assert!(out.usage.is_none());
+    }
+
+    #[test]
+    fn parse_chunk_parses_reasoning_and_reasoning_content_deltas() {
+        let reasoning = parse_chunk(r#"{"choices":[{"delta":{"reasoning":"step 1"}}]}"#)
+            .unwrap()
+            .expect("reasoning delta should produce output");
+        assert_eq!(reasoning.delta.role, Some(Role::Assistant));
+        assert_eq!(reasoning.delta.thinking.as_deref(), Some("step 1"));
+
+        let legacy = parse_chunk(r#"{"choices":[{"delta":{"reasoning_content":"step 2"}}]}"#)
+            .unwrap()
+            .expect("reasoning_content delta should produce output");
+        assert_eq!(legacy.delta.role, Some(Role::Assistant));
+        assert_eq!(legacy.delta.thinking.as_deref(), Some("step 2"));
+    }
+
+    #[test]
+    fn parse_chunk_returns_provider_error_message() {
+        let err = parse_chunk(r#"{"error":{"message":"model overloaded","code":503}}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("model overloaded"), "unexpected error: {err}");
+
+        let fallback = parse_chunk(r#"{"error":{}}"#).unwrap_err().to_string();
+        assert!(
+            fallback.contains("(no message)"),
+            "unexpected error: {fallback}"
+        );
+    }
+
+    #[test]
+    fn parse_chunk_parses_tool_call_delta() {
+        let out = parse_chunk(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Seoul\"}"}}]}}]}"#,
+        )
+        .unwrap()
+        .expect("tool call delta should produce output");
+
+        assert_eq!(out.delta.role, Some(Role::Assistant));
+        assert_eq!(
+            out.delta.tool_calls,
+            vec![PartDelta::Function {
+                id: Some("call_1".into()),
+                function: PartDeltaFunction::WithStringArgs {
+                    name: "get_weather".into(),
+                    arguments: r#"{"city":"Seoul"}"#.into(),
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn parse_chunk_accumulates_fragmented_tool_call() {
+        let chunks = [
+            r#"{"choices":[{"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_42","type":"function","function":{"name":"get_","arguments":"{\"city\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"","function":{"name":"weather","arguments":"\"Seoul\","}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"unit\":\"c\"}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            "[DONE]",
+        ];
+
+        let mut acc = MessageDeltaOutput::new();
+        for chunk in chunks {
+            if let Some(out) = parse_chunk(chunk).unwrap() {
+                acc = acc.accumulate(out).unwrap();
+            }
+        }
+
+        let finished = acc.finish().unwrap();
+        assert_eq!(finished.finish_reason, FinishReason::ToolCall {});
+        let tool_calls = finished.message.tool_calls.unwrap();
+        assert_eq!(tool_calls.len(), 1);
+        assert_eq!(
+            tool_calls[0].as_function(),
+            Some((
+                "call_42",
+                "get_weather",
+                &to_value!({"city": "Seoul", "unit": "c"}),
+            ))
+        );
+    }
+
+    #[test]
+    fn parse_chunk_maps_finish_reasons() {
+        let cases = [
+            ("stop", FinishReason::Stop {}),
+            ("tool_calls", FinishReason::ToolCall {}),
+            ("length", FinishReason::Length {}),
+            (
+                "content_filter",
+                FinishReason::Refusal {
+                    reason: "reason: content_filter".into(),
+                },
+            ),
+        ];
+
+        for (raw, expected) in cases {
+            let chunk = format!(r#"{{"choices":[{{"delta":{{}},"finish_reason":"{raw}"}}]}}"#);
+            let out = parse_chunk(&chunk)
+                .unwrap()
+                .expect("finish_reason chunk should produce output");
+            assert_eq!(out.finish_reason, Some(expected));
+        }
+    }
+
+    #[test]
+    fn parse_chunk_parses_usage() {
+        let out = parse_chunk(
+            r#"{"choices":[],"usage":{"prompt_tokens":120,"completion_tokens":45,"prompt_tokens_details":{"cached_tokens":30}}}"#,
+        )
+        .unwrap()
+        .expect("usage chunk should produce output");
+
+        assert_eq!(
+            out.usage,
+            Some(TokenUsage {
+                input_tokens: 120,
+                output_tokens: 45,
+                cache_creation_input_tokens: None,
+                cache_read_input_tokens: Some(30),
+            })
+        );
+    }
+
+    #[test]
+    fn parse_chunk_returns_error_for_invalid_json() {
+        assert!(parse_chunk("{not valid json").is_err());
+    }
+
+    #[test]
+    fn chat_messages_serializes_user_and_assistant_text_messages() {
+        let messages = [
+            Message::new(Role::User).with_contents([Part::text("hello")]),
+            Message::new(Role::Assistant).with_contents([Part::text("hi there")]),
+        ];
+
+        let serialized = chat_messages(&messages).unwrap();
+        assert_eq!(
+            serialized,
+            vec![
+                to_value!({"role": "user", "content": [{"type": "text", "text": "hello"}]}),
+                to_value!({"role": "assistant", "content": "hi there"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn chat_messages_serializes_assistant_tool_call() {
+        let messages = [Message::new(Role::Assistant)
+            .with_contents([Part::text("checking")])
+            .with_tool_calls([Part::function(
+                "call_1",
+                "get_weather",
+                to_value!({"city": "Seoul"}),
+            )])];
+
+        let serialized = chat_messages(&messages).unwrap();
+        assert_eq!(
+            serialized,
+            vec![to_value!({
+                "role": "assistant",
+                "content": "checking",
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "arguments": "{\"city\":\"Seoul\"}",
+                    },
+                }],
+            })]
+        );
+    }
+
+    #[test]
+    fn chat_messages_serializes_tool_result() {
+        let messages = [Message::new(Role::Tool)
+            .with_id("call_1")
+            .with_contents([Part::value(to_value!({"temp_c": 22}))])];
+
+        let serialized = chat_messages(&messages).unwrap();
+        assert_eq!(
+            serialized,
+            vec![to_value!({
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": "{\"temp_c\":22}",
+            })]
+        );
+    }
+
+    #[test]
+    fn chat_messages_preserves_order_and_omits_system_messages() {
+        let messages = [
+            Message::new(Role::System).with_contents([Part::text("be concise")]),
+            Message::new(Role::User).with_contents([Part::text("weather in Seoul?")]),
+            Message::new(Role::Assistant).with_tool_calls([Part::function(
+                "call_1",
+                "get_weather",
+                to_value!({"city": "Seoul"}),
+            )]),
+            Message::new(Role::Tool)
+                .with_id("call_1")
+                .with_contents([Part::text("sunny, 22C")]),
+            Message::new(Role::Assistant).with_contents([Part::text("It is sunny and 22C.")]),
+        ];
+
+        let serialized = chat_messages(&messages).unwrap();
+        assert_eq!(
+            serialized,
+            vec![
+                to_value!({"role": "user", "content": [{"type": "text", "text": "weather in Seoul?"}]}),
+                to_value!({
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "arguments": "{\"city\":\"Seoul\"}",
+                        },
+                    }],
+                }),
+                to_value!({
+                    "role": "tool",
+                    "tool_call_id": "call_1",
+                    "content": "sunny, 22C",
+                }),
+                to_value!({"role": "assistant", "content": "It is sunny and 22C."}),
+            ]
+        );
+    }
+
+    #[test]
+    fn chat_messages_rejects_tool_message_without_id() {
+        let messages = [Message::new(Role::Tool).with_contents([Part::text("result")])];
+        let err = chat_messages(&messages).unwrap_err().to_string();
+        assert!(
+            err.contains("a tool message has no id to match its call"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn value_text_returns_plain_string_and_serializes_non_string_values() {
+        assert_eq!(value_text(&to_value!("hello")), "hello");
+        assert_eq!(value_text(&to_value!({"a": 1})), r#"{"a":1}"#);
+        assert_eq!(value_text(&to_value!([1, "two"])), r#"[1,"two"]"#);
+        assert_eq!(value_text(&to_value!(42)), "42");
+        assert_eq!(value_text(&to_value!(true)), "true");
+        assert_eq!(value_text(&to_value!(false)), "false");
+        assert_eq!(value_text(&to_value!(null)), "null");
+    }
 }
