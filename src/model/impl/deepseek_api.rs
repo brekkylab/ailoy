@@ -242,7 +242,7 @@ fn parse_chunk(data: &str) -> anyhow::Result<Option<MessageDeltaOutput>> {
         return Ok(None);
     }
     let val: serde_json::Value = serde_json::from_str(data)?;
-    if let Some(error) = val.get("error") {
+    if let Some(error) = val.get("error").filter(|e| !e.is_null()) {
         bail!(
             "DeepSeek stream error: {}",
             error["message"].as_str().unwrap_or("(no message)")
@@ -401,6 +401,24 @@ fn text_of(msg: &Message) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_chunk_ignores_null_error() {
+        let out = parse_chunk(r#"{"error":null,"choices":[{"delta":{"content":"hi"}}]}"#)
+            .unwrap()
+            .expect("chunk with null error and content should parse");
+        assert_eq!(out.delta.role, Some(Role::Assistant));
+        assert_eq!(
+            out.delta.contents,
+            vec![PartDelta::Text { text: "hi".into() }]
+        );
+
+        assert!(
+            parse_chunk(r#"{"error":null,"choices":[{"delta":{}}]}"#)
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[test]
     fn reasoning_and_calls_accumulate() {
