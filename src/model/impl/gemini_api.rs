@@ -810,6 +810,7 @@ mod tests {
 
         let stop = finish("STOP");
         assert_eq!(stop.finish_reason, Some(FinishReason::Stop {}));
+        assert_eq!(stop.delta.role, Some(Role::Assistant));
         assert_eq!(
             stop.usage,
             Some(TokenUsage {
@@ -987,7 +988,10 @@ mod tests {
 
         let user_text = to_value!({
             "role": "user",
-            "parts": [{"text": "hello"}]
+            "parts": [
+                {"functionResponse": {"id": "c1", "name": "f", "response": {"result": "ok"}}},
+                {"text": "hello"},
+            ]
         });
         assert!(!is_function_responses(&user_text));
 
@@ -1049,6 +1053,18 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "no tool call with id call_missing precedes its result"
+        );
+    }
+
+    #[test]
+    fn contents_leaves_out_a_turn_without_parts() {
+        let messages = [
+            Message::new(Role::User).with_contents([Part::text("hi")]),
+            Message::new(Role::Assistant),
+        ];
+        assert_eq!(
+            contents(&messages).unwrap(),
+            to_value!([{"role": "user", "parts": [{"text": "hi"}]}])
         );
     }
 
