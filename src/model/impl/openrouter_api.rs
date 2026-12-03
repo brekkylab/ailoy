@@ -15,7 +15,7 @@ use futures::{
     stream::{self, BoxStream},
 };
 
-use super::gpt_api::strict_schema;
+use super::{gpt_api::strict_schema, next_event};
 use crate::{
     datatype::Value,
     message::{
@@ -256,8 +256,6 @@ async fn send(api_key: &str, body: &serde_json::Value) -> anyhow::Result<reqwest
     }
     unreachable!("retry loop returns or bails on every path")
 }
-
-use super::next_event;
 
 /// Parses one stream chunk into a delta, gathering its `reasoning_details` into `details`;
 /// chunks that carry nothing else give `None`.

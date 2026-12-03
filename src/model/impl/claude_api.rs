@@ -10,6 +10,7 @@ use futures::{
     stream::{self, BoxStream},
 };
 
+use super::next_event;
 use crate::{
     datatype::Value,
     message::{
@@ -290,8 +291,6 @@ async fn send(api_key: &str, body: &serde_json::Value) -> anyhow::Result<reqwest
     }
     unreachable!("retry loop returns or bails on every path")
 }
-
-use super::next_event;
 
 /// Parses one stream event into a delta; control, empty and unknown events give `None`.
 fn parse_event(data: &str) -> anyhow::Result<Option<MessageDeltaOutput>> {

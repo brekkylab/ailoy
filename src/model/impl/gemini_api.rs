@@ -13,6 +13,7 @@ use futures::{
     stream::{self, BoxStream},
 };
 
+use super::next_event;
 use crate::{
     datatype::Value,
     message::{
@@ -275,8 +276,6 @@ async fn send(
     }
     unreachable!("retry loop returns or bails on every path")
 }
-
-use super::next_event;
 
 /// Parses one streamed `GenerateContentResponse` into a delta; a chunk without a candidate
 /// gives `None`, and an error chunk fails.
