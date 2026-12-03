@@ -447,6 +447,9 @@ mod tests {
     #[test]
     fn parse_chunk_fails_on_error_object() {
         let err = parse_chunk(r#"{"error":{"message":"boom"}}"#).unwrap_err();
-        assert!(err.to_string().contains("boom"), "{err}");
+        assert_eq!(err.to_string(), "Qwen stream error: boom");
+
+        let err = parse_chunk(r#"{"error":{}}"#).unwrap_err();
+        assert_eq!(err.to_string(), "Qwen stream error: (no message)");
     }
 }
