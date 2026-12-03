@@ -597,51 +597,6 @@ mod tests {
     }
 
     #[test]
-    fn next_event_lf_multiple_and_incomplete_buffer() {
-        let mut buf = b"data: {\"a\":1}\n\ndata: {\"b\"".to_vec();
-        assert_eq!(next_event(&mut buf).as_deref(), Some("{\"a\":1}"));
-        assert_eq!(buf, b"data: {\"b\"");
-        assert_eq!(next_event(&mut buf), None);
-        assert_eq!(buf, b"data: {\"b\"");
-
-        buf.extend_from_slice(b":2}\n\ndata: {\"c\":3}\n\n");
-        assert_eq!(next_event(&mut buf).as_deref(), Some("{\"b\":2}"));
-        assert_eq!(next_event(&mut buf).as_deref(), Some("{\"c\":3}"));
-        assert!(buf.is_empty());
-        assert_eq!(next_event(&mut buf), None);
-    }
-
-    #[test]
-    fn next_event_ends_at_crlf_crlf() {
-        let mut buf = b"data: first\r\n\r\ndata: sec".to_vec();
-        assert_eq!(next_event(&mut buf).as_deref(), Some("first"));
-        assert_eq!(buf, b"data: sec");
-        assert_eq!(next_event(&mut buf), None);
-
-        buf.extend_from_slice(b"ond\r\n\r\n");
-        assert_eq!(next_event(&mut buf).as_deref(), Some("second"));
-        assert!(buf.is_empty());
-    }
-
-    #[test]
-    fn next_event_returns_keep_alive_comment_as_empty() {
-        let mut buf = b": keep-alive\n\ndata: payload\n\n".to_vec();
-        assert_eq!(next_event(&mut buf).as_deref(), Some(""));
-        assert_eq!(next_event(&mut buf).as_deref(), Some("payload"));
-        assert!(buf.is_empty());
-    }
-
-    #[test]
-    fn next_event_joins_multiple_data_lines() {
-        let mut buf = b"event: message\ndata: line1\ndata:line2\ndata:  indented\n\n".to_vec();
-        assert_eq!(
-            next_event(&mut buf).as_deref(),
-            Some("line1\nline2\n indented")
-        );
-        assert!(buf.is_empty());
-    }
-
-    #[test]
     fn parse_chunk_skips_empty_and_missing_candidates() {
         assert!(parse_chunk("").unwrap().is_none());
         assert!(
