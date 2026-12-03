@@ -38,6 +38,15 @@ Claude, GPT and Gemini don't need a key by default: they use the `cli` backend a
 
 To use a different self-hosted server per org, pass a [`LangModelServer`](/docs/sdk/types/#langmodelserver) to `set_lang_model_provider` instead of setting these variables.
 
+## CLI backends
+
+Read by the `cli` backend, not by the CLIs through Ailoy. See [Where the Codex and Gemini CLI backends look](/docs/guides/model-providers/#where-the-codex-and-gemini-cli-backends-look).
+
+| Variable | Backend | Description |
+| --- | --- | --- |
+| `CODEX_HOME` | `openai` (Codex) | The directory that holds your Codex login, `auth.json`. Default `~/.codex`. If `auth.json` isn't there, Codex reports it isn't logged in. |
+| `GEMINI_CLI_HOME` | `google` (Gemini CLI) | The directory that holds `.gemini/settings.json`, where Ailoy reads your hooks to turn them off. Default: your home directory. If the file isn't there, no hooks are turned off. |
+
 ## Sandbox server
 
 These are read by virtx when it starts the sandbox server. See virtx's [environment variables](https://virtx.sh/docs/reference/api/#environment-variables).

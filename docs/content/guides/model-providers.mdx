@@ -78,6 +78,17 @@ By default, Claude, GPT and Gemini use `cli`, and the other orgs in [Name a mode
 
 Bedrock and OpenRouter use their own model ids. You still write `anthropic/claude-haiku-5-5`: Ailoy looks the model up in their catalogs and sends the matching id. For your own server, see [Use your own model server](#use-your-own-model-server).
 
+### Where the Codex and Gemini CLI backends look
+
+Two environment variables move the files Ailoy reads for the `cli` backend. Both count as unset when blank. See [Configuration](/docs/sdk/configuration/#cli-backends).
+
+- **Codex** (`openai`): Ailoy links to the login in `$CODEX_HOME/auth.json`, or `~/.codex/auth.json` if `CODEX_HOME` is unset. If that file is missing, Ailoy still starts Codex, which then reports it isn't logged in.
+- **Gemini CLI** (`google`): Ailoy reads your hooks from `$GEMINI_CLI_HOME/.gemini/settings.json`, or `~/.gemini/settings.json` if `GEMINI_CLI_HOME` is unset, to turn them off for its calls. If that file is missing, there are no hooks to turn off and the call goes on. If the file exists but can't be read or parsed, the call fails.
+
+:::note
+`CODEX_HOME` also changes Codex itself: the variable names the directory where Codex keeps its login, so set it the same way you did when you ran `codex login`. Ailoy runs Codex with a private home of its own and uses `CODEX_HOME` only to find the login.
+:::
+
 ## Choose a backend
 
 Call `set_lang_model_provider` (`setLangModelProvider` in Node.js) before you build the agent. The setting applies to every model of that org built afterwards, in the whole process.
@@ -401,7 +412,7 @@ In Python and Node.js, the factory itself must return the model directly, not an
 | Error | Cause and fix |
 | --- | --- |
 | `failed to start the claude CLI` (or `codex`, `gemini`), on the first turn | The CLI isn't installed, or isn't on the `PATH` of your program. Install it ([Option A: log in to a CLI](/docs/guides/installation/#option-a-log-in-to-a-cli-no-api-key)), or switch the org to `api`. |
-| The CLI's own error on the first turn, such as Claude Code's "Not logged in" | Log in: `claude auth login`, `codex login`, or run `gemini` and sign in. Codex is read from its `auth.json`, so a login kept in the system keyring (`cli_auth_credentials_store`) isn't found. |
+| The CLI's own error on the first turn, such as Claude Code's "Not logged in" | Log in: `claude auth login`, `codex login`, or run `gemini` and sign in. Codex is read from its `auth.json` (in `$CODEX_HOME`, `~/.codex` by default), so a login kept in the system keyring (`cli_auth_credentials_store`) isn't found. |
 | `ANTHROPIC_API_KEY is not set` (or another `…_API_KEY`), at `build()` | Set the variable before building the agent; a blank one counts as unset. [Backends](#backends) lists each org's variable. |
 | `'<org>' has no CLI`, or `'<org>' has no API of its own` | Only `anthropic`, `openai` and `google` have a CLI, and `api` knows only the orgs in [Name a model](#name-a-model). Use `bedrock`, `openrouter` or `self-hosted` for any other. |
 | `no provider set for lang model org '<org>'` | The org has no default backend. Set one with `set_lang_model_provider` first. |
