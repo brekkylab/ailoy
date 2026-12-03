@@ -28,6 +28,8 @@ cargo test
 
 A pull request runs the same checks on Linux, without provider keys, so run them locally first. `git config core.hooksPath .githooks` installs the hooks in `.githooks/`: the format check on every commit, and clippy plus the library's tests on every push. `SKIP_HOOKS=1 git push` skips the hook for that one command. A run without provider keys covers less than the suite: say which keys were set when you report one.
 
+Browser tests (`src/browser/mod.rs`) are marked `#[ignore]` and require Chrome. When run with `--ignored` (or `--include-ignored`), they launch headless Chrome from `AILOY_TEST_CHROME`, defaulting to `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome` on macOS, and panic on spawn if the binary is not found. Set `AILOY_TEST_CHROME` to your Chrome or Chromium binary on Linux and Windows.
+
 ## Pull requests
 
 1. Create a topic branch off `main`.
