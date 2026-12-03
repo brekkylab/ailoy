@@ -42,3 +42,72 @@ impl AgentState {
         self
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::message::{Part, Role};
+
+    /// Each message of `state`'s history as its role and contents.
+    fn turns(state: &AgentState) -> Vec<(Role, Vec<Part>)> {
+        state
+            .history
+            .iter()
+            .map(|m| (m.role.clone(), m.contents.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn new_and_default_start_empty_without_sandbox_or_tokens() {
+        for state in [AgentState::new(), AgentState::default()] {
+            assert!(state.history.is_empty());
+            assert!(state.sandbox.is_none());
+            assert!(state.last_input_tokens.is_none());
+            assert!(state.browser.is_none());
+        }
+    }
+
+    #[test]
+    fn with_history_accepts_vec_and_array_and_preserves_order() {
+        let from_vec = AgentState::new().with_history(vec![
+            Message::new(Role::System).with_contents([Part::text("sys")]),
+            Message::new(Role::User).with_contents([Part::text("first")]),
+            Message::new(Role::Assistant).with_contents([Part::text("second")]),
+        ]);
+        assert_eq!(
+            turns(&from_vec),
+            [
+                (Role::System, vec![Part::text("sys")]),
+                (Role::User, vec![Part::text("first")]),
+                (Role::Assistant, vec![Part::text("second")]),
+            ]
+        );
+
+        let from_array = AgentState::new().with_history([
+            Message::new(Role::User).with_contents([Part::text("one")]),
+            Message::new(Role::Assistant).with_contents([Part::text("two")]),
+        ]);
+        assert_eq!(
+            turns(&from_array),
+            [
+                (Role::User, vec![Part::text("one")]),
+                (Role::Assistant, vec![Part::text("two")]),
+            ]
+        );
+    }
+
+    #[test]
+    fn with_history_replaces_previous_history() {
+        let state = AgentState::new()
+            .with_history([
+                Message::new(Role::User).with_contents([Part::text("old 1")]),
+                Message::new(Role::Assistant).with_contents([Part::text("old 2")]),
+            ])
+            .with_history([Message::new(Role::User).with_contents([Part::text("new")])]);
+
+        assert_eq!(turns(&state), [(Role::User, vec![Part::text("new")])]);
+
+        let cleared = state.with_history(Vec::new());
+        assert!(cleared.history.is_empty());
+    }
+}
