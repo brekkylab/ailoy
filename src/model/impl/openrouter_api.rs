@@ -267,7 +267,7 @@ fn parse_chunk(
         return Ok(None);
     }
     let val: serde_json::Value = serde_json::from_str(data)?;
-    if let Some(error) = val.get("error") {
+    if let Some(error) = val.get("error").filter(|e| !e.is_null()) {
         bail!(
             "OpenRouter stream error: {}",
             error["message"].as_str().unwrap_or("(no message)")
@@ -471,6 +471,35 @@ fn content_part(part: &Part) -> anyhow::Result<Value> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn parse_chunk_ignores_null_error() {
+        let out = parse_chunk(
+            r#"{"error":null,"choices":[{"delta":{"content":"hi"}}]}"#,
+            &mut Vec::new(),
+        )
+        .unwrap()
+        .expect("chunk with null error and content should parse");
+        assert_eq!(out.delta.role, Some(Role::Assistant));
+        assert_eq!(
+            out.delta.contents,
+            vec![PartDelta::Text { text: "hi".into() }]
+        );
+
+        assert!(
+            parse_chunk(
+                r#"{"error":null,"choices":[{"delta":{}}]}"#,
+                &mut Vec::new()
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn parse_chunk_fails_on_error_object() {
+        let err = parse_chunk(r#"{"error":{"message":"boom"}}"#, &mut Vec::new()).unwrap_err();
+        assert!(err.to_string().contains("boom"), "{err}");
+    }
     #[test]
     fn chunks_accumulate_into_text_calls_and_usage() {
         let chunks = [
