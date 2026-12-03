@@ -48,6 +48,15 @@ mod tests {
     use super::*;
     use crate::message::{Part, Role};
 
+    /// Each message of `state`'s history as its role and contents.
+    fn turns(state: &AgentState) -> Vec<(Role, Vec<Part>)> {
+        state
+            .history
+            .iter()
+            .map(|m| (m.role.clone(), m.contents.clone()))
+            .collect()
+    }
+
     #[test]
     fn new_and_default_start_empty_without_sandbox_or_tokens() {
         for state in [AgentState::new(), AgentState::default()] {
@@ -65,23 +74,26 @@ mod tests {
             Message::new(Role::User).with_contents([Part::text("first")]),
             Message::new(Role::Assistant).with_contents([Part::text("second")]),
         ]);
-        assert_eq!(from_vec.history.len(), 3);
-        assert_eq!(from_vec.history[0].role, Role::System);
-        assert_eq!(from_vec.history[0].contents, vec![Part::text("sys")]);
-        assert_eq!(from_vec.history[1].role, Role::User);
-        assert_eq!(from_vec.history[1].contents, vec![Part::text("first")]);
-        assert_eq!(from_vec.history[2].role, Role::Assistant);
-        assert_eq!(from_vec.history[2].contents, vec![Part::text("second")]);
+        assert_eq!(
+            turns(&from_vec),
+            [
+                (Role::System, vec![Part::text("sys")]),
+                (Role::User, vec![Part::text("first")]),
+                (Role::Assistant, vec![Part::text("second")]),
+            ]
+        );
 
         let from_array = AgentState::new().with_history([
             Message::new(Role::User).with_contents([Part::text("one")]),
             Message::new(Role::Assistant).with_contents([Part::text("two")]),
         ]);
-        assert_eq!(from_array.history.len(), 2);
-        assert_eq!(from_array.history[0].role, Role::User);
-        assert_eq!(from_array.history[0].contents, vec![Part::text("one")]);
-        assert_eq!(from_array.history[1].role, Role::Assistant);
-        assert_eq!(from_array.history[1].contents, vec![Part::text("two")]);
+        assert_eq!(
+            turns(&from_array),
+            [
+                (Role::User, vec![Part::text("one")]),
+                (Role::Assistant, vec![Part::text("two")]),
+            ]
+        );
     }
 
     #[test]
@@ -93,9 +105,7 @@ mod tests {
             ])
             .with_history([Message::new(Role::User).with_contents([Part::text("new")])]);
 
-        assert_eq!(state.history.len(), 1);
-        assert_eq!(state.history[0].role, Role::User);
-        assert_eq!(state.history[0].contents, vec![Part::text("new")]);
+        assert_eq!(turns(&state), [(Role::User, vec![Part::text("new")])]);
 
         let cleared = state.with_history(Vec::new());
         assert!(cleared.history.is_empty());
