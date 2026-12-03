@@ -564,9 +564,11 @@ mod tests {
         assert!(parse_chunk("").unwrap().is_none());
         assert!(parse_chunk("[DONE]").unwrap().is_none());
         assert!(
-            parse_chunk(r#"{"choices":[{"delta":{"role":"assistant"}}]}"#)
-                .unwrap()
-                .is_none()
+            parse_chunk(
+                r#"{"choices":[{"delta":{"role":"assistant","content":"","reasoning":""}}],"usage":null}"#
+            )
+            .unwrap()
+            .is_none()
         );
     }
 
@@ -609,13 +611,10 @@ mod tests {
         let err = parse_chunk(r#"{"error":{"message":"model overloaded","code":503}}"#)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("model overloaded"), "unexpected error: {err}");
+        assert_eq!(err, "chat completions stream error: model overloaded");
 
         let fallback = parse_chunk(r#"{"error":{}}"#).unwrap_err().to_string();
-        assert!(
-            fallback.contains("(no message)"),
-            "unexpected error: {fallback}"
-        );
+        assert_eq!(fallback, "chat completions stream error: (no message)");
     }
 
     #[test]
@@ -826,10 +825,7 @@ mod tests {
     fn chat_messages_rejects_tool_message_without_id() {
         let messages = [Message::new(Role::Tool).with_contents([Part::text("result")])];
         let err = chat_messages(&messages).unwrap_err().to_string();
-        assert!(
-            err.contains("a tool message has no id to match its call"),
-            "unexpected error: {err}"
-        );
+        assert_eq!(err, "a tool message has no id to match its call");
     }
 
     #[test]
