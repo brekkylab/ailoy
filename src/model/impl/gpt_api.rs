@@ -1181,6 +1181,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn input_items_sends_only_the_calls_of_an_assistant_turn_without_contents() {
+        let call = Part::function("call_1", "lookup", to_value!({"id": 7}));
+        let messages = [Message::new(Role::Assistant).with_tool_calls([call])];
+        assert_eq!(
+            json(input_items(&messages)),
+            serde_json::json!([{
+                "type": "function_call",
+                "call_id": "call_1",
+                "name": "lookup",
+                "arguments": r#"{"id":7}"#
+            }])
+        );
+    }
+
     // ---- strict_schema & nullable ----
 
     #[test]
@@ -1320,6 +1335,30 @@ mod tests {
         assert_eq!(
             json(strict_schema(&Value::String("leaf".into()))),
             serde_json::json!("leaf")
+        );
+    }
+
+    #[test]
+    fn strict_schema_closes_objects_inside_any_of() {
+        let schema = to_value!({
+            "anyOf": [
+                {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]},
+                {"type": "null"}
+            ]
+        });
+        assert_eq!(
+            json(strict_schema(&schema)),
+            serde_json::json!({
+                "anyOf": [
+                    {
+                        "type": "object",
+                        "properties": {"a": {"type": "string"}},
+                        "required": ["a"],
+                        "additionalProperties": false
+                    },
+                    {"type": "null"}
+                ]
+            })
         );
     }
 }
