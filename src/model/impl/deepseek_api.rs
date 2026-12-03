@@ -420,4 +420,302 @@ mod tests {
         assert_eq!(out.message.thinking.as_deref(), Some("think"));
         assert_eq!(out.message.tool_calls.unwrap().len(), 1);
     }
+
+    fn accumulate(chunks: &[&str]) -> anyhow::Result<MessageOutput> {
+        let mut acc = MessageDeltaOutput::new();
+        for chunk in chunks {
+            if let Some(out) = parse_chunk(chunk)? {
+                acc = acc.accumulate(out)?;
+            }
+        }
+        acc.finish()
+    }
+
+    #[test]
+    fn tool_spec_serializes_with_and_without_description() {
+        let schema = to_value!({
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"],
+        });
+
+        let with_desc = ToolDesc::new(
+            "get_weather".into(),
+            Some("Fetch weather".into()),
+            schema.clone(),
+            None,
+        );
+        assert_eq!(
+            tool_spec(&with_desc),
+            to_value!({
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "parameters": schema.clone(),
+                    "description": "Fetch weather",
+                },
+            })
+        );
+
+        let without_desc = ToolDesc::new("ping".into(), None, to_value!({"type": "object"}), None);
+        let spec = tool_spec(&without_desc);
+        assert_eq!(
+            spec,
+            to_value!({
+                "type": "function",
+                "function": {
+                    "name": "ping",
+                    "parameters": {"type": "object"},
+                },
+            })
+        );
+        assert!(spec.pointer("/function/description").is_none());
+    }
+
+    #[test]
+    fn parse_chunk_skips_empty_done_and_empty_delta() {
+        assert!(parse_chunk("").unwrap().is_none());
+        assert!(parse_chunk("[DONE]").unwrap().is_none());
+        assert!(
+            parse_chunk(
+                r#"{"choices":[{"delta":{"role":"assistant","content":"","reasoning_content":""}}]}"#
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn parse_chunk_extracts_content_and_reasoning_deltas() {
+        let content = parse_chunk(r#"{"choices":[{"delta":{"content":"hello"}}]}"#)
+            .unwrap()
+            .expect("content delta should produce output");
+        assert_eq!(content.delta.role, Some(Role::Assistant));
+        assert_eq!(
+            content.delta.contents,
+            vec![PartDelta::Text {
+                text: "hello".into(),
+            }]
+        );
+        assert!(content.delta.thinking.is_none());
+
+        let reasoning = parse_chunk(r#"{"choices":[{"delta":{"reasoning_content":"step 1"}}]}"#)
+            .unwrap()
+            .expect("reasoning delta should produce output");
+        assert_eq!(reasoning.delta.role, Some(Role::Assistant));
+        assert_eq!(reasoning.delta.thinking.as_deref(), Some("step 1"));
+        assert!(reasoning.delta.contents.is_empty());
+    }
+
+    #[test]
+    fn parse_chunk_extracts_tool_call_delta() {
+        let out = parse_chunk(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{\"q\":\"rust\"}"}}]}}]}"#,
+        )
+        .unwrap()
+        .expect("tool call delta should produce output");
+
+        assert_eq!(out.delta.role, Some(Role::Assistant));
+        assert_eq!(
+            out.delta.tool_calls,
+            vec![PartDelta::Function {
+                id: Some("call_1".into()),
+                function: PartDeltaFunction::WithStringArgs {
+                    name: "lookup".into(),
+                    arguments: r#"{"q":"rust"}"#.into(),
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn parse_chunk_accumulates_fragmented_and_multiple_tool_calls() {
+        let out = accumulate(&[
+            r#"{"choices":[{"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"get_weather"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"city\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"Seoul\"}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_2","type":"function","function":{"name":"get_time","arguments":"{\"tz\":\"KST\"}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            "[DONE]",
+        ])
+        .unwrap();
+
+        assert_eq!(out.finish_reason, FinishReason::ToolCall {});
+        assert_eq!(
+            out.message.tool_calls,
+            Some(vec![
+                Part::function("call_1", "get_weather", to_value!({"city": "Seoul"})),
+                Part::function("call_2", "get_time", to_value!({"tz": "KST"})),
+            ])
+        );
+    }
+
+    #[test]
+    fn parse_chunk_maps_finish_reasons() {
+        let cases = [
+            ("stop", FinishReason::Stop {}),
+            ("tool_calls", FinishReason::ToolCall {}),
+            ("length", FinishReason::Length {}),
+            (
+                "content_filter",
+                FinishReason::Refusal {
+                    reason: "reason: content_filter".into(),
+                },
+            ),
+        ];
+
+        for (raw, expected) in cases {
+            let chunk = format!(r#"{{"choices":[{{"delta":{{}},"finish_reason":"{raw}"}}]}}"#);
+            let out = parse_chunk(&chunk)
+                .unwrap()
+                .expect("finish_reason chunk should produce output");
+            assert_eq!(out.finish_reason, Some(expected));
+        }
+    }
+
+    #[test]
+    fn parse_chunk_reports_provider_error_and_invalid_json() {
+        let err = parse_chunk(r#"{"error":{"message":"rate limited"}}"#)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "DeepSeek stream error: rate limited");
+
+        let fallback = parse_chunk(r#"{"error":{}}"#).unwrap_err().to_string();
+        assert_eq!(fallback, "DeepSeek stream error: (no message)");
+
+        assert!(parse_chunk("{invalid json").is_err());
+    }
+
+    #[test]
+    fn parse_chunk_parses_usage_with_cache_hit_and_miss_tokens() {
+        let out = parse_chunk(
+            r#"{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":25,"prompt_cache_miss_tokens":40,"prompt_cache_hit_tokens":60}}"#,
+        )
+        .unwrap()
+        .expect("usage chunk should produce output");
+
+        assert_eq!(
+            out.usage,
+            Some(TokenUsage {
+                input_tokens: 100,
+                output_tokens: 25,
+                cache_creation_input_tokens: Some(40),
+                cache_read_input_tokens: Some(60),
+            })
+        );
+
+        let minimal = parse_chunk(r#"{"choices":[],"usage":{}}"#)
+            .unwrap()
+            .expect("empty usage object still produces usage");
+        assert_eq!(
+            minimal.usage,
+            Some(TokenUsage {
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_creation_input_tokens: None,
+                cache_read_input_tokens: None,
+            })
+        );
+
+        assert!(
+            parse_chunk(r#"{"choices":[],"usage":null}"#)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            parse_chunk(r#"{"choices":[],"usage":123}"#)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn chat_messages_serializes_conversation_order_reasoning_and_tool_calls() {
+        let messages = [
+            Message::new(Role::System).with_contents([Part::text("be brief")]),
+            Message::new(Role::User).with_contents([Part::text("weather in Seoul?")]),
+            Message::new(Role::Assistant)
+                .with_thinking("check weather tool")
+                .with_contents([Part::text("Checking...")])
+                .with_tool_calls([Part::function(
+                    "call_1",
+                    "get_weather",
+                    to_value!({"city": "Seoul"}),
+                )]),
+            Message::new(Role::Tool)
+                .with_id("call_1")
+                .with_contents([Part::value(to_value!({"temp_c": 22}))]),
+            Message::new(Role::Assistant)
+                .with_thinking("")
+                .with_contents([Part::text("It is 22C.")]),
+        ];
+
+        let serialized = chat_messages(&messages).unwrap();
+        assert_eq!(
+            serialized,
+            vec![
+                to_value!({"role": "user", "content": "weather in Seoul?"}),
+                to_value!({
+                    "role": "assistant",
+                    "content": "Checking...",
+                    "reasoning_content": "check weather tool",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "arguments": "{\"city\":\"Seoul\"}",
+                        },
+                    }],
+                }),
+                to_value!({
+                    "role": "tool",
+                    "tool_call_id": "call_1",
+                    "content": "{\"temp_c\":22}",
+                }),
+                to_value!({"role": "assistant", "content": "It is 22C."}),
+            ]
+        );
+    }
+
+    #[test]
+    fn text_of_serializes_values_rejects_user_images_and_labels_tool_images() {
+        let value_msg = Message::new(Role::User).with_contents([
+            Part::value(to_value!("plain ")),
+            Part::value(to_value!({"k": 1})),
+        ]);
+        assert_eq!(text_of(&value_msg).unwrap(), r#"plain {"k":1}"#);
+
+        let user_img = Message::new(Role::User)
+            .with_contents([Part::image_url("https://example.com/pic.png".into()).unwrap()]);
+        let err = text_of(&user_img).unwrap_err().to_string();
+        assert_eq!(err, "the DeepSeek API takes no images");
+
+        let assistant_img = Message::new(Role::Assistant).with_contents([Part::image_embedded(
+            "image/png",
+            crate::datatype::Bytes::from(vec![1, 2, 3]),
+        )
+        .unwrap()]);
+        assert_eq!(
+            text_of(&assistant_img).unwrap_err().to_string(),
+            "the DeepSeek API takes no images"
+        );
+
+        let tool_imgs = Message::new(Role::Tool).with_id("call_1").with_contents([
+            Part::image_embedded("image/png", crate::datatype::Bytes::from(vec![1, 2, 3])).unwrap(),
+            Part::text(" "),
+            Part::image_url("https://example.com/pic.png".into()).unwrap(),
+        ]);
+        assert_eq!(
+            text_of(&tool_imgs).unwrap(),
+            "[image: image/png] [image at https://example.com/pic.png]"
+        );
+    }
+
+    #[test]
+    fn chat_messages_rejects_tool_message_without_id() {
+        let messages = [Message::new(Role::Tool).with_contents([Part::text("result")])];
+        let err = chat_messages(&messages).unwrap_err().to_string();
+        assert_eq!(err, "a tool message has no id to match its call");
+    }
 }
