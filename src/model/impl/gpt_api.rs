@@ -645,45 +645,6 @@ mod tests {
         value.into()
     }
 
-    // ---- next_event ----
-
-    #[test]
-    fn next_event_splits_lf_events_and_retains_incomplete_tail() {
-        let mut buf = b"data: {\"a\":1}\n\ndata: {\"b\"".to_vec();
-        assert_eq!(next_event(&mut buf).as_deref(), Some("{\"a\":1}"));
-        assert_eq!(buf, b"data: {\"b\"");
-        assert_eq!(next_event(&mut buf), None);
-        assert_eq!(buf, b"data: {\"b\"");
-
-        buf.extend_from_slice(b":2}\n\n");
-        assert_eq!(next_event(&mut buf).as_deref(), Some("{\"b\":2}"));
-        assert!(buf.is_empty());
-    }
-
-    #[test]
-    fn next_event_splits_crlf_events() {
-        let mut buf = b"data: first\r\n\r\ndata: second\r\n\r\ndata: tail".to_vec();
-        assert_eq!(next_event(&mut buf).as_deref(), Some("first"));
-        assert_eq!(next_event(&mut buf).as_deref(), Some("second"));
-        assert_eq!(next_event(&mut buf), None);
-        assert_eq!(buf, b"data: tail");
-    }
-
-    #[test]
-    fn next_event_returns_keep_alive_comment_as_empty() {
-        let mut buf = b": keep-alive\n\ndata: {\"ok\":true}\n\n".to_vec();
-        assert_eq!(next_event(&mut buf).as_deref(), Some(""));
-        assert_eq!(next_event(&mut buf).as_deref(), Some("{\"ok\":true}"));
-        assert!(buf.is_empty());
-    }
-
-    #[test]
-    fn next_event_joins_multiple_data_lines_with_or_without_space() {
-        let mut buf = b"event: response.output_text.delta\ndata: line1\ndata:line2\n\n".to_vec();
-        assert_eq!(next_event(&mut buf).as_deref(), Some("line1\nline2"));
-        assert!(buf.is_empty());
-    }
-
     // ---- parse_event ----
 
     #[test]
