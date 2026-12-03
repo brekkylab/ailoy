@@ -554,3 +554,500 @@ pub(super) fn inline_image(image: &PartImage) -> anyhow::Result<Value> {
     };
     Ok(to_value!({"inlineData": {"mimeType": mime_type, "data": data}}))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::datatype::Bytes;
+
+    fn accumulate(chunks: &[&str]) -> anyhow::Result<MessageOutput> {
+        let mut acc = MessageDeltaOutput::new();
+        for chunk in chunks {
+            if let Some(out) = parse_chunk(chunk)? {
+                acc = acc.accumulate(out)?;
+            }
+        }
+        acc.finish()
+    }
+
+    fn as_json(value: Value) -> serde_json::Value {
+        value.into()
+    }
+
+    #[test]
+    fn parse_chunk_skips_empty_and_missing_candidates() {
+        assert!(parse_chunk("").unwrap().is_none());
+        assert!(
+            parse_chunk(r#"{"usageMetadata":{"promptTokenCount":5}}"#)
+                .unwrap()
+                .is_none()
+        );
+        assert!(parse_chunk(r#"{"candidates":[]}"#).unwrap().is_none());
+    }
+
+    #[test]
+    fn parse_chunk_fails_on_provider_error_and_fallback() {
+        let chunk =
+            r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded"}}"#;
+        let err = parse_chunk(chunk).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Gemini stream error (RESOURCE_EXHAUSTED): Quota exceeded"
+        );
+
+        let fallback = parse_chunk(r#"{"error":{}}"#).unwrap_err();
+        assert_eq!(
+            fallback.to_string(),
+            "Gemini stream error (unknown): (no message)"
+        );
+    }
+
+    #[test]
+    fn parse_chunk_fails_on_prompt_feedback_block_reason() {
+        let chunk = r#"{"promptFeedback":{"blockReason":"SAFETY"}}"#;
+        let err = parse_chunk(chunk).unwrap_err();
+        assert_eq!(err.to_string(), "Gemini blocked the prompt: SAFETY");
+    }
+
+    #[test]
+    fn parse_chunk_fails_on_invalid_json() {
+        assert!(parse_chunk("{not valid json").is_err());
+    }
+
+    #[test]
+    fn parse_chunk_extracts_text_and_thinking_parts() {
+        let chunk = r#"{
+            "candidates":[{
+                "content":{
+                    "role":"model",
+                    "parts":[
+                        {"text":"First thought. ","thought":true},
+                        {"text":"Second thought.","thought":true},
+                        {"text":""},
+                        {"text":"Hello","thought":false},
+                        {"text":", world"}
+                    ]
+                }
+            }]
+        }"#;
+        let out = parse_chunk(chunk).unwrap().unwrap();
+        assert_eq!(out.delta.role, Some(Role::Assistant));
+        assert_eq!(
+            out.delta.thinking.as_deref(),
+            Some("First thought. Second thought.")
+        );
+        assert_eq!(
+            out.delta.contents,
+            vec![
+                PartDelta::Text {
+                    text: "Hello".into()
+                },
+                PartDelta::Text {
+                    text: ", world".into()
+                },
+            ]
+        );
+        assert!(out.finish_reason.is_none());
+        assert!(out.usage.is_none());
+    }
+
+    #[test]
+    fn parse_chunk_extracts_function_calls_with_and_without_id() {
+        let chunk = r#"{
+            "candidates":[{
+                "content":{
+                    "parts":[
+                        {"functionCall":{"id":"explicit_1","name":"get_weather","args":{"city":"Seoul"}}},
+                        {"functionCall":{"name":"ping"}}
+                    ]
+                }
+            }]
+        }"#;
+        let out = parse_chunk(chunk).unwrap().unwrap();
+        assert_eq!(out.delta.tool_calls.len(), 2);
+
+        assert_eq!(
+            out.delta.tool_calls[0],
+            PartDelta::Function {
+                id: Some("explicit_1".into()),
+                function: PartDeltaFunction::WithParsedArgs {
+                    name: "get_weather".into(),
+                    arguments: to_value!({"city": "Seoul"}),
+                },
+            }
+        );
+
+        match &out.delta.tool_calls[1] {
+            PartDelta::Function {
+                id: Some(id),
+                function: PartDeltaFunction::WithParsedArgs { name, arguments },
+            } => {
+                assert!(id.starts_with("call-"), "expected call- prefix, got {id}");
+                assert_eq!(id.len(), "call-".len() + 12);
+                assert_eq!(name, "ping");
+                assert_eq!(arguments, &Value::Null);
+            }
+            other => panic!("unexpected tool call delta: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_chunk_thought_signature_precedence() {
+        // A functionCall signature overrides an earlier text signature.
+        let call_overrides_text = r#"{
+            "candidates":[{
+                "content":{
+                    "parts":[
+                        {"text":"Checking...","thoughtSignature":"text_sig"},
+                        {"functionCall":{"id":"c1","name":"f","args":{}},"thoughtSignature":"call_sig"}
+                    ]
+                }
+            }]
+        }"#;
+        let out = parse_chunk(call_overrides_text).unwrap().unwrap();
+        assert_eq!(out.delta.signature.as_deref(), Some("call_sig"));
+
+        // A later text signature does not override a functionCall signature, nor does a
+        // second functionCall signature override the first call's signature.
+        let call_stays_over_later_parts = r#"{
+            "candidates":[{
+                "content":{
+                    "parts":[
+                        {"functionCall":{"id":"c1","name":"f","args":{}},"thoughtSignature":"call_1_sig"},
+                        {"functionCall":{"id":"c2","name":"g","args":{}},"thoughtSignature":"call_2_sig"},
+                        {"text":"Done","thoughtSignature":"later_text_sig"}
+                    ]
+                }
+            }]
+        }"#;
+        let out = parse_chunk(call_stays_over_later_parts).unwrap().unwrap();
+        assert_eq!(out.delta.signature.as_deref(), Some("call_1_sig"));
+    }
+
+    #[test]
+    fn parse_chunk_maps_finish_reasons_and_attaches_usage_only_on_finish() {
+        let non_final = r#"{
+            "candidates":[{"content":{"parts":[{"text":"hi"}]}}],
+            "usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2}
+        }"#;
+        let out = parse_chunk(non_final).unwrap().unwrap();
+        assert!(out.finish_reason.is_none());
+        assert!(out.usage.is_none());
+
+        let finish = |reason: &str| {
+            let chunk = format!(
+                r#"{{"candidates":[{{"finishReason":"{reason}"}}],"usageMetadata":{{"promptTokenCount":10,"candidatesTokenCount":4,"thoughtsTokenCount":6}}}}"#
+            );
+            parse_chunk(&chunk).unwrap().unwrap()
+        };
+
+        let stop = finish("STOP");
+        assert_eq!(stop.finish_reason, Some(FinishReason::Stop {}));
+        assert_eq!(stop.delta.role, Some(Role::Assistant));
+        assert_eq!(
+            stop.usage,
+            Some(TokenUsage {
+                input_tokens: 10,
+                output_tokens: 10,
+                cache_creation_input_tokens: None,
+                cache_read_input_tokens: None,
+            })
+        );
+
+        assert_eq!(
+            finish("MAX_TOKENS").finish_reason,
+            Some(FinishReason::Length {})
+        );
+        assert_eq!(
+            finish("SAFETY").finish_reason,
+            Some(FinishReason::Refusal {
+                reason: "SAFETY".into()
+            })
+        );
+    }
+
+    #[test]
+    fn multi_chunk_stream_accumulates_text_thinking_calls_and_usage() {
+        let text_out = accumulate(&[
+            r#"{"candidates":[{"content":{"parts":[{"text":"Hel"}]}}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":1}}"#,
+            r#"{"candidates":[{"content":{"parts":[{"text":"lo, world"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":3,"cachedContentTokenCount":8}}"#,
+        ])
+        .unwrap();
+        assert_eq!(text_out.message.role, Role::Assistant);
+        assert_eq!(text_out.message.contents, vec![Part::text("Hello, world")]);
+        assert_eq!(text_out.finish_reason, FinishReason::Stop {});
+        assert_eq!(
+            text_out.usage,
+            Some(TokenUsage {
+                input_tokens: 12,
+                output_tokens: 3,
+                cache_creation_input_tokens: None,
+                cache_read_input_tokens: Some(8),
+            })
+        );
+
+        let tool_out = accumulate(&[
+            r#"{"candidates":[{"content":{"parts":[{"text":"Need weather.","thought":true}]}}]}"#,
+            r#"{"candidates":[{"content":{"parts":[{"functionCall":{"id":"call_1","name":"get_weather","args":{"city":"Seoul"}},"thoughtSignature":"sig_abc"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":20,"candidatesTokenCount":5,"thoughtsTokenCount":7}}"#,
+        ])
+        .unwrap();
+        assert_eq!(tool_out.message.thinking.as_deref(), Some("Need weather."));
+        assert_eq!(tool_out.message.signature.as_deref(), Some("sig_abc"));
+        assert_eq!(
+            tool_out.message.tool_calls,
+            Some(vec![Part::function(
+                "call_1",
+                "get_weather",
+                to_value!({"city": "Seoul"})
+            )])
+        );
+        assert_eq!(tool_out.finish_reason, FinishReason::ToolCall {});
+        assert_eq!(
+            tool_out.usage,
+            Some(TokenUsage {
+                input_tokens: 20,
+                output_tokens: 12,
+                cache_creation_input_tokens: None,
+                cache_read_input_tokens: None,
+            })
+        );
+    }
+
+    #[test]
+    fn parse_usage_maps_counts_defaults_and_rejects_non_object() {
+        let full = to_value!({
+            "promptTokenCount": 100,
+            "candidatesTokenCount": 30,
+            "thoughtsTokenCount": 15,
+            "cachedContentTokenCount": 60,
+        });
+        assert_eq!(
+            parse_usage(&full),
+            Some(TokenUsage {
+                input_tokens: 100,
+                output_tokens: 45,
+                cache_creation_input_tokens: None,
+                cache_read_input_tokens: Some(60),
+            })
+        );
+
+        let empty = Value::object_empty();
+        assert_eq!(
+            parse_usage(&empty),
+            Some(TokenUsage {
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_creation_input_tokens: None,
+                cache_read_input_tokens: None,
+            })
+        );
+
+        assert_eq!(parse_usage(&Value::Null), None);
+        assert_eq!(parse_usage(&to_value!([1, 2, 3])), None);
+        assert_eq!(parse_usage(&Value::Integer(42)), None);
+    }
+
+    #[test]
+    fn contents_maps_roles_omits_system_and_attaches_thought_signature() {
+        let messages = [
+            Message::new(Role::System).with_contents([Part::text("Be brief.")]),
+            Message::new(Role::User).with_contents([Part::text("Check weather and time.")]),
+            Message::new(Role::Assistant)
+                .with_contents([Part::text("Sure.")])
+                .with_signatured_thinking("Thinking...", "call_sig")
+                .with_tool_calls([
+                    Part::function("c1", "get_weather", to_value!({"city": "Seoul"})),
+                    Part::function("c2", "get_time", to_value!({})),
+                ]),
+            Message::new(Role::Tool)
+                .with_id("c1")
+                .with_contents([Part::text("Sunny")]),
+            Message::new(Role::Tool)
+                .with_id("c2")
+                .with_contents([Part::text("12:00")]),
+            Message::new(Role::Assistant)
+                .with_contents([Part::text("Part 1"), Part::text("Part 2")])
+                .with_signatured_thinking("Final thought", "text_sig"),
+        ];
+
+        assert_eq!(
+            as_json(contents(&messages).unwrap()),
+            serde_json::json!([
+                {
+                    "role": "user",
+                    "parts": [{"text": "Check weather and time."}],
+                },
+                {
+                    "role": "model",
+                    "parts": [
+                        {"text": "Sure."},
+                        {
+                            "functionCall": {"id": "c1", "name": "get_weather", "args": {"city": "Seoul"}},
+                            "thoughtSignature": "call_sig",
+                        },
+                        {
+                            "functionCall": {"id": "c2", "name": "get_time", "args": {}},
+                        },
+                    ],
+                },
+                {
+                    "role": "user",
+                    "parts": [
+                        {"functionResponse": {"id": "c1", "name": "get_weather", "response": {"result": "Sunny"}}},
+                        {"functionResponse": {"id": "c2", "name": "get_time", "response": {"result": "12:00"}}},
+                    ],
+                },
+                {
+                    "role": "model",
+                    "parts": [
+                        {"text": "Part 1"},
+                        {"text": "Part 2", "thoughtSignature": "text_sig"},
+                    ],
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn is_function_responses_checks_role_and_part_kinds() {
+        let responses_only = to_value!({
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"id": "c1", "name": "f", "response": {"result": "ok"}}},
+                {"inlineData": {"mimeType": "image/png", "data": "AAAA"}},
+            ]
+        });
+        assert!(is_function_responses(&responses_only));
+
+        let user_text = to_value!({
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"id": "c1", "name": "f", "response": {"result": "ok"}}},
+                {"text": "hello"},
+            ]
+        });
+        assert!(!is_function_responses(&user_text));
+
+        let model_turn = to_value!({
+            "role": "model",
+            "parts": [{"functionResponse": {"id": "c1", "name": "f", "response": {"result": "ok"}}}]
+        });
+        assert!(!is_function_responses(&model_turn));
+    }
+
+    #[test]
+    fn function_response_parts_formats_text_value_and_image() {
+        let img = Part::image_embedded("image/png", Bytes::from(vec![1, 2, 3])).unwrap();
+        let parts = function_response_parts(
+            "call_1",
+            "screenshot",
+            &[
+                Part::text("Captured"),
+                Part::value(to_value!({"width": 800})),
+                Part::value(Value::String("done".into())),
+                img,
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(
+            as_json(Value::Array(parts)),
+            serde_json::json!([
+                {
+                    "functionResponse": {
+                        "id": "call_1",
+                        "name": "screenshot",
+                        "response": {"result": "Captured\n{\"width\":800}\ndone"},
+                    }
+                },
+                {
+                    "inlineData": {
+                        "mimeType": "image/png",
+                        "data": "AQID",
+                    }
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn contents_rejects_missing_or_unknown_tool_call_id() {
+        let missing = [Message::new(Role::Tool).with_contents([Part::text("ok")])];
+        let err = contents(&missing).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "a tool message has no id to match its call"
+        );
+
+        let unknown = [Message::new(Role::Tool)
+            .with_id("call_missing")
+            .with_contents([Part::text("ok")])];
+        let err = contents(&unknown).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "no tool call with id call_missing precedes its result"
+        );
+    }
+
+    #[test]
+    fn contents_leaves_out_a_turn_without_parts() {
+        let messages = [
+            Message::new(Role::User).with_contents([Part::text("hi")]),
+            Message::new(Role::Assistant),
+        ];
+        assert_eq!(
+            contents(&messages).unwrap(),
+            to_value!([{"role": "user", "parts": [{"text": "hi"}]}])
+        );
+    }
+
+    #[test]
+    fn inline_image_accepts_embedded_and_base64_data_uri_and_rejects_invalid() {
+        let embedded = PartImage::Embedded {
+            mime_type: "image/jpeg".into(),
+            data: Bytes::from(b"hello".to_vec()),
+        };
+        assert_eq!(
+            as_json(inline_image(&embedded).unwrap()),
+            serde_json::json!({
+                "inlineData": {"mimeType": "image/jpeg", "data": "aGVsbG8="}
+            })
+        );
+
+        let data_uri = PartImage::Url {
+            url: "data:image/png;base64,AQID".into(),
+        };
+        assert_eq!(
+            as_json(inline_image(&data_uri).unwrap()),
+            serde_json::json!({
+                "inlineData": {"mimeType": "image/png", "data": "AQID"}
+            })
+        );
+
+        let http_err = inline_image(&PartImage::Url {
+            url: "https://example.com/a.png".into(),
+        })
+        .unwrap_err();
+        assert!(
+            http_err
+                .to_string()
+                .contains("Gemini takes no image URLs, only data URIs")
+        );
+
+        let no_comma_err = inline_image(&PartImage::Url {
+            url: "data:image/png;base64".into(),
+        })
+        .unwrap_err();
+        assert!(no_comma_err.to_string().contains("malformed data URI"));
+
+        let non_base64_err = inline_image(&PartImage::Url {
+            url: "data:image/svg+xml,<svg/>".into(),
+        })
+        .unwrap_err();
+        assert!(
+            non_base64_err
+                .to_string()
+                .contains("only base64 data URIs are supported")
+        );
+    }
+}
