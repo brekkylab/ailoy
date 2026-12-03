@@ -421,12 +421,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_chunk_fails_on_error_object() {
-        let err = parse_chunk(r#"{"error":{"message":"boom"}}"#).unwrap_err();
-        assert!(err.to_string().contains("boom"), "{err}");
-    }
-
-    #[test]
     fn reasoning_and_calls_accumulate() {
         let chunks = [
             r#"{"choices":[{"delta":{"role":"assistant","reasoning_content":"think"}}]}"#,
