@@ -556,9 +556,11 @@ mod tests {
         assert!(parse_chunk("").unwrap().is_none());
         assert!(parse_chunk("[DONE]").unwrap().is_none());
         assert!(
-            parse_chunk(r#"{"choices":[{"delta":{"role":"assistant","content":""}}]}"#)
-                .unwrap()
-                .is_none()
+            parse_chunk(
+                r#"{"choices":[{"delta":{"role":"assistant","content":"","reasoning_content":""}}]}"#
+            )
+            .unwrap()
+            .is_none()
         );
     }
 
@@ -608,8 +610,9 @@ mod tests {
     #[test]
     fn parse_chunk_accumulates_fragmented_and_multiple_tool_calls() {
         let out = accumulate(&[
-            r#"{"choices":[{"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"get_","arguments":"{\"city\":"}}]}}]}"#,
-            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"weather","arguments":"\"Seoul\"}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"get_weather"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"city\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"Seoul\"}"}}]}}]}"#,
             r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_2","type":"function","function":{"name":"get_time","arguments":"{\"tz\":\"KST\"}"}}]}}]}"#,
             r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
             "[DONE]",
@@ -792,9 +795,6 @@ mod tests {
     fn chat_messages_rejects_tool_message_without_id() {
         let messages = [Message::new(Role::Tool).with_contents([Part::text("result")])];
         let err = chat_messages(&messages).unwrap_err().to_string();
-        assert!(
-            err.contains("a tool message has no id to match its call"),
-            "unexpected error: {err}"
-        );
+        assert_eq!(err, "a tool message has no id to match its call");
     }
 }
