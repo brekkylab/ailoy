@@ -498,8 +498,12 @@ mod tests {
     #[test]
     fn parse_chunk_fails_on_error_object() {
         let err = parse_chunk(r#"{"error":{"message":"boom"}}"#, &mut Vec::new()).unwrap_err();
-        assert!(err.to_string().contains("boom"), "{err}");
+        assert_eq!(err.to_string(), "OpenRouter stream error: boom");
+
+        let err = parse_chunk(r#"{"error":{}}"#, &mut Vec::new()).unwrap_err();
+        assert_eq!(err.to_string(), "OpenRouter stream error: (no message)");
     }
+
     #[test]
     fn chunks_accumulate_into_text_calls_and_usage() {
         let chunks = [
