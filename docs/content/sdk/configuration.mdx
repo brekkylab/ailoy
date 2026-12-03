@@ -40,12 +40,12 @@ To use a different self-hosted server per org, pass a [`LangModelServer`](/docs/
 
 ## CLI backends
 
-Read by the `cli` backend, not by the CLIs through Ailoy. See [Where the Codex and Gemini CLI backends look](/docs/guides/model-providers/#where-the-codex-and-gemini-cli-backends-look).
+Ailoy reads both variables to find files. Codex runs with its own private home, so it doesn't see `CODEX_HOME`. Ailoy passes `GEMINI_CLI_HOME` on to Gemini unchanged, so Gemini reads it as well. See [Where the Codex and Gemini CLI backends look](/docs/guides/model-providers/#where-the-codex-and-gemini-cli-backends-look).
 
 | Variable | Backend | Description |
 | --- | --- | --- |
-| `CODEX_HOME` | `openai` (Codex) | The directory that holds your Codex login, `auth.json`. Default `~/.codex`. If `auth.json` isn't there, Codex reports it isn't logged in. |
-| `GEMINI_CLI_HOME` | `google` (Gemini CLI) | The directory that holds `.gemini/settings.json`, where Ailoy reads your hooks to turn them off. Default: your home directory. If the file isn't there, no hooks are turned off. |
+| `CODEX_HOME` | `openai` (Codex) | The directory that holds your Codex login, `auth.json`. Default `~/.codex`. Use an absolute path; a relative one isn't found by Codex. If `auth.json` isn't there, Codex reports it isn't logged in. |
+| `GEMINI_CLI_HOME` | `google` (Gemini CLI) | The directory that holds `.gemini/settings.json`, where Ailoy reads your hooks to turn them off. Default: your home directory. Gemini also uses this directory as its own config root. If the file isn't there, no hooks are turned off. |
 
 ## Sandbox server
 
