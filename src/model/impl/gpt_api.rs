@@ -603,3 +603,701 @@ fn nullable(schema: &Value) -> Value {
     }
     Value::Object(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::datatype::Bytes;
+
+    fn accumulate(events: &[&str]) -> anyhow::Result<MessageOutput> {
+        let mut acc = MessageDeltaOutput::new();
+        for event in events {
+            if let Some(out) = parse_event(event)? {
+                acc = acc.accumulate(out)?;
+            }
+        }
+        acc.finish()
+    }
+
+    fn json(value: Value) -> serde_json::Value {
+        value.into()
+    }
+
+    // ---- parse_event ----
+
+    #[test]
+    fn parse_event_ignores_empty_done_and_lifecycle_events() {
+        assert!(parse_event("").unwrap().is_none());
+        assert!(parse_event("[DONE]").unwrap().is_none());
+        assert!(
+            parse_event(r#"{"type":"response.created","response":{"id":"resp_1"}}"#)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            parse_event(r#"{"type":"response.in_progress"}"#)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            parse_event(
+                r#"{"type":"response.output_item.done","item":{"type":"message","content":[]}}"#
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn parse_event_extracts_text_delta() {
+        let out = parse_event(r#"{"type":"response.output_text.delta","delta":"Hello"}"#)
+            .unwrap()
+            .unwrap();
+        assert_eq!(out.delta.role, Some(Role::Assistant));
+        assert_eq!(
+            out.delta.contents,
+            vec![PartDelta::Text {
+                text: "Hello".into()
+            }]
+        );
+        assert!(out.finish_reason.is_none());
+    }
+
+    #[test]
+    fn parse_event_extracts_reasoning_summary_delta() {
+        let out = parse_event(
+            r#"{"type":"response.reasoning_summary_text.delta","delta":"Checking options..."}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(out.delta.role, Some(Role::Assistant));
+        assert_eq!(out.delta.thinking.as_deref(), Some("Checking options..."));
+        assert!(out.delta.contents.is_empty());
+        assert!(out.finish_reason.is_none());
+    }
+
+    #[test]
+    fn parse_event_extracts_function_call_on_output_item_done() {
+        let event = r#"{
+            "type": "response.output_item.done",
+            "item": {
+                "type": "function_call",
+                "call_id": "call_42",
+                "name": "get_weather",
+                "arguments": "{\"city\":\"Seoul\"}"
+            }
+        }"#;
+        let out = parse_event(event).unwrap().unwrap();
+        assert_eq!(out.delta.role, Some(Role::Assistant));
+        assert_eq!(
+            out.delta.tool_calls,
+            vec![PartDelta::Function {
+                id: Some("call_42".into()),
+                function: PartDeltaFunction::WithStringArgs {
+                    name: "get_weather".into(),
+                    arguments: r#"{"city":"Seoul"}"#.into(),
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn parse_event_completed_sets_stop_usage_and_encrypted_reasoning_only() {
+        let event = r#"{
+            "type": "response.completed",
+            "response": {
+                "output": [
+                    {
+                        "type": "reasoning",
+                        "id": "rs_encrypted",
+                        "encrypted_content": "gAAAA_encrypted_blob"
+                    },
+                    {
+                        "type": "reasoning",
+                        "id": "rs_plain",
+                        "summary": [{"type": "summary_text", "text": "no cipher"}]
+                    },
+                    {
+                        "type": "message",
+                        "content": [{"type": "output_text", "text": "Done."}]
+                    }
+                ],
+                "usage": {
+                    "input_tokens": 120,
+                    "output_tokens": 34,
+                    "input_tokens_details": {"cached_tokens": 80}
+                }
+            }
+        }"#;
+        let out = parse_event(event).unwrap().unwrap();
+        assert_eq!(out.finish_reason, Some(FinishReason::Stop {}));
+        assert_eq!(
+            out.usage,
+            Some(TokenUsage {
+                input_tokens: 120,
+                output_tokens: 34,
+                cache_creation_input_tokens: None,
+                cache_read_input_tokens: Some(80),
+            })
+        );
+        let sig = out.delta.signature.as_deref().expect("signature present");
+        let items: serde_json::Value = serde_json::from_str(sig).unwrap();
+        assert_eq!(
+            items,
+            serde_json::json!([{
+                "type": "reasoning",
+                "id": "rs_encrypted",
+                "encrypted_content": "gAAAA_encrypted_blob",
+            }])
+        );
+    }
+
+    #[test]
+    fn parse_event_completed_extracts_refusal_reason() {
+        let event = r#"{
+            "type": "response.completed",
+            "response": {
+                "output": [
+                    {
+                        "type": "message",
+                        "content": [
+                            {"type": "refusal", "refusal": "I cannot assist with that."}
+                        ]
+                    }
+                ]
+            }
+        }"#;
+        let out = parse_event(event).unwrap().unwrap();
+        assert_eq!(
+            out.finish_reason,
+            Some(FinishReason::Refusal {
+                reason: "I cannot assist with that.".into()
+            })
+        );
+        assert!(out.delta.signature.is_none());
+    }
+
+    #[test]
+    fn parse_event_stream_accumulates_reasoning_text_tool_call_and_completed() {
+        let out = accumulate(&[
+            r#"{"type":"response.created"}"#,
+            r#"{"type":"response.reasoning_summary_text.delta","delta":"Need weather "}"#,
+            r#"{"type":"response.reasoning_summary_text.delta","delta":"for Seoul."}"#,
+            r#"{"type":"response.output_text.delta","delta":"Let me "}"#,
+            r#"{"type":"response.output_text.delta","delta":"check."}"#,
+            r#"{"type":"response.output_item.done","item":{"type":"function_call","call_id":"call_1","name":"get_weather","arguments":"{\"city\":\"Seoul\"}"}}"#,
+            r#"{"type":"response.completed","response":{"output":[{"type":"reasoning","id":"rs_1","encrypted_content":"enc_1"}],"usage":{"input_tokens":50,"output_tokens":12,"input_tokens_details":{"cached_tokens":10}}}}"#,
+            "[DONE]",
+        ])
+        .unwrap();
+
+        assert_eq!(out.message.role, Role::Assistant);
+        assert_eq!(
+            out.message.thinking.as_deref(),
+            Some("Need weather for Seoul.")
+        );
+        assert_eq!(out.message.contents, vec![Part::text("Let me check.")]);
+        assert_eq!(
+            out.message.tool_calls,
+            Some(vec![Part::function(
+                "call_1",
+                "get_weather",
+                to_value!({"city": "Seoul"})
+            )])
+        );
+        assert_eq!(out.finish_reason, FinishReason::ToolCall {});
+        assert_eq!(
+            out.usage,
+            Some(TokenUsage {
+                input_tokens: 50,
+                output_tokens: 12,
+                cache_creation_input_tokens: None,
+                cache_read_input_tokens: Some(10),
+            })
+        );
+        let sig: serde_json::Value =
+            serde_json::from_str(out.message.signature.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            sig,
+            serde_json::json!([{"type": "reasoning", "id": "rs_1", "encrypted_content": "enc_1"}])
+        );
+    }
+
+    #[test]
+    fn parse_event_incomplete_maps_reasons_and_usage() {
+        let length = parse_event(
+            r#"{
+                "type": "response.incomplete",
+                "response": {
+                    "incomplete_details": {"reason": "max_output_tokens"},
+                    "usage": {"input_tokens": 10, "output_tokens": 20}
+                }
+            }"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(length.finish_reason, Some(FinishReason::Length {}));
+        assert_eq!(
+            length.usage,
+            Some(TokenUsage {
+                input_tokens: 10,
+                output_tokens: 20,
+                cache_creation_input_tokens: None,
+                cache_read_input_tokens: None,
+            })
+        );
+
+        let filter = parse_event(
+            r#"{
+                "type": "response.incomplete",
+                "response": {"incomplete_details": {"reason": "content_filter"}}
+            }"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            filter.finish_reason,
+            Some(FinishReason::Refusal {
+                reason: "reason: content_filter".into()
+            })
+        );
+
+        let unknown = parse_event(r#"{"type":"response.incomplete","response":{}}"#)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            unknown.finish_reason,
+            Some(FinishReason::Refusal {
+                reason: "reason: unknown".into()
+            })
+        );
+    }
+
+    #[test]
+    fn parse_event_failed_returns_error() {
+        let err = parse_event(
+            r#"{"type":"response.failed","response":{"error":{"message":"rate limit exceeded"}}}"#,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "OpenAI response failed: rate limit exceeded"
+        );
+
+        let no_msg = parse_event(r#"{"type":"response.failed","response":{}}"#).unwrap_err();
+        assert_eq!(no_msg.to_string(), "OpenAI response failed: (no message)");
+    }
+
+    #[test]
+    fn parse_event_error_reads_top_level_and_nested_message() {
+        let top = parse_event(r#"{"type":"error","message":"bad request"}"#).unwrap_err();
+        assert_eq!(top.to_string(), "OpenAI stream error: bad request");
+
+        let nested =
+            parse_event(r#"{"type":"error","error":{"message":"server error"}}"#).unwrap_err();
+        assert_eq!(nested.to_string(), "OpenAI stream error: server error");
+
+        let missing = parse_event(r#"{"type":"error"}"#).unwrap_err();
+        assert_eq!(missing.to_string(), "OpenAI stream error: (no message)");
+    }
+
+    #[test]
+    fn parse_event_rejects_invalid_json() {
+        assert!(parse_event("{not valid json").is_err());
+    }
+
+    // ---- parse_usage ----
+
+    #[test]
+    fn parse_usage_maps_counts_and_cached_tokens() {
+        let usage = parse_usage(&to_value!({
+            "input_tokens": 200,
+            "output_tokens": 75,
+            "input_tokens_details": {"cached_tokens": 150}
+        }))
+        .unwrap();
+        assert_eq!(
+            usage,
+            TokenUsage {
+                input_tokens: 200,
+                output_tokens: 75,
+                cache_creation_input_tokens: None,
+                cache_read_input_tokens: Some(150),
+            }
+        );
+    }
+
+    #[test]
+    fn parse_usage_defaults_missing_fields_and_rejects_non_object() {
+        let empty = parse_usage(&to_value!({})).unwrap();
+        assert_eq!(
+            empty,
+            TokenUsage {
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_creation_input_tokens: None,
+                cache_read_input_tokens: None,
+            }
+        );
+        assert!(parse_usage(&Value::Null).is_none());
+        assert!(parse_usage(&Value::Array(vec![])).is_none());
+        assert!(parse_usage(&Value::String("usage".into())).is_none());
+    }
+
+    // ---- input_items, content_part, tool_output_part, reasoning_items, value_text ----
+
+    #[test]
+    fn value_text_unwraps_strings_and_serializes_other_values() {
+        assert_eq!(value_text(&Value::String("plain".into())), "plain");
+        assert_eq!(value_text(&to_value!({"k": 1})), r#"{"k":1}"#);
+        assert_eq!(value_text(&to_value!(42)), "42");
+        assert_eq!(value_text(&to_value!([true, "a"])), r#"[true,"a"]"#);
+    }
+
+    #[test]
+    fn content_part_formats_user_and_assistant_parts() {
+        assert_eq!(
+            json(content_part(&Part::text("hi"), false)),
+            serde_json::json!({"type": "input_text", "text": "hi"})
+        );
+        assert_eq!(
+            json(content_part(&Part::text("hello"), true)),
+            serde_json::json!({"type": "output_text", "text": "hello"})
+        );
+        assert_eq!(
+            json(content_part(&Part::value(to_value!({"n": 2})), false)),
+            serde_json::json!({"type": "input_text", "text": r#"{"n":2}"#})
+        );
+        let embedded = Part::image_embedded("image/png", Bytes::from(b"abc".to_vec())).unwrap();
+        assert_eq!(
+            json(content_part(&embedded, false)),
+            serde_json::json!({
+                "type": "input_image",
+                "image_url": "data:image/png;base64,YWJj"
+            })
+        );
+        let url_img = Part::image_url("https://example.com/a.png".into()).unwrap();
+        assert_eq!(
+            json(content_part(&url_img, false)),
+            serde_json::json!({
+                "type": "input_image",
+                "image_url": "https://example.com/a.png"
+            })
+        );
+        let func = Part::function("c1", "ping", to_value!({"x": 1}));
+        assert_eq!(
+            json(content_part(&func, false)),
+            serde_json::json!({"type": "input_text", "text": r#"ping({"x":1})"#})
+        );
+    }
+
+    #[test]
+    fn tool_output_part_formats_text_value_image_and_function() {
+        assert_eq!(
+            json(tool_output_part(&Part::text("ok"))),
+            serde_json::json!({"type": "input_text", "text": "ok"})
+        );
+        assert_eq!(
+            json(tool_output_part(&Part::value(to_value!({"temp": 21})))),
+            serde_json::json!({"type": "input_text", "text": r#"{"temp":21}"#})
+        );
+        let embedded = Part::image_embedded("image/jpeg", Bytes::from(b"abc".to_vec())).unwrap();
+        assert_eq!(
+            json(tool_output_part(&embedded)),
+            serde_json::json!({
+                "type": "input_image",
+                "image_url": "data:image/jpeg;base64,YWJj"
+            })
+        );
+        let url_img = Part::image_url("https://example.com/b.png".into()).unwrap();
+        assert_eq!(
+            json(tool_output_part(&url_img)),
+            serde_json::json!({
+                "type": "input_image",
+                "image_url": "https://example.com/b.png"
+            })
+        );
+        assert_eq!(
+            json(tool_output_part(&Part::function("c1", "f", to_value!({})))),
+            serde_json::json!({"type": "input_text", "text": ""})
+        );
+    }
+
+    #[test]
+    fn reasoning_items_restores_only_valid_reasoning_entries() {
+        let sig = r#"[
+            {"type": "reasoning", "id": "rs_1", "encrypted_content": "enc_1"},
+            {"type": "message", "id": "msg_1"}
+        ]"#;
+        let items = reasoning_items(Some(sig));
+        assert_eq!(
+            json(Value::Array(items)),
+            serde_json::json!([{
+                "type": "reasoning",
+                "id": "rs_1",
+                "encrypted_content": "enc_1"
+            }])
+        );
+
+        assert!(reasoning_items(None).is_empty());
+        assert!(reasoning_items(Some("opaque-anthropic-signature")).is_empty());
+        assert!(reasoning_items(Some(r#"{"type":"reasoning"}"#)).is_empty());
+    }
+
+    #[test]
+    fn input_items_omits_system_and_preserves_multiturn_order() {
+        let embedded = Part::image_embedded("image/png", Bytes::from(b"abc".to_vec())).unwrap();
+        let url_img = Part::image_url("https://example.com/pic.png".into()).unwrap();
+        let sig = r#"[{"type":"reasoning","id":"rs_1","encrypted_content":"enc_1"}]"#;
+
+        let messages = [
+            Message::new(Role::System).with_contents([Part::text("You are helpful.")]),
+            Message::new(Role::User).with_contents([
+                Part::text("Describe this"),
+                Part::value(to_value!({"lang": "en"})),
+                embedded,
+                url_img,
+            ]),
+            Message::new(Role::Assistant)
+                .with_signatured_thinking("Thinking...", sig)
+                .with_contents([Part::text("Calling tool.")])
+                .with_tool_calls([Part::function("call_1", "lookup", to_value!({"id": 7}))]),
+            Message::new(Role::Tool).with_id("call_1").with_contents([
+                Part::text("Result:"),
+                Part::value(to_value!({"ok": true})),
+                Part::image_url("https://example.com/out.png".into()).unwrap(),
+            ]),
+            Message::new(Role::Assistant)
+                .with_signatured_thinking("Other provider", "not-json-sig")
+                .with_contents([Part::text("All done.")]),
+        ];
+
+        assert_eq!(
+            json(input_items(&messages)),
+            serde_json::json!([
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "Describe this"},
+                        {"type": "input_text", "text": r#"{"lang":"en"}"#},
+                        {"type": "input_image", "image_url": "data:image/png;base64,YWJj"},
+                        {"type": "input_image", "image_url": "https://example.com/pic.png"}
+                    ]
+                },
+                {
+                    "type": "reasoning",
+                    "id": "rs_1",
+                    "encrypted_content": "enc_1"
+                },
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "output_text", "text": "Calling tool."}
+                    ]
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "lookup",
+                    "arguments": r#"{"id":7}"#
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_1",
+                    "output": [
+                        {"type": "input_text", "text": "Result:"},
+                        {"type": "input_text", "text": r#"{"ok":true}"#},
+                        {"type": "input_image", "image_url": "https://example.com/out.png"}
+                    ]
+                },
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "output_text", "text": "All done."}
+                    ]
+                }
+            ])
+        );
+    }
+
+    #[test]
+    fn input_items_sends_only_the_calls_of_an_assistant_turn_without_contents() {
+        let call = Part::function("call_1", "lookup", to_value!({"id": 7}));
+        let messages = [Message::new(Role::Assistant).with_tool_calls([call])];
+        assert_eq!(
+            json(input_items(&messages)),
+            serde_json::json!([{
+                "type": "function_call",
+                "call_id": "call_1",
+                "name": "lookup",
+                "arguments": r#"{"id":7}"#
+            }])
+        );
+    }
+
+    // ---- strict_schema & nullable ----
+
+    #[test]
+    fn nullable_handles_string_array_enum_typeless_and_already_nullable() {
+        assert_eq!(
+            json(nullable(&to_value!({"type": "string"}))),
+            serde_json::json!({"type": ["string", "null"]})
+        );
+        assert_eq!(
+            json(nullable(&to_value!({"type": ["integer", "string"]}))),
+            serde_json::json!({"type": ["integer", "string", "null"]})
+        );
+        assert_eq!(
+            json(nullable(&to_value!({"type": ["string", "null"]}))),
+            serde_json::json!({"type": ["string", "null"]})
+        );
+        assert_eq!(
+            json(nullable(&to_value!({"type": "null"}))),
+            serde_json::json!({"type": "null"})
+        );
+        assert_eq!(
+            json(nullable(&to_value!({"type": "string", "enum": ["a", "b"]}))),
+            serde_json::json!({"type": ["string", "null"], "enum": ["a", "b", null]})
+        );
+        assert_eq!(
+            json(nullable(
+                &to_value!({"type": ["string", "null"], "enum": ["a", null]})
+            )),
+            serde_json::json!({"type": ["string", "null"], "enum": ["a", null]})
+        );
+        assert_eq!(
+            json(nullable(&to_value!({"$ref": "#/$defs/Item"}))),
+            serde_json::json!({
+                "anyOf": [
+                    {"$ref": "#/$defs/Item"},
+                    {"type": "null"}
+                ]
+            })
+        );
+        assert_eq!(json(nullable(&Value::Bool(true))), serde_json::json!(true));
+    }
+
+    #[test]
+    fn strict_schema_closes_objects_and_makes_optional_properties_nullable() {
+        let schema = to_value!({
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "age": {"type": "integer"},
+                "status": {"type": "string", "enum": ["active", "inactive"]},
+                "ref_item": {"$ref": "#/$defs/Item"}
+            },
+            "required": ["name"],
+            "$defs": {
+                "Item": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "tags": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "key": {"type": "string"}
+                                }
+                            }
+                        }
+                    },
+                    "required": ["id"]
+                }
+            }
+        });
+
+        assert_eq!(
+            json(strict_schema(&schema)),
+            serde_json::json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "name": {"type": "string"},
+                    "age": {"type": ["integer", "null"]},
+                    "status": {"type": ["string", "null"], "enum": ["active", "inactive", null]},
+                    "ref_item": {
+                        "anyOf": [
+                            {"$ref": "#/$defs/Item"},
+                            {"type": "null"}
+                        ]
+                    }
+                },
+                "required": ["name", "age", "status", "ref_item"],
+                "$defs": {
+                    "Item": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "id": {"type": "string"},
+                            "tags": {
+                                "type": ["array", "null"],
+                                "items": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "key": {"type": ["string", "null"]}
+                                    },
+                                    "required": ["key"]
+                                }
+                            }
+                        },
+                        "required": ["id", "tags"]
+                    }
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn strict_schema_preserves_existing_additional_properties_and_non_objects() {
+        let schema = to_value!({
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {
+                "a": {"type": "string"}
+            },
+            "required": ["a"]
+        });
+        assert_eq!(
+            json(strict_schema(&schema)),
+            serde_json::json!({
+                "type": "object",
+                "additionalProperties": true,
+                "properties": {
+                    "a": {"type": "string"}
+                },
+                "required": ["a"]
+            })
+        );
+        assert_eq!(
+            json(strict_schema(&Value::String("leaf".into()))),
+            serde_json::json!("leaf")
+        );
+    }
+
+    #[test]
+    fn strict_schema_closes_objects_inside_any_of() {
+        let schema = to_value!({
+            "anyOf": [
+                {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]},
+                {"type": "null"}
+            ]
+        });
+        assert_eq!(
+            json(strict_schema(&schema)),
+            serde_json::json!({
+                "anyOf": [
+                    {
+                        "type": "object",
+                        "properties": {"a": {"type": "string"}},
+                        "required": ["a"],
+                        "additionalProperties": false
+                    },
+                    {"type": "null"}
+                ]
+            })
+        );
+    }
+}
