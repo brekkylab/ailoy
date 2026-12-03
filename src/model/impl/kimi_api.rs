@@ -257,15 +257,11 @@ async fn send(api_key: &str, body: &serde_json::Value) -> anyhow::Result<reqwest
 /// `None` until a blank line ends one. Comments (keep-alives) and events without data come
 /// back empty.
 fn next_event(buf: &mut Vec<u8>) -> Option<String> {
-    let (pos, len) = buf
-        .windows(2)
-        .position(|w| w == b"\n\n")
-        .map(|p| (p, 2))
-        .or_else(|| {
-            buf.windows(4)
-                .position(|w| w == b"\r\n\r\n")
-                .map(|p| (p, 4))
-        })?;
+    // A blank line is the `\n` that ends a line, then an empty line ended by `\n` or `\r\n`.
+    // A stream may mix the two, so the earlier match ends the event.
+    let lf = buf.windows(2).position(|w| w == b"\n\n").map(|p| (p, 2));
+    let crlf = buf.windows(3).position(|w| w == b"\n\r\n").map(|p| (p, 3));
+    let (pos, len) = [lf, crlf].into_iter().flatten().min_by_key(|&(p, _)| p)?;
     let raw: Vec<u8> = buf.drain(..pos + len).collect();
     Some(
         String::from_utf8_lossy(&raw)
@@ -360,8 +356,12 @@ fn parse_usage(usage: &serde_json::Value) -> TokenUsage {
     TokenUsage {
         input_tokens: count("prompt_tokens").unwrap_or(0),
         output_tokens: count("completion_tokens").unwrap_or(0),
-        cache_creation_input_tokens: None,
-        cache_read_input_tokens: count("cached_tokens"),
+        cache_creation_input_tokens: usage["prompt_tokens_details"]["cache_write_tokens"].as_u64(),
+        // The API documents the cache count both in `prompt_tokens_details` and as a flat
+        // `cached_tokens`; the breakdown is the one that sums with the cache-write count.
+        cache_read_input_tokens: usage["prompt_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .or_else(|| count("cached_tokens")),
     }
 }
 
@@ -470,6 +470,38 @@ fn value_text(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn next_event_splits_mixed_line_endings() {
+        let mut buf = b"data: one\r\n\r\ndata: two\n\n".to_vec();
+        assert_eq!(next_event(&mut buf).as_deref(), Some("one"));
+        assert_eq!(next_event(&mut buf).as_deref(), Some("two"));
+        assert_eq!(next_event(&mut buf), None);
+    }
+
+    #[test]
+    fn next_event_splits_mixed_line_endings_lf_first() {
+        let mut buf = b"data: one\n\ndata: two\r\n\r\n".to_vec();
+        assert_eq!(next_event(&mut buf).as_deref(), Some("one"));
+        assert_eq!(next_event(&mut buf).as_deref(), Some("two"));
+        assert_eq!(next_event(&mut buf), None);
+    }
+
+    #[test]
+    fn next_event_waits_for_a_blank_line() {
+        let mut buf = b"data: one\r\n".to_vec();
+        assert_eq!(next_event(&mut buf), None);
+        buf.extend_from_slice(b"\r\n");
+        assert_eq!(next_event(&mut buf).as_deref(), Some("one"));
+    }
+
+    #[test]
+    fn next_event_splits_a_lf_line_before_a_crlf_blank_line() {
+        let mut buf = b"data: one\n\r\ndata: two\r\n\n".to_vec();
+        assert_eq!(next_event(&mut buf).as_deref(), Some("one"));
+        assert_eq!(next_event(&mut buf).as_deref(), Some("two"));
+        assert_eq!(next_event(&mut buf), None);
+    }
 
     fn accumulate(chunks: &[&str]) -> anyhow::Result<MessageOutput> {
         let mut acc = MessageDeltaOutput::new();
@@ -692,6 +724,53 @@ mod tests {
         assert_eq!(usage.input_tokens, 0);
         assert_eq!(usage.output_tokens, 0);
         assert_eq!(usage.cache_creation_input_tokens, None);
+        assert_eq!(usage.cache_read_input_tokens, None);
+    }
+
+    #[test]
+    fn parse_usage_reads_cached_tokens_from_prompt_tokens_details() {
+        let usage = parse_usage(&serde_json::json!({
+            "prompt_tokens": 1000,
+            "completion_tokens": 10,
+            "prompt_tokens_details": { "cached_tokens": 800 }
+        }));
+        assert_eq!(usage.input_tokens, 1000);
+        assert_eq!(usage.cache_read_input_tokens, Some(800));
+    }
+
+    #[test]
+    fn parse_usage_prefers_the_breakdown_over_the_top_level_count() {
+        let usage = parse_usage(&serde_json::json!({
+            "prompt_tokens": 1000,
+            "completion_tokens": 10,
+            "cached_tokens": 300,
+            "prompt_tokens_details": { "cached_tokens": 800 }
+        }));
+        assert_eq!(usage.cache_read_input_tokens, Some(800));
+    }
+
+    #[test]
+    fn parse_usage_leaves_cache_reads_unset_when_no_count_is_sent() {
+        let usage = parse_usage(&serde_json::json!({
+            "prompt_tokens": 19,
+            "completion_tokens": 13,
+            "prompt_tokens_details": {}
+        }));
+        assert_eq!(usage.cache_read_input_tokens, None);
+    }
+
+    #[test]
+    fn parse_usage_reads_cache_writes_from_prompt_tokens_details() {
+        // The final chunk's usage in the streaming example of Kimi's Chat Completions docs.
+        let usage = parse_usage(&serde_json::json!({
+            "prompt_tokens": 373,
+            "completion_tokens": 93,
+            "total_tokens": 466,
+            "completion_tokens_details": { "reasoning_tokens": 71 },
+            "prompt_tokens_details": { "cache_write_tokens": 256 }
+        }));
+        assert_eq!(usage.input_tokens, 373);
+        assert_eq!(usage.cache_creation_input_tokens, Some(256));
         assert_eq!(usage.cache_read_input_tokens, None);
     }
 
