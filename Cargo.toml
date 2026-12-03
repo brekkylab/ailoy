@@ -61,7 +61,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 virtx = { workspace = true }
 dedent = "0.1.1"
 derive_builder = "0.20.2"
-fancy-regex = "0.19"
+fancy-regex = "0.20"
 futures = "0.3"
 hex = "0.4"
 html-to-markdown-rs = { version = "3.4", features = ["metadata"] }
