@@ -360,8 +360,12 @@ fn parse_usage(usage: &serde_json::Value) -> TokenUsage {
     TokenUsage {
         input_tokens: count("prompt_tokens").unwrap_or(0),
         output_tokens: count("completion_tokens").unwrap_or(0),
-        cache_creation_input_tokens: None,
-        cache_read_input_tokens: count("cached_tokens"),
+        cache_creation_input_tokens: usage["prompt_tokens_details"]["cache_write_tokens"].as_u64(),
+        // The API documents the cache count both in `prompt_tokens_details` and as a flat
+        // `cached_tokens`; the breakdown is the one that sums with the cache-write count.
+        cache_read_input_tokens: usage["prompt_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .or_else(|| count("cached_tokens")),
     }
 }
 
@@ -674,6 +678,53 @@ mod tests {
         assert_eq!(usage.input_tokens, 0);
         assert_eq!(usage.output_tokens, 0);
         assert_eq!(usage.cache_creation_input_tokens, None);
+        assert_eq!(usage.cache_read_input_tokens, None);
+    }
+
+    #[test]
+    fn parse_usage_reads_cached_tokens_from_prompt_tokens_details() {
+        let usage = parse_usage(&serde_json::json!({
+            "prompt_tokens": 1000,
+            "completion_tokens": 10,
+            "prompt_tokens_details": { "cached_tokens": 800 }
+        }));
+        assert_eq!(usage.input_tokens, 1000);
+        assert_eq!(usage.cache_read_input_tokens, Some(800));
+    }
+
+    #[test]
+    fn parse_usage_prefers_the_breakdown_over_the_top_level_count() {
+        let usage = parse_usage(&serde_json::json!({
+            "prompt_tokens": 1000,
+            "completion_tokens": 10,
+            "cached_tokens": 300,
+            "prompt_tokens_details": { "cached_tokens": 800 }
+        }));
+        assert_eq!(usage.cache_read_input_tokens, Some(800));
+    }
+
+    #[test]
+    fn parse_usage_leaves_cache_reads_unset_when_no_count_is_sent() {
+        let usage = parse_usage(&serde_json::json!({
+            "prompt_tokens": 19,
+            "completion_tokens": 13,
+            "prompt_tokens_details": {}
+        }));
+        assert_eq!(usage.cache_read_input_tokens, None);
+    }
+
+    #[test]
+    fn parse_usage_reads_cache_writes_from_prompt_tokens_details() {
+        // The final chunk's usage in the streaming example of Kimi's Chat Completions docs.
+        let usage = parse_usage(&serde_json::json!({
+            "prompt_tokens": 373,
+            "completion_tokens": 93,
+            "total_tokens": 466,
+            "completion_tokens_details": { "reasoning_tokens": 71 },
+            "prompt_tokens_details": { "cache_write_tokens": 256 }
+        }));
+        assert_eq!(usage.input_tokens, 373);
+        assert_eq!(usage.cache_creation_input_tokens, Some(256));
         assert_eq!(usage.cache_read_input_tokens, None);
     }
 
