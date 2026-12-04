@@ -27,7 +27,7 @@ fn ensure_callable(py: Python<'_>, func: &Py<PyAny>) -> PyResult<()> {
 
 /// Stop providing the tool `name`. Answers whether it was provided.
 #[pyfunction]
-fn remove_tool_provider(name: String) -> bool {
+fn remove_tool(name: String) -> bool {
     remove_tool_rs(&name)
 }
 
@@ -117,7 +117,7 @@ fn get_web_search_provider() -> String {
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(set_web_search_provider, m)?)?;
     m.add_function(wrap_pyfunction!(get_web_search_provider, m)?)?;
-    m.add_function(wrap_pyfunction!(remove_tool_provider, m)?)?;
+    m.add_function(wrap_pyfunction!(remove_tool, m)?)?;
     m.add_function(wrap_pyfunction!(register_tool, m)?)?;
     m.add_function(wrap_pyfunction!(register_mcp_stdio, m)?)?;
     m.add_function(wrap_pyfunction!(register_mcp_streamable_http, m)?)?;

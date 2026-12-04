@@ -26,7 +26,7 @@ use crate::{
 
 /// Stop providing the tool `name`. Answers whether it was provided.
 #[napi]
-pub fn remove_tool_provider(#[napi(ts_arg_type = "string")] name: Unknown<'_>) -> Result<bool> {
+pub fn remove_tool(#[napi(ts_arg_type = "string")] name: Unknown<'_>) -> Result<bool> {
     let name = string(name, "name")?;
     Ok(remove_tool_rs(&name))
 }

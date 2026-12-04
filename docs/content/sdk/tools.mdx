@@ -15,7 +15,7 @@ When a call fails, Python raises `ailoy.AiloyError`, Node.js throws an `Error` w
 | --- | --- |
 | [`register_tool`](#register_tool) | Registers a function and returns its description. |
 | [`set_tool_provider`](#set_tool_provider) | Sets or replaces the function behind a tool name. |
-| [`remove_tool_provider`](#remove_tool_provider) | Removes a tool's function. |
+| [`remove_tool`](#remove_tool) | Removes a tool's function. |
 | [`register_mcp_stdio`](#register_mcp_stdio) | Starts a local MCP server and registers its tools. |
 | [`register_mcp_streamable_http`](#register_mcp_streamable_http) | Connects to a remote MCP server and registers its tools. |
 | [`unregister_mcp`](#unregister_mcp) | Removes an MCP server's tools and closes it. |
@@ -262,29 +262,29 @@ set_tool_provider("python_version", tool_func!(async |args: Value, sandbox: &San
 </TabItem>
 </Tabs>
 
-## remove_tool_provider
+## remove_tool
 
-Removes a tool's function. Node.js: `removeToolProvider`.
+Removes a tool's function. Node.js: `removeTool`.
 
 <Tabs syncKey="lang">
 <TabItem label="Python" icon="seti:python">
 
 ```python
-ailoy.remove_tool_provider(name: str) -> bool
+ailoy.remove_tool(name: str) -> bool
 ```
 
 </TabItem>
 <TabItem label="Node.js" icon="seti:javascript">
 
 ```js
-removeToolProvider(name: string): boolean
+removeTool(name: string): boolean
 ```
 
 </TabItem>
 <TabItem label="Rust" icon="seti:rust">
 
 ```rust
-fn remove_tool_provider(name: &str) -> Option<ToolProvider>
+fn remove_tool(name: &str) -> bool
 ```
 
 </TabItem>

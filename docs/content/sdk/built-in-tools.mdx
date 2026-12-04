@@ -133,6 +133,6 @@ The browser tools all start with `browser_`: `browser_navigate`, `browser_snapsh
 Built-in tools are registered by name for the whole process, like your own tools. Change one before you build the agent:
 
 - [`register_tool`](/docs/sdk/tools/#register_tool) or [`set_tool_provider`](/docs/sdk/tools/#set_tool_provider) with a built-in's name replaces its function, for every agent built afterwards.
-- [`remove_tool_provider`](/docs/sdk/tools/#remove_tool_provider) removes it.
+- [`remove_tool`](/docs/sdk/tools/#remove_tool) removes it.
 
 `web_search` on an agent given a non-empty list of engines is the exception: that agent builds its own `web_search`, so a replacement doesn't reach it.
