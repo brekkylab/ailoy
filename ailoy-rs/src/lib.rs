@@ -141,7 +141,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_an_agent_runs_on_this_process_s_provider_and_keeps_its_history() {
-        agent::default_provider().write().unwrap().models.set(
+        model::set_lang_model_provider(
             "facade-parrot",
             |_: &str, _: Option<&str>| -> anyhow::Result<Arc<dyn InferLangModel>> {
                 Ok(Arc::new(Parrot))
@@ -182,7 +182,7 @@ mod tests {
         const IMAGE: &str = "python:3.12-slim";
         let virtx = virtx::Client::spawn_virtx([] as [&str; 0]).await.unwrap();
         agent::set_virtx(virtx.clone());
-        agent::default_provider().write().unwrap().models.set(
+        model::set_lang_model_provider(
             "sandboxed-parrot",
             |_: &str, _: Option<&str>| -> anyhow::Result<Arc<dyn InferLangModel>> {
                 Ok(Arc::new(Parrot))
