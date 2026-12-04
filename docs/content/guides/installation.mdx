@@ -98,7 +98,7 @@ Set the key for your model's provider:
 export ANTHROPIC_API_KEY=...   # or OPENAI_API_KEY, GEMINI_API_KEY
 ```
 
-Then tell Ailoy to use the API for that provider. Run this once, before you build an agent:
+For Claude and GPT, Ailoy runs the model on the key when the provider's CLI isn't logged in. To run on the key even when the CLI is logged in, or for Gemini, tell Ailoy to use the API for that provider. Run this once, before you build an agent:
 
 <Tabs syncKey="lang">
 
