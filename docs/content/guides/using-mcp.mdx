@@ -14,7 +14,7 @@ Each tool is registered as `<prefix>__<name>`, so tools from different servers d
 
 ## Connect a local (stdio) server
 
-`register_mcp_stdio` (`registerMcpStdio` in Node.js, `MCPTransport::Stdio` in Rust) starts the server as a process on your machine and talks to it over stdin and stdout. This example runs [`mcp-server-fetch`](https://github.com/modelcontextprotocol/servers/tree/main/src/fetch) with `uvx`:
+`register_mcp_stdio` (`registerMcpStdio` in Node.js, `register_mcp` with `MCPTransport::Stdio` in Rust) starts the server as a process on your machine and talks to it over stdin and stdout. This example runs [`mcp-server-fetch`](https://github.com/modelcontextprotocol/servers/tree/main/src/fetch) with `uvx`:
 
 <Tabs syncKey="lang">
 
@@ -75,9 +75,9 @@ main()
 ```rust
 use ailoy::{
     Agent,
-    agent::{AgentSpec, default_provider},
+    agent::AgentSpec,
     message::{Message, Part, Role},
-    tool::{MCPServer, MCPTransport},
+    tool::{MCPTransport, register_mcp},
 };
 use futures::StreamExt as _;
 
@@ -87,8 +87,7 @@ async fn main() -> anyhow::Result<()> {
         command: "uvx".into(),
         args: vec!["mcp-server-fetch".into()],
     };
-    let server = MCPServer::connect("fetch", transport).await?;
-    let tools = default_provider().write().unwrap().tools.set(server);
+    let tools = register_mcp("fetch", transport).await?;
 
     let spec = AgentSpec::new("anthropic/claude-haiku-5-5").tools(tools);
     let agent = Agent::from_spec(spec, Vec::new()).await?;
@@ -146,17 +145,13 @@ const tools = await registerMcpStreamableHttp('deepwiki', 'https://mcp.deepwiki.
 <TabItem label="Rust" icon="seti:rust">
 
 ```rust
-use ailoy::{
-    agent::default_provider,
-    tool::{MCPServer, MCPTransport},
-};
+use ailoy::tool::{MCPTransport, register_mcp};
 
 let transport = MCPTransport::StreamableHTTP {
     url: "https://mcp.deepwiki.com/mcp".into(),
     headers: Default::default(),
 };
-let server = MCPServer::connect("deepwiki", transport).await?;
-let tools = default_provider().write().unwrap().tools.set(server);
+let tools = register_mcp("deepwiki", transport).await?;
 ```
 
 
@@ -167,7 +162,7 @@ List `tools` in the agent's spec as above. A server that asks for credentials is
 
 ## Disconnect a server
 
-`unregister_mcp` (`unregisterMcp` in Node.js) removes a server's tools by their prefix and closes the connection to the server. In Rust, `remove_by_prefix` on the provider's `tools` does the same, with the prefix as `MCPServer::name_prefix` spells it; the connection closes once none of the server's tools is left.
+`unregister_mcp` (`unregisterMcp` in Node.js) removes a server's tools by their prefix and closes the connection to the server.
 
 <Tabs syncKey="lang">
 
@@ -194,9 +189,9 @@ unregisterMcp('fetch')
 <TabItem label="Rust" icon="seti:rust">
 
 ```rust
-use ailoy::{agent::default_provider, tool::MCPServer};
+use ailoy::tool::unregister_mcp;
 
-default_provider().write().unwrap().tools.remove_by_prefix(&MCPServer::name_prefix("fetch"));
+unregister_mcp("fetch");
 ```
 
 
@@ -207,7 +202,7 @@ default_provider().write().unwrap().tools.remove_by_prefix(&MCPServer::name_pref
 
 | Error | Cause and fix |
 | --- | --- |
-| `No such file or directory (os error 2)` or `program not found` from `register_mcp_stdio` or `MCPServer::connect` | The command, such as `uvx`, isn't installed or isn't on your program's `PATH`. Install it (`uvx` comes with [uv](https://docs.astral.sh/uv/)), or pass its full path. |
+| `No such file or directory (os error 2)` or `program not found` from `register_mcp_stdio` (`register_mcp` in Rust) | The command, such as `uvx`, isn't installed or isn't on your program's `PATH`. Install it (`uvx` comes with [uv](https://docs.astral.sh/uv/)), or pass its full path. |
 | `connection closed: initialize response` | The server started and exited before it answered. Its error output isn't shown, so run the same command in a terminal to see why. |
 | A tool's name differs from the server's name for it | Tools are named `<prefix>__<name>`, and any character other than letters, digits, `_` and `-` becomes `_`. For example, prefix `my.server` and tool `odd/name` give `my_server__odd_name`. Names over 64 characters log a warning, because some model APIs reject them. |
 

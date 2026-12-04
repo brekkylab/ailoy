@@ -105,7 +105,7 @@ let agent = Agent::from_spec(spec, Vec::new()).await?;
 To turn a function into a tool:
 
 1. **Describe it.** Write a tool description with the name the model calls it by, what it does, and a JSON schema for its arguments.
-2. **Register it.** Register the description together with the function. In Python and Node.js, `register_tool` answers the tool's name. In Rust, build the description with `ToolDescBuilder` and register it with the function as a pair on the `tools` of `default_provider()`, which answers the names of what it provides.
+2. **Register it.** Register the description together with the function. In Python and Node.js, `register_tool` answers the tool's name. In Rust, build the description with `ToolDescBuilder` and register it with the function as a pair through `register_tools`, which answers the names to give `tools(...)`.
 3. **Give it to the agent** by listing the name in the spec's `tools` (`tools(names)` in Rust).
 
 This example gives the agent an `order_status` tool that looks up an order by its id:
@@ -202,11 +202,11 @@ main()
 ```rust
 use ailoy::{
     Agent,
-    agent::{AgentSpec, default_provider},
+    agent::AgentSpec,
     datatype::Value,
     message::{Message, Part, Role},
     to_value, tool_func,
-    tool::ToolDescBuilder,
+    tool::{ToolDescBuilder, register_tools},
 };
 use futures::StreamExt as _;
 
@@ -227,7 +227,7 @@ async fn main() -> anyhow::Result<()> {
             None => Err("no order_id".to_owned()),
         }
     });
-    let names = default_provider().write().unwrap().tools.set((desc, func));
+    let names = register_tools((desc, func));
 
     let spec = AgentSpec::new("anthropic/claude-haiku-5-5").tools(names);
     let agent = Agent::from_spec(spec, Vec::new()).await?;
@@ -270,7 +270,7 @@ A Python or Node.js function runs in your program, not in the sandbox. To run a 
 
 ### Replace or remove a tool
 
-Tools are registered by name for the whole process, the built-in ones included. An agent makes the tools its spec names as each turn starts, so registering a name again, `shell` among them, replaces its description and function for every turn after that, an existing agent's included. `remove_tool_provider` (`removeToolProvider` in Node.js, `tools.remove(name)` on `default_provider()` in Rust) takes a name out.
+Tools are registered by name for the whole process, the built-in ones included. An agent makes the tools its spec names as each turn starts, so registering a name again, `shell` among them, replaces its description and function for every turn after that, an existing agent's included. `remove_tool_provider` (`removeToolProvider` in Node.js, `remove_tool` in Rust) takes a name out.
 
 ## How long tool results are handled
 

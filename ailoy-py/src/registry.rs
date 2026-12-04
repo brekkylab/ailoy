@@ -6,13 +6,11 @@
 
 use std::collections::BTreeMap;
 
-use ailoy::{
-    agent::default_provider,
-    tool::{
-        MCPServer, MCPTransport, ToolDesc, WebSearchProvider,
-        get_web_search_provider as get_web_search_provider_rs,
-        set_web_search_provider as set_web_search_provider_rs,
-    },
+use ailoy::tool::{
+    MCPTransport, ToolDesc, WebSearchProvider,
+    get_web_search_provider as get_web_search_provider_rs, register_mcp, register_tools,
+    remove_tool as remove_tool_rs, set_web_search_provider as set_web_search_provider_rs,
+    unregister_mcp as unregister_mcp_rs,
 };
 use pyo3::{exceptions::PyValueError, prelude::*};
 use pyo3_async_runtimes::tokio::{future_into_py, get_current_locals};
@@ -30,7 +28,7 @@ fn ensure_callable(py: Python<'_>, func: &Py<PyAny>) -> PyResult<()> {
 /// Stop providing the tool `name`. Answers whether it was provided.
 #[pyfunction]
 fn remove_tool_provider(name: String) -> bool {
-    default_provider().write().unwrap().tools.remove(&name)
+    remove_tool_rs(&name)
 }
 
 /// Provide the tool `desc` describes by calling `func`, in place of one of its name, and answer
@@ -44,11 +42,7 @@ fn register_tool(desc: Bound<'_, PyAny>, func: Py<PyAny>) -> PyResult<String> {
     let locals = get_current_locals(desc.py()).ok();
     let parsed: ToolDesc = from_py(&desc, "a tool description")?;
     let name = parsed.name.clone();
-    default_provider()
-        .write()
-        .unwrap()
-        .tools
-        .set((parsed, tool_func(func, locals)));
+    register_tools((parsed, tool_func(func, locals)));
     Ok(name)
 }
 
@@ -68,14 +62,9 @@ fn register_mcp_stdio(
 ) -> PyResult<Bound<'_, PyAny>> {
     future_into_py(py, async move {
         let transport = MCPTransport::Stdio { command, args };
-        let server = MCPServer::connect(&prefix, transport)
+        register_mcp(&prefix, transport)
             .await
-            .map_err(error::anyhow)?;
-        let mut provider = default_provider().write().unwrap();
-        provider
-            .tools
-            .remove_by_prefix(&MCPServer::name_prefix(&prefix));
-        Ok(provider.tools.set(server))
+            .map_err(error::anyhow)
     })
 }
 
@@ -93,14 +82,9 @@ fn register_mcp_streamable_http(
     future_into_py(py, async move {
         let headers = headers.unwrap_or_default();
         let transport = MCPTransport::StreamableHTTP { url, headers };
-        let server = MCPServer::connect(&prefix, transport)
+        register_mcp(&prefix, transport)
             .await
-            .map_err(error::anyhow)?;
-        let mut provider = default_provider().write().unwrap();
-        provider
-            .tools
-            .remove_by_prefix(&MCPServer::name_prefix(&prefix));
-        Ok(provider.tools.set(server))
+            .map_err(error::anyhow)
     })
 }
 
@@ -110,12 +94,7 @@ fn register_mcp_streamable_http(
 fn unregister_mcp(prefix: String) -> usize {
     // Off the runtime is fine for the provider, but ending the session cancels a task on it.
     let _entered = pyo3_async_runtimes::tokio::get_runtime().enter();
-    let name_prefix = MCPServer::name_prefix(&prefix);
-    default_provider()
-        .write()
-        .unwrap()
-        .tools
-        .remove_by_prefix(&name_prefix)
+    unregister_mcp_rs(&prefix)
 }
 
 /// Search with `provider` — `"web"`, `"brave"`, `"tavily"`, `"exa"` or `"naver"` — in every
