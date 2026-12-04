@@ -62,3 +62,12 @@ pub fn default_provider() -> &'static Arc<RwLock<AgentProvider>> {
         LazyLock::new(|| Arc::new(RwLock::new(builtin_provider())));
     &PROVIDER
 }
+
+/// Make each sandbox of the [`default_provider`]'s agents with `client` from now on; with `None`,
+/// make none, and an agent whose spec uses a sandbox is refused.
+pub fn set_virtx(client: impl Into<Option<virtx::Client>>) {
+    let provider = default_provider();
+    let before = std::mem::replace(&mut provider.write().unwrap().virtx, client.into());
+    // Let go of the one before off this thread: a last hold waits there for its session to end.
+    std::thread::spawn(move || drop(before));
+}

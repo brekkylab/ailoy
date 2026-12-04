@@ -181,16 +181,13 @@ mod tests {
     async fn test_an_agent_s_sandbox_is_made_for_it_and_goes_with_it() {
         const IMAGE: &str = "python:3.12-slim";
         let virtx = virtx::Client::spawn_virtx([] as [&str; 0]).await.unwrap();
-        {
-            let mut provider = agent::default_provider().write().unwrap();
-            provider.virtx = Some(virtx.clone());
-            provider.models.set(
-                "sandboxed-parrot",
-                |_: &str, _: Option<&str>| -> anyhow::Result<Arc<dyn InferLangModel>> {
-                    Ok(Arc::new(Parrot))
-                },
-            );
-        }
+        agent::set_virtx(virtx.clone());
+        agent::default_provider().write().unwrap().models.set(
+            "sandboxed-parrot",
+            |_: &str, _: Option<&str>| -> anyhow::Result<Arc<dyn InferLangModel>> {
+                Ok(Arc::new(Parrot))
+            },
+        );
 
         let mut made = SandboxSpec::new(virtx::Recipe::new(IMAGE));
         made.memory_mib = Some(1024);

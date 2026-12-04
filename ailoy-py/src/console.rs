@@ -7,7 +7,6 @@
 
 use std::{ffi::c_void, mem::ManuallyDrop};
 
-use ailoy::agent::default_provider;
 use pyo3::{exceptions::PyTypeError, prelude::*};
 
 use crate::error;
@@ -41,9 +40,7 @@ fn client(client: &Bound<'_, PyAny>) -> PyResult<virtx::Client> {
 #[pyo3(signature = (client))]
 fn set_virtx(client: Option<Bound<'_, PyAny>>) -> PyResult<()> {
     let client = client.map(|given| self::client(&given)).transpose()?;
-    let before = std::mem::replace(&mut default_provider().write().unwrap().virtx, client);
-    // Let go of the one before off this thread: a last hold waits there for its session to end.
-    std::thread::spawn(move || drop(before));
+    ailoy::agent::set_virtx(client);
     Ok(())
 }
 

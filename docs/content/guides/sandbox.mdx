@@ -15,7 +15,7 @@ This page covers what an agent needs from a sandbox. [virtx's docs](https://virt
 
 ## Making an agent's sandbox
 
-`set_virtx(client)` (`setVirtx` in Node.js; the default provider's `virtx` in Rust) gives Ailoy the virtx client it makes sandboxes with. A spec with a `sandbox` then works in a sandbox made as it says, and gets a shell and file tools that run there; [Tools](/docs/guides/tools/#a-shell-and-files) lists them. The spec carries the image's recipe, so it makes the same sandbox on any server. Here the agent's sandbox is made of an image with matplotlib, and the agent's chart is read out of the sandbox before the agent closes:
+`set_virtx(client)` (`setVirtx` in Node.js) gives Ailoy the virtx client it makes sandboxes with. A spec with a `sandbox` then works in a sandbox made as it says, and gets a shell and file tools that run there; [Tools](/docs/guides/tools/#a-shell-and-files) lists them. The spec carries the image's recipe, so it makes the same sandbox on any server. Here the agent's sandbox is made of an image with matplotlib, and the agent's chart is read out of the sandbox before the agent closes:
 
 <Tabs syncKey="lang">
 
@@ -104,7 +104,7 @@ main()
 ```rust
 use ailoy::{
     Agent,
-    agent::{AgentSpec, SandboxSpec, default_provider},
+    agent::{AgentSpec, SandboxSpec, set_virtx},
     message::{Message, Part, Role},
 };
 use futures::StreamExt as _;
@@ -113,7 +113,7 @@ use virtx::{Client, Files as _, Recipe};
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let client = Client::spawn_virtx([] as [&str; 0]).await?;
-    default_provider().write().unwrap().virtx = Some(client.clone());
+    set_virtx(client.clone());
 
     // Built the first time a sandbox needs it, and kept on the server for the next.
     let recipe = Recipe::new("python:3.12-slim-trixie").step("pip install --no-cache-dir matplotlib");
