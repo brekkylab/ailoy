@@ -98,7 +98,7 @@ let agent = Agent::from_spec(spec, Vec::new()).await?;
 
 ## Your own functions
 
-A function of your program becomes a tool once it is registered with a **tool description**: the name the model calls it by, what it does, and a JSON schema for its arguments. Registering answers the tool's name, which the spec lists in `tools`. In Rust you build the description with `ToolDescBuilder` and register it with the function as a pair on the `tools` of `default_provider()`, which answers the names to give `tools(...)`.
+A function of your program becomes a tool once it is registered with a **tool description**: the name the model calls it by, what it does, and a JSON schema for its arguments. Registering answers the tool's name, which the spec lists in `tools`. In Rust you build the description with `ToolDescBuilder` and register it with the function as a pair through `register_tools`, which answers the names to give `tools(...)`.
 
 This gives the agent `order_status`, which looks an order up by its id:
 
@@ -196,11 +196,11 @@ main()
 ```rust
 use ailoy::{
     Agent,
-    agent::{AgentSpec, default_provider},
+    agent::AgentSpec,
     datatype::Value,
     message::{Message, Part, Role},
     to_value, tool_func,
-    tool::ToolDescBuilder,
+    tool::{ToolDescBuilder, register_tools},
 };
 use futures::StreamExt as _;
 
@@ -221,7 +221,7 @@ async fn main() -> anyhow::Result<()> {
             None => Value::string("error: no order_id"),
         }
     });
-    let names = default_provider().write().unwrap().tools.set((desc, func));
+    let names = register_tools((desc, func));
 
     let spec = AgentSpec::new("anthropic/claude-haiku-5-5").tools(names);
     let agent = Agent::from_spec(spec, Vec::new()).await?;
@@ -249,7 +249,7 @@ How the function is called:
 
 - **Python**: the arguments come as keyword arguments, named as in the schema, and the function may be `async`.
 - **Node.js**: they come as one object, and the function may return a promise.
-- **Rust** registers a description and a `ToolFunc` as a pair with `tools.set(...)` on `default_provider()`, which answers the names of what it provides. `tool_func!` builds one from a closure that takes the arguments as a `Value`; with `async` before the closure, its body can `.await`.
+- **Rust** registers a description and a `ToolFunc` as a pair. `tool_func!` builds one from a closure that takes the arguments as a `Value`; with `async` before the closure, its body can `.await`.
 
 The function returns what a message can hold: null, a boolean, a number, a string, or a list or object of those. In Python and Node.js an exception, or a rejected promise, does not end the run: the model gets it as the result, such as `error: KeyError: 'no order B-9'` from the Python function above, and can try something else.
 
@@ -257,7 +257,7 @@ Tool calls the model makes in one step run at the same time, the seven built-in 
 
 A Python or Node.js function runs in your program, not in the sandbox. To run a command or read a file there, it gets the agent's sandbox from your virtx client by its id, `await client.get_sandbox(agent.sandbox_id)` (`client.getSandbox(agent.sandboxId)`), and calls it, such as `sandbox.exec(...)` or `sandbox.read_file(...)`. In Rust, a closure that also takes `sandbox: &Sandbox` gets the agent's sandbox, as the built-in tools do, and `ailoy::tool::{exec, read, write}` run a command and read and write a file in it.
 
-Tools are registered by name for the whole process, the built-in ones included. An agent makes the tools its spec names as each turn starts, so registering a name again, `shell` among them, replaces its description and function for every turn after that, an existing agent's included. `remove_tool_provider` (`removeToolProvider` in Node.js, `tools.remove(name)` on `default_provider()` in Rust) takes a name out.
+Tools are registered by name for the whole process, the built-in ones included. An agent makes the tools its spec names as each turn starts, so registering a name again, `shell` among them, replaces its description and function for every turn after that, an existing agent's included. `remove_tool_provider` (`removeToolProvider` in Node.js, `remove_tool` in Rust) takes a name out.
 
 ## How much of a result the model reads
 

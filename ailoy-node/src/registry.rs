@@ -6,13 +6,11 @@
 
 use std::collections::HashMap;
 
-use ailoy::{
-    agent::default_provider,
-    tool::{
-        MCPServer, MCPTransport, ToolDesc, WebSearchProvider,
-        get_web_search_provider as get_web_search_provider_rs,
-        set_web_search_provider as set_web_search_provider_rs,
-    },
+use ailoy::tool::{
+    MCPTransport, ToolDesc, WebSearchProvider,
+    get_web_search_provider as get_web_search_provider_rs, register_mcp, register_tools,
+    remove_tool as remove_tool_rs, set_web_search_provider as set_web_search_provider_rs,
+    unregister_mcp as unregister_mcp_rs,
 };
 use napi::{
     Env,
@@ -29,7 +27,7 @@ use crate::{
 /// Stop providing the tool `name`. Answers whether it was provided.
 #[napi]
 pub fn remove_tool_provider(name: String) -> bool {
-    default_provider().write().unwrap().tools.remove(&name)
+    remove_tool_rs(&name)
 }
 
 /// Provide the tool `desc` describes by calling `func`, in place of one of its name, and answer
@@ -44,11 +42,7 @@ pub fn register_tool(
 ) -> Result<String> {
     let parsed: ToolDesc = from_js(env, desc, "a tool description")?;
     let name = parsed.name.clone();
-    default_provider()
-        .write()
-        .unwrap()
-        .tools
-        .set((parsed, tool_func(func)));
+    register_tools((parsed, tool_func(func)));
     Ok(name)
 }
 
@@ -67,14 +61,9 @@ pub fn register_mcp_stdio<'env>(
     let args = args.unwrap_or_default();
     promise(env, async move {
         let transport = MCPTransport::Stdio { command, args };
-        let server = MCPServer::connect(&prefix, transport)
+        register_mcp(&prefix, transport)
             .await
-            .map_err(error::anyhow)?;
-        let mut provider = default_provider().write().unwrap();
-        provider
-            .tools
-            .remove_by_prefix(&MCPServer::name_prefix(&prefix));
-        Ok(provider.tools.set(server))
+            .map_err(error::anyhow)
     })
 }
 
@@ -91,14 +80,9 @@ pub fn register_mcp_streamable_http<'env>(
     promise(env, async move {
         let headers = headers.unwrap_or_default().into_iter().collect();
         let transport = MCPTransport::StreamableHTTP { url, headers };
-        let server = MCPServer::connect(&prefix, transport)
+        register_mcp(&prefix, transport)
             .await
-            .map_err(error::anyhow)?;
-        let mut provider = default_provider().write().unwrap();
-        provider
-            .tools
-            .remove_by_prefix(&MCPServer::name_prefix(&prefix));
-        Ok(provider.tools.set(server))
+            .map_err(error::anyhow)
     })
 }
 
@@ -107,14 +91,7 @@ pub fn register_mcp_streamable_http<'env>(
 #[napi]
 pub fn unregister_mcp(prefix: String) -> u32 {
     // Off the runtime is fine for the provider, but ending the session cancels a task on it.
-    let name_prefix = MCPServer::name_prefix(&prefix);
-    within_runtime_if_available(|| {
-        default_provider()
-            .write()
-            .unwrap()
-            .tools
-            .remove_by_prefix(&name_prefix)
-    }) as u32
+    within_runtime_if_available(|| unregister_mcp_rs(&prefix)) as u32
 }
 
 /// Search with `provider` — `'web'`, `'brave'`, `'tavily'`, `'exa'` or `'naver'` — in every
