@@ -8,8 +8,8 @@
     "start": "node main.mjs"
   },
   "dependencies": {
-    "@brekkylab/ailoy": "file:../../../bindings/node",
-    "@brekkylab/virtx": "^0.2.0"
+    "@brekkylab/ailoy": "file:../../../ailoy-node",
+    "@brekkylab/virtx": "file:../../../../virtx/virtx-node"
   },
   "engines": {
     "node": ">= 22"

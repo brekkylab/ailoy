@@ -1,0 +1,1291 @@
+//! The two HTTP APIs that serve [`Projects`]: [`admin_router`] to `ailoy_core::Client`, and
+//! [`router`] to `ailoy_core::AppClient`. Each request reaches the [`Project`] its
+//! `ailoy-project` header names, the default project without one, and its handler asks that
+//! project; what is here is the protocol's: the paths, the args read, and how a refusal is
+//! answered.
+
+use std::{convert::Infallible, sync::Arc};
+
+use ailoy_core::{
+    agent::{
+        AgentListOutputItem, AgentPutArgs, AgentState, AppSessionCreateArgs, DEFAULT_PROJECT,
+        PROJECT_HEADER, Refusal, SessionCreateArgs, SessionListOutputItem,
+    },
+    message::Message,
+    model::{MODEL_KEY_HEADER, ModelKeyPutArgs, ModelListOutputItem},
+    project::{
+        AppAuth, ProjectCreateArgs, ProjectListOutputItem, ProjectMemberListOutputItem,
+        ProjectMemberSetArgs, Role,
+    },
+    tool::{MCPServerListOutputItem, MCPServerPutArgs, ToolDesc},
+};
+use axum::{
+    Json, Router,
+    body::{Body, Bytes},
+    extract::{FromRequestParts, Path, State},
+    http::{HeaderMap, StatusCode, header, request::Parts},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use futures::StreamExt as _;
+use serde_json::json;
+
+use crate::{
+    membership::Caller,
+    project::{Error, Project, Projects},
+};
+
+/// What `projects` serve to an app, `ailoy_core::AppClient`: a session started of an agent a
+/// project keeps, as the user its sign-in names by the bearer token sent, with the sandbox its
+/// spec names; and the user's own sessions alone reached. Its paths are none of
+/// [`admin_router`]'s, so one server may serve both merged, or each to its own listener.
+pub fn router(projects: Arc<Projects>) -> Router {
+    Router::new()
+        .route("/sessions/", post(create_app_session))
+        .route(
+            "/sessions/{id}",
+            get(get_app_session)
+                .post(run_app)
+                .delete(remove_app_session),
+        )
+        .with_state(projects)
+}
+
+/// What `projects` serve to the code that manages them, `ailoy_core::Client`, as each request's
+/// [`Caller`] may: the projects and their members, and in a project the tools and
+/// models a project is provided, the keys its models are called with, the MCP servers it is given the tools of, the agents it keeps, and their sessions, each with the sandbox
+/// made for it on the project's virtx.
+pub fn admin_router(projects: Arc<Projects>) -> Router {
+    Router::new()
+        .route("/projects/", get(list_projects).post(create_project))
+        .route("/projects/{name}", axum::routing::delete(remove_project))
+        .route(
+            "/projects/{name}/app-auth",
+            get(get_app_auth).put(set_app_auth).delete(remove_app_auth),
+        )
+        .route("/projects/{name}/members/", get(list_members))
+        .route(
+            "/projects/{name}/members/{user}",
+            axum::routing::put(set_member).delete(remove_member),
+        )
+        .route("/tools", get(list_tools))
+        .route("/models", get(list_models))
+        .route(
+            "/models/{org}/key",
+            axum::routing::put(put_model_key).delete(remove_model_key),
+        )
+        .route("/mcp-servers/", get(list_mcp_servers))
+        .route(
+            "/mcp-servers/{name}",
+            axum::routing::put(put_mcp_server).delete(remove_mcp_server),
+        )
+        .route("/agents/", get(list_agents))
+        .route(
+            "/agents/{name}",
+            get(get_agent).put(put_agent).delete(remove_agent),
+        )
+        .route(
+            "/agents/{name}/sessions/",
+            post(create_session).get(list_sessions),
+        )
+        .route(
+            "/agents/{name}/sessions/{id}",
+            get(get_session).post(run).delete(remove_session),
+        )
+        .with_state(projects)
+}
+
+/// A request not done as asked, as the protocol answers it: its status, and
+/// `{"error": {"code", "message"}}`.
+pub struct Refused(Box<Response>);
+
+impl Refused {
+    fn new(status: StatusCode, code: &str, message: String) -> Self {
+        let body = json!({"error": {"code": code, "message": message}});
+        Refused(Box::new((status, Json(body)).into_response()))
+    }
+
+    /// The args `body` holds.
+    fn args<T: serde::de::DeserializeOwned>(body: &Bytes) -> Result<T, Refused> {
+        http_over_x::from_body(body)
+            .map_err(|why| Refused::new(StatusCode::BAD_REQUEST, "invalid_args", why))
+    }
+}
+
+impl IntoResponse for Refused {
+    fn into_response(self) -> Response {
+        *self.0
+    }
+}
+
+impl From<Error> for Refused {
+    fn from(error: Error) -> Self {
+        let message = error.to_string();
+        let (status, code) = match &error {
+            Error::Refused(Refusal::NoAgent(_) | Refusal::NoSession(_)) => {
+                (StatusCode::NOT_FOUND, "not_found")
+            }
+            Error::Refused(Refusal::NoTool(_)) => {
+                (StatusCode::UNPROCESSABLE_ENTITY, "unknown_tool")
+            }
+            Error::Refused(Refusal::NoModel(_)) => {
+                (StatusCode::UNPROCESSABLE_ENTITY, "unknown_model")
+            }
+            Error::Refused(Refusal::NoClientKey(_)) => {
+                (StatusCode::UNPROCESSABLE_ENTITY, "no_client_key")
+            }
+            Error::Refused(Refusal::Busy(_)) => (StatusCode::CONFLICT, "busy"),
+            Error::Refused(Refusal::NoUser) | Error::Unusable(_) => {
+                (StatusCode::UNPROCESSABLE_ENTITY, "unusable")
+            }
+            Error::Unauthorized(_) => (StatusCode::UNAUTHORIZED, "unauthorized"),
+            Error::InvalidArgs(_) => (StatusCode::BAD_REQUEST, "invalid_args"),
+            Error::Forbidden(_) => (StatusCode::FORBIDDEN, "forbidden"),
+            Error::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
+            Error::NoOwner(_) => (StatusCode::CONFLICT, "no_owner"),
+            Error::MCP(_) => (StatusCode::BAD_GATEWAY, "mcp"),
+            Error::SignIn(_) => (StatusCode::SERVICE_UNAVAILABLE, "sign_in"),
+            Error::NoModelKey => (StatusCode::BAD_REQUEST, "no_model_key"),
+            Error::Store(_) => (StatusCode::INTERNAL_SERVER_ERROR, "store"),
+            // virtx's own status and code where it refused, `502` where it failed otherwise.
+            Error::Virtx(e) => {
+                let status = e
+                    .status()
+                    .and_then(|status| StatusCode::from_u16(status).ok());
+                let status = status.unwrap_or(StatusCode::BAD_GATEWAY);
+                return Refused::new(status, e.code().unwrap_or("virtx"), message);
+            }
+        };
+        Refused::new(status, code, message)
+    }
+}
+
+impl From<Refusal> for Refused {
+    fn from(refusal: Refusal) -> Self {
+        Error::from(refusal).into()
+    }
+}
+
+/// Who a request is from, as the server's admin listener told it: the admin, for a request
+/// with none told, as one served in this process.
+impl<S: Send + Sync> FromRequestParts<S> for Caller {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Caller, Infallible> {
+        Ok(parts
+            .extensions
+            .get::<Caller>()
+            .cloned()
+            .unwrap_or(Caller::Admin))
+    }
+}
+
+/// The project a request's `ailoy-project` header names, the default project without one, as
+/// its [`Caller`], where one is told, may reach it as a member; an app's request, whose user its
+/// handler asks the project's sign-in of, reaches any here. `400` for a header no name is read
+/// from, `403` for a project not here, or not the caller's.
+impl FromRequestParts<Arc<Projects>> for Project {
+    type Rejection = Refused;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        projects: &Arc<Projects>,
+    ) -> Result<Project, Refused> {
+        let name = match parts.headers.get(PROJECT_HEADER) {
+            Some(name) => name.to_str().map_err(|_| {
+                let why = format!("the {PROJECT_HEADER} header is not a project's name");
+                Refused::new(StatusCode::BAD_REQUEST, "invalid_args", why)
+            })?,
+            None => DEFAULT_PROJECT,
+        };
+        if let Some(caller) = parts.extensions.get::<Caller>() {
+            return Ok(projects.get(caller, name, Role::Member).await?);
+        }
+        let project = projects.reach(name).await.map_err(Error::Store)?;
+        project.ok_or_else(|| Error::Forbidden(format!("no project here is {name:?}")).into())
+    }
+}
+
+async fn list_projects(
+    State(projects): State<Arc<Projects>>,
+    caller: Caller,
+) -> Result<Json<Vec<ProjectListOutputItem>>, Refused> {
+    Ok(Json(projects.list(&caller).await?))
+}
+
+async fn create_project(
+    State(projects): State<Arc<Projects>>,
+    caller: Caller,
+    body: Bytes,
+) -> Result<Response, Refused> {
+    let args: ProjectCreateArgs = Refused::args(&body)?;
+    let made = projects.create(&caller, &args.name).await?;
+    Ok((StatusCode::CREATED, Json(made)).into_response())
+}
+
+async fn remove_project(
+    State(projects): State<Arc<Projects>>,
+    caller: Caller,
+    Path(name): Path<String>,
+) -> Result<StatusCode, Refused> {
+    projects.remove(&caller, &name).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_app_auth(
+    State(projects): State<Arc<Projects>>,
+    caller: Caller,
+    Path(name): Path<String>,
+) -> Result<Json<Option<AppAuth>>, Refused> {
+    Ok(Json(projects.app_auth(&caller, &name).await?))
+}
+
+async fn set_app_auth(
+    State(projects): State<Arc<Projects>>,
+    caller: Caller,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> Result<Json<AppAuth>, Refused> {
+    let args: AppAuth = Refused::args(&body)?;
+    projects
+        .set_app_auth(&caller, &name, Some(args.clone()))
+        .await?;
+    Ok(Json(args))
+}
+
+async fn remove_app_auth(
+    State(projects): State<Arc<Projects>>,
+    caller: Caller,
+    Path(name): Path<String>,
+) -> Result<StatusCode, Refused> {
+    projects.set_app_auth(&caller, &name, None).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_members(
+    State(projects): State<Arc<Projects>>,
+    caller: Caller,
+    Path(name): Path<String>,
+) -> Result<Json<Vec<ProjectMemberListOutputItem>>, Refused> {
+    Ok(Json(projects.members(&caller, &name).await?))
+}
+
+async fn set_member(
+    State(projects): State<Arc<Projects>>,
+    caller: Caller,
+    Path((name, user)): Path<(String, String)>,
+    body: Bytes,
+) -> Result<Json<ProjectMemberListOutputItem>, Refused> {
+    let args: ProjectMemberSetArgs = Refused::args(&body)?;
+    projects
+        .set_member(&caller, &name, &user, Some(args.role))
+        .await?;
+    Ok(Json(ProjectMemberListOutputItem {
+        user,
+        role: args.role,
+    }))
+}
+
+async fn remove_member(
+    State(projects): State<Arc<Projects>>,
+    caller: Caller,
+    Path((name, user)): Path<(String, String)>,
+) -> Result<StatusCode, Refused> {
+    projects.set_member(&caller, &name, &user, None).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_models(project: Project) -> Json<Vec<ModelListOutputItem>> {
+    Json(project.list_models())
+}
+
+async fn put_model_key(
+    project: Project,
+    Path(org): Path<String>,
+    body: Bytes,
+) -> Result<Json<ModelListOutputItem>, Refused> {
+    let args: ModelKeyPutArgs = Refused::args(&body)?;
+    Ok(Json(project.put_model_key(&org, &args.key).await?))
+}
+
+async fn remove_model_key(
+    project: Project,
+    Path(org): Path<String>,
+) -> Result<StatusCode, Refused> {
+    project.remove_model_key(&org).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_tools(project: Project) -> Json<Vec<ToolDesc>> {
+    Json(project.list_tools())
+}
+
+async fn list_mcp_servers(project: Project) -> Result<Json<Vec<MCPServerListOutputItem>>, Refused> {
+    Ok(Json(project.list_mcp_servers().await?))
+}
+
+async fn put_mcp_server(
+    project: Project,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> Result<Json<MCPServerListOutputItem>, Refused> {
+    let args: MCPServerPutArgs = Refused::args(&body)?;
+    Ok(Json(project.put_mcp_server(&name, &args).await?))
+}
+
+async fn remove_mcp_server(
+    project: Project,
+    Path(name): Path<String>,
+) -> Result<StatusCode, Refused> {
+    project.remove_mcp_server(&name).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_agents(project: Project) -> Result<Json<Vec<AgentListOutputItem>>, Refused> {
+    Ok(Json(project.list_agents().await?))
+}
+
+async fn put_agent(
+    project: Project,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> Result<Json<AgentListOutputItem>, Refused> {
+    let args: AgentPutArgs = Refused::args(&body)?;
+    project.put_agent(&name, &args).await?;
+    Ok(Json(AgentListOutputItem::new(name, args)))
+}
+
+async fn get_agent(
+    project: Project,
+    Path(name): Path<String>,
+) -> Result<Json<AgentListOutputItem>, Refused> {
+    let args = project.get_agent(&name).await?;
+    Ok(Json(AgentListOutputItem::new(name, args)))
+}
+
+async fn remove_agent(project: Project, Path(name): Path<String>) -> Result<StatusCode, Refused> {
+    project.remove_agent(&name).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn create_session(
+    project: Project,
+    Path(agent): Path<String>,
+    body: Bytes,
+) -> Result<Response, Refused> {
+    let args: SessionCreateArgs = Refused::args(&body)?;
+    let state = project
+        .create_session(&agent, args.history, args.user)
+        .await?;
+    Ok((StatusCode::CREATED, Json(state)).into_response())
+}
+
+async fn list_sessions(
+    project: Project,
+    Path(agent): Path<String>,
+) -> Result<Json<Vec<SessionListOutputItem>>, Refused> {
+    Ok(Json(project.list_sessions(&agent).await?))
+}
+
+async fn get_session(
+    project: Project,
+    Path((agent, id)): Path<(String, String)>,
+) -> Result<Json<AgentState>, Refused> {
+    Ok(Json(project.get_session(&agent, &id).await?.state))
+}
+
+async fn remove_session(
+    project: Project,
+    Path((agent, id)): Path<(String, String)>,
+) -> Result<StatusCode, Refused> {
+    project.remove_session(&agent, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn run(
+    project: Project,
+    headers: HeaderMap,
+    Path((agent, id)): Path<(String, String)>,
+    body: Bytes,
+) -> Result<Response, Refused> {
+    turn(&project, &headers, &agent, &id, &body).await
+}
+
+async fn create_app_session(
+    project: Project,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, Refused> {
+    let user = project.app_user(bearer(&headers)).await?;
+    let args: AppSessionCreateArgs = Refused::args(&body)?;
+    let state = (project.create_session(&args.agent, args.history, Some(user))).await?;
+    Ok((StatusCode::CREATED, Json(state)).into_response())
+}
+
+async fn get_app_session(
+    project: Project,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<AgentState>, Refused> {
+    let user = project.app_user(bearer(&headers)).await?;
+    let agent = project.agent_of(&user, &id).await?;
+    Ok(Json(project.get_session(&agent, &id).await?.state))
+}
+
+async fn remove_app_session(
+    project: Project,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<StatusCode, Refused> {
+    let user = project.app_user(bearer(&headers)).await?;
+    let agent = project.agent_of(&user, &id).await?;
+    project.remove_session(&agent, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn run_app(
+    project: Project,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Response, Refused> {
+    let user = project.app_user(bearer(&headers)).await?;
+    let agent = project.agent_of(&user, &id).await?;
+    turn(&project, &headers, &agent, &id, &body).await
+}
+
+/// The bearer token `headers` carry, if they do.
+pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
+    let authorization = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    authorization.strip_prefix("Bearer ")
+}
+
+/// One turn of the session `id` of the agent `agent` on the query `body` holds, its model called
+/// with the key `headers` carry where it is the client's, answered as an event stream, one
+/// `MessageDeltaOutput` per event; a failure partway is an `error` event,
+/// `{"error": {"code", "message"}}`.
+async fn turn(
+    project: &Project,
+    headers: &HeaderMap,
+    agent: &str,
+    id: &str,
+    body: &Bytes,
+) -> Result<Response, Refused> {
+    let query: Message = Refused::args(body)?;
+    let model_key = headers
+        .get(MODEL_KEY_HEADER)
+        .and_then(|key| key.to_str().ok());
+    let deltas = project.run_stream(agent, id, query, model_key).await?;
+    let events = deltas.map(|delta| {
+        let event = match delta {
+            Ok(delta) => {
+                let data = serde_json::to_string(&delta).expect("a delta serializes");
+                format!("data: {data}\n\n")
+            }
+            Err(e) => {
+                let error = json!({"error": {"code": "turn_failed", "message": format!("{e:#}")}});
+                format!("event: error\ndata: {error}\n\n")
+            }
+        };
+        Ok::<_, Infallible>(Bytes::from(event))
+    });
+    let body = Body::from_stream(events);
+    Ok(([(header::CONTENT_TYPE, "text/event-stream")], body).into_response())
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use ailoy_core::{
+        AppClient, Client,
+        agent::{AgentSpec, SandboxSpec},
+        message::{FinishReason, MessageDeltaOutput, MessageOutput, Part, Role, into_messages},
+        model::{InferLangModel, LangModelOptions, LangModelSet, ModelKeyProvider},
+        tool::{ToolDescBuilder, ToolFunc, ToolSet},
+        tool_func,
+    };
+    use futures::{future::BoxFuture, stream::BoxStream};
+
+    use std::sync::RwLock;
+
+    use ailoy_core::agent::{AgentProvider, DEFAULT_PROJECT};
+
+    use super::*;
+    use crate::{membership::MemoryMembership, project::Project};
+
+    /// `project` alone.
+    pub(crate) fn one(project: Project) -> Arc<Projects> {
+        Arc::new(Projects::one(project))
+    }
+
+    /// Provides one tool, `echo`.
+    struct Echo;
+
+    impl ToolSet for Echo {
+        fn descs(&self) -> Vec<ToolDesc> {
+            vec![
+                ToolDescBuilder::new("echo")
+                    .description("Say it back")
+                    .build(),
+            ]
+        }
+
+        fn make(&self, _name: &str) -> anyhow::Result<ToolFunc> {
+            Ok(tool_func!(|args: Value| -> Value { args }))
+        }
+    }
+
+    /// A client of a provider with `echo`, served in this process.
+    fn client() -> Client {
+        let mut provider = AgentProvider::new();
+        provider.tools.set(Echo);
+        // Models are never made here: an agent is only kept.
+        for org in ["anthropic", "openai"] {
+            provider.models.set(org, crate::model::Backend::Api);
+        }
+        let provider = Arc::new(RwLock::new(provider));
+        Client::embed(admin_router(one(Project::new(DEFAULT_PROJECT, provider))))
+    }
+
+    /// A client of a provider that keeps the agent `a`.
+    async fn client_with_agent() -> Client {
+        let client = client();
+        let args = AgentPutArgs::new(AgentSpec::new("anthropic"));
+        client.put_agent("a", &args).await.unwrap();
+        client
+    }
+
+    #[tokio::test]
+    async fn test_the_tools_provided_are_listed() {
+        let tools = client().list_tool().await.unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "echo");
+        assert_eq!(tools[0].description.as_deref(), Some("Say it back"));
+    }
+
+    #[tokio::test]
+    async fn test_an_agent_is_put_listed_and_removed() {
+        let client = client();
+        let spec = AgentSpec::new("anthropic/claude-sonnet-5-5").tool("echo");
+        let args = AgentPutArgs::new(spec).model_key_provider(ModelKeyProvider::Client);
+
+        let put = client.put_agent("image editor", &args).await.unwrap();
+        assert_eq!(put.name, "image editor");
+        assert_eq!(put.model_key_provider, ModelKeyProvider::Client);
+
+        let got = client.get_agent("image editor").await.unwrap();
+        assert_eq!(got.spec.model, "anthropic/claude-sonnet-5-5");
+        assert_eq!(got.spec.tools, ["echo"]);
+        let agents = client.list_agent().await.unwrap();
+        let names: Vec<&str> = agents.iter().map(|agent| agent.name.as_str()).collect();
+        assert_eq!(names, ["image editor"]);
+
+        client.remove_agent("image editor").await.unwrap();
+        assert!(client.list_agent().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_an_agent_put_again_replaces_the_one_there() {
+        let client = client();
+        let first = AgentPutArgs::new(AgentSpec::new("anthropic"));
+        let second = AgentPutArgs::new(AgentSpec::new("openai"));
+        client.put_agent("a", &first).await.unwrap();
+        client.put_agent("a", &second).await.unwrap();
+
+        let agents = client.list_agent().await.unwrap();
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].spec.model, "openai");
+    }
+
+    #[tokio::test]
+    async fn test_an_agent_naming_a_tool_nothing_provides_is_refused() {
+        let client = client();
+        let args = AgentPutArgs::new(AgentSpec::new("anthropic").tools(["echo", "nowhere"]));
+        let error = client.put_agent("a", &args).await.err().unwrap();
+        assert_eq!(error.status(), Some(422));
+        assert_eq!(error.code(), Some("unknown_tool"));
+        assert!(error.to_string().contains("nowhere"), "{error}");
+        assert!(client.list_agent().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_an_agent_of_a_model_nothing_makes_is_refused() {
+        let args = AgentPutArgs::new(AgentSpec::new("nobody/x"));
+        let error = client().put_agent("a", &args).await.err().unwrap();
+        assert_eq!(error.status(), Some(422));
+        assert_eq!(error.code(), Some("unknown_model"));
+        assert!(error.to_string().contains("nobody"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn test_an_agent_not_kept_is_refused() {
+        let error = client().get_agent("none").await.err().unwrap();
+        assert_eq!(error.status(), Some(404));
+        assert_eq!(error.code(), Some("not_found"));
+    }
+
+    #[tokio::test]
+    async fn test_removing_an_agent_not_kept_does_nothing() {
+        client().remove_agent("none").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_a_session_is_started_listed_and_removed() {
+        let client = client_with_agent().await;
+        let hello = Message::new(Role::User).with_contents([Part::text("hello")]);
+
+        let empty = client
+            .create_session("a", &SessionCreateArgs::new())
+            .await
+            .unwrap();
+        assert!(empty.history.is_empty());
+        let seeded = client
+            .create_session("a", &SessionCreateArgs::new().history([hello]))
+            .await
+            .unwrap();
+        assert_ne!(empty.id, seeded.id);
+
+        let got = client.get_session("a", &seeded.id).await.unwrap();
+        assert_eq!(got.history.len(), 1);
+        assert_eq!(got.history[0].contents[0].as_text(), Some("hello"));
+        let listed = client.list_session("a").await.unwrap();
+        let counts: Vec<(&str, usize)> = listed
+            .iter()
+            .map(|session| (session.id.as_str(), session.message_count))
+            .collect();
+        assert_eq!(counts, [(empty.id.as_str(), 0), (seeded.id.as_str(), 1)]);
+
+        client.remove_session("a", &empty.id).await.unwrap();
+        let error = client.get_session("a", &empty.id).await.err().unwrap();
+        assert_eq!(error.status(), Some(404));
+        assert_eq!(client.list_session("a").await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_a_session_of_an_agent_not_kept_is_refused() {
+        let client = client();
+        let args = SessionCreateArgs::new();
+        let error = client.create_session("none", &args).await.err().unwrap();
+        assert_eq!(error.status(), Some(404));
+        assert_eq!(error.code(), Some("not_found"));
+        let error = client.list_session("none").await.err().unwrap();
+        assert_eq!(error.status(), Some(404));
+    }
+
+    #[tokio::test]
+    async fn test_sessions_stay_when_their_agent_is_put_again() {
+        let client = client_with_agent().await;
+        let session = client
+            .create_session("a", &SessionCreateArgs::new())
+            .await
+            .unwrap();
+
+        let args = AgentPutArgs::new(AgentSpec::new("openai"));
+        client.put_agent("a", &args).await.unwrap();
+        let state = client.get_session("a", &session.id).await.unwrap();
+        assert_eq!(state.id, session.id);
+    }
+
+    #[tokio::test]
+    async fn test_sessions_go_with_their_agent() {
+        let client = client_with_agent().await;
+        let session = client
+            .create_session("a", &SessionCreateArgs::new())
+            .await
+            .unwrap();
+
+        client.remove_agent("a").await.unwrap();
+        let args = AgentPutArgs::new(AgentSpec::new("anthropic"));
+        client.put_agent("a", &args).await.unwrap();
+        assert!(client.list_session("a").await.unwrap().is_empty());
+        let error = client.get_session("a", &session.id).await.err().unwrap();
+        assert_eq!(error.status(), Some(404));
+    }
+
+    /// A sandbox of the test image, mounting at `/home/u` each user's own volume, named
+    /// `{prefix}-{user}`.
+    fn sandbox_args(prefix: Option<&str>) -> SandboxSpec {
+        let mut args = SandboxSpec::new(virtx::Recipe::new("python:3.12-slim"));
+        args.memory_mib = Some(1024);
+        if let Some(prefix) = prefix {
+            let volume = json!([{"volume": format!("{prefix}-{{user}}"), "path": "/home/u"}]);
+            args.volumes = serde_json::from_value(volume).unwrap();
+        }
+        args
+    }
+
+    /// A session of an agent whose spec names a sandbox needs a virtx to make it on, and a user
+    /// where the sandbox mounts a volume of its user.
+    #[tokio::test]
+    async fn test_a_session_s_sandbox_needs_a_virtx_and_its_user() {
+        let client = client();
+        let spec = AgentSpec::new("anthropic").sandbox(sandbox_args(None));
+        client
+            .put_agent("s", &AgentPutArgs::new(spec))
+            .await
+            .unwrap();
+        let error = (client.create_session("s", &SessionCreateArgs::new()).await)
+            .err()
+            .unwrap();
+        assert_eq!(error.status(), Some(422));
+        assert!(error.to_string().contains("no virtx"), "{error}");
+
+        let spec = AgentSpec::new("anthropic").sandbox(sandbox_args(Some("home")));
+        client
+            .put_agent("u", &AgentPutArgs::new(spec))
+            .await
+            .unwrap();
+        let error = (client.create_session("u", &SessionCreateArgs::new()).await)
+            .err()
+            .unwrap();
+        assert_eq!(error.status(), Some(422));
+        assert!(error.to_string().contains("of its user"), "{error}");
+    }
+
+    /// Answers `pong`, after a pause if `slow`, or fails, whatever it is asked.
+    struct Parrot {
+        fails: bool,
+        slow: bool,
+        /// What it answers: `pong`, unless given.
+        says: Option<String>,
+    }
+
+    impl InferLangModel for Parrot {
+        fn infer(
+            &self,
+            _: &[Message],
+            _: &[ToolDesc],
+            _: &LangModelOptions,
+        ) -> BoxFuture<'static, anyhow::Result<MessageOutput>> {
+            unimplemented!("a turn streams")
+        }
+
+        fn infer_stream(
+            &self,
+            _: &[Message],
+            _: &[ToolDesc],
+            _: &LangModelOptions,
+        ) -> BoxStream<'static, anyhow::Result<MessageDeltaOutput>> {
+            let slow = self.slow;
+            let output = match self.fails {
+                true => Err(anyhow::anyhow!("no words today")),
+                false => Ok(MessageDeltaOutput::from(MessageOutput {
+                    message: Message::new(Role::Assistant)
+                        .with_contents([Part::text(self.says.as_deref().unwrap_or("pong"))]),
+                    finish_reason: FinishReason::Stop {},
+                    usage: None,
+                })),
+            };
+            Box::pin(futures::stream::once(async move {
+                if slow {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
+                output
+            }))
+        }
+    }
+
+    /// The default project of [`parrot_project`].
+    pub(crate) fn parrots(spec: AgentSpec, virtx: Option<virtx::Client>) -> Project {
+        parrot_project(DEFAULT_PROJECT, spec, virtx)
+    }
+
+    /// The project `name`, whose `parrot` org's models are [`Parrot`]s, failing ones under
+    /// `parrot/fails` and slow ones under `parrot/slow`, whose agent `p` is of `spec`, whose
+    /// sandboxes are made through `virtx`, and whose apps' users are [`as_user`]'s.
+    fn parrot_project(name: &str, spec: AgentSpec, virtx: Option<virtx::Client>) -> Project {
+        let mut provider = AgentProvider::new();
+        provider.models.set(
+            "parrot",
+            |_: &str, name: Option<&str>| -> anyhow::Result<Arc<dyn InferLangModel>> {
+                Ok(Arc::new(Parrot {
+                    fails: name == Some("fails"),
+                    slow: name == Some("slow"),
+                    says: None,
+                }))
+            },
+        );
+        // The tools a sandbox brings.
+        provider.tools.set(crate::tool::Console);
+        provider.virtx = virtx;
+        let project = Project::new(name, Arc::new(RwLock::new(provider)))
+            .with_app_authenticator(Arc::new(as_user));
+        futures::executor::block_on(project.store().put_agent("p", &AgentPutArgs::new(spec)))
+            .unwrap();
+        project
+    }
+
+    /// The user `as-<user>` names: a sign-in for tests.
+    fn as_user(token: &str) -> Option<String> {
+        token.strip_prefix("as-").map(str::to_owned)
+    }
+
+    /// A client of `service`, served in this process, sending `token` as its bearer token,
+    /// where given.
+    fn signed_in(service: Router, token: Option<&str>) -> http_over_x::Client {
+        let client = http_over_x::Client::embed(service);
+        let value = token.map(|token| format!("Bearer {token}").parse().unwrap());
+        client.set_header(header::AUTHORIZATION, value);
+        client
+    }
+
+    /// A client of [`parrots`] whose agent `p` runs `model`, with a session started.
+    async fn parrot_session(model: &str) -> (Client, String) {
+        let client = Client::embed(admin_router(one(parrots(AgentSpec::new(model), None))));
+        let args = SessionCreateArgs::new();
+        let session = client.create_session("p", &args).await.unwrap();
+        (client, session.id)
+    }
+
+    fn ping() -> Message {
+        Message::new(Role::User).with_contents([Part::text("ping")])
+    }
+
+    #[tokio::test]
+    async fn test_a_turn_streams_its_deltas_and_the_session_keeps_it() {
+        let (client, id) = parrot_session("parrot/x").await;
+        let deltas = client.run_stream("p", &id, &ping());
+        let deltas = deltas.map(|delta| delta.map_err(anyhow::Error::from));
+        let messages: Vec<_> = into_messages(deltas).collect().await;
+        let messages: Vec<_> = messages.into_iter().map(Result::unwrap).collect();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].message.contents[0].as_text(), Some("pong"));
+
+        let state = client.get_session("p", &id).await.unwrap();
+        let roles: Vec<Role> = state.history.iter().map(|m| m.role.clone()).collect();
+        assert_eq!(roles, [Role::User, Role::Assistant]);
+    }
+
+    /// Makes [`Parrot`]s with a caller's key alone, each answering the key it was made with.
+    struct Keyed;
+
+    impl LangModelSet for Keyed {
+        fn name(&self) -> String {
+            "keyed".to_owned()
+        }
+
+        fn make(
+            &self,
+            _: &str,
+            _: Option<&str>,
+        ) -> BoxFuture<'static, anyhow::Result<Arc<dyn InferLangModel>>> {
+            Box::pin(async { anyhow::bail!("no key of its own") })
+        }
+
+        fn takes_key(&self, _: &str) -> bool {
+            true
+        }
+
+        fn make_with_key(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            key: &str,
+        ) -> BoxFuture<'static, anyhow::Result<Arc<dyn InferLangModel>>> {
+            let says = Some(key.to_owned());
+            let parrot = Parrot {
+                fails: false,
+                slow: false,
+                says,
+            };
+            Box::pin(async move { Ok(Arc::new(parrot) as Arc<dyn InferLangModel>) })
+        }
+    }
+
+    /// [`parrots`], with the `keyed` org's models made by [`Keyed`], and its agent `k` of
+    /// `keyed/x` on the client's key.
+    fn keyed() -> Project {
+        let project = parrots(AgentSpec::new("parrot/x"), None);
+        project
+            .provider()
+            .write()
+            .unwrap()
+            .models
+            .set("keyed", Keyed);
+        let args = AgentPutArgs::new(AgentSpec::new("keyed/x"))
+            .model_key_provider(ModelKeyProvider::Client);
+        futures::executor::block_on(project.store().put_agent("k", &args)).unwrap();
+        project
+    }
+
+    /// A project's model key is what its models are called with, in place of the environment's,
+    /// until removed; with no environment's keys, as on a server, a model with no key of the
+    /// project's is refused.
+    #[tokio::test]
+    async fn test_a_project_s_model_key_calls_its_models() {
+        let project = keyed();
+        let args = AgentPutArgs::new(AgentSpec::new("keyed/x"));
+        project.store().put_agent("own", &args).await.unwrap();
+        let client = Client::embed(admin_router(one(project.clone())));
+        /// What the model of a new session of `own` says, or why it failed.
+        async fn said(client: &Client) -> Result<String, String> {
+            let id = client
+                .create_session("own", &SessionCreateArgs::new())
+                .await;
+            let deltas = client.run_stream("own", &id.unwrap().id, &ping());
+            let deltas = deltas.map(|delta| delta.map_err(anyhow::Error::from));
+            let messages: Vec<_> = into_messages(deltas).collect().await;
+            match &messages[0] {
+                Ok(output) => Ok(output.message.contents[0].as_text().unwrap().to_owned()),
+                Err(e) => Err(format!("{e:#}")),
+            }
+        }
+
+        // The environment's: `Keyed` finds none.
+        let error = said(&client).await.err().unwrap();
+        assert!(error.contains("no key of its own"), "{error}");
+
+        let put = client.put_model_key("keyed", "sk-project").await.unwrap();
+        assert!(put.key_set);
+        assert_eq!(said(&client).await.unwrap(), "sk-project");
+        let error = client.put_model_key("parrot", "sk").await.err().unwrap();
+        assert_eq!(error.code(), Some("no_client_key"));
+
+        client.remove_model_key("keyed").await.unwrap();
+        project.provider().write().unwrap().models.env_keys = false;
+        let error = said(&client).await.err().unwrap();
+        assert!(error.contains("no key is set"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn test_the_orgs_whose_models_are_made_are_listed() {
+        let client = Client::embed(admin_router(one(keyed())));
+        let models = client.list_model().await.unwrap();
+        let listed: Vec<_> = (models.iter())
+            .map(|model| (model.org.as_str(), model.backend.as_str(), model.takes_key))
+            .collect();
+        assert_eq!(
+            listed,
+            [("parrot", "custom", false), ("keyed", "keyed", true)]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_an_agent_on_the_client_s_key_needs_models_made_with_one() {
+        let client = Client::embed(admin_router(one(keyed())));
+        let args = AgentPutArgs::new(AgentSpec::new("parrot/x"))
+            .model_key_provider(ModelKeyProvider::Client);
+        let error = client.put_agent("c", &args).await.err().unwrap();
+        assert_eq!(error.status(), Some(422));
+        assert_eq!(error.code(), Some("no_client_key"));
+    }
+
+    /// A turn of an agent on the client's key runs with the key the client sends, and is
+    /// refused without one.
+    #[tokio::test]
+    async fn test_a_turn_on_the_client_s_key_calls_the_model_with_the_key_sent() {
+        let project = keyed();
+        let args = AppSessionCreateArgs::new("k");
+        let bare = AppClient::over(signed_in(router(one(project.clone())), Some("as-a")), &args)
+            .await
+            .unwrap();
+        let outcomes: Vec<_> = bare.run_stream(&ping()).collect().await;
+        let error = outcomes[0].as_ref().err().unwrap();
+        assert_eq!(error.status(), Some(400));
+        assert_eq!(error.code(), Some("no_model_key"));
+
+        let raw = signed_in(router(one(project.clone())), Some("as-a"));
+        let key = header::HeaderValue::from_static("sk-secret");
+        raw.set_header(header::HeaderName::from_static(MODEL_KEY_HEADER), Some(key));
+        let keyed = AppClient::over(raw, &args).await.unwrap();
+        let deltas = keyed.run_stream(&ping());
+        let deltas = deltas.map(|delta| delta.map_err(anyhow::Error::from));
+        let messages: Vec<_> = into_messages(deltas).collect().await;
+        let said = messages[0].as_ref().unwrap().message.contents[0].as_text();
+        assert_eq!(said, Some("sk-secret"));
+    }
+
+    /// A session kept goes on in a process that did not start it, sharing its store: its
+    /// history as it was kept, and its sandbox reached again on virtx, and removed with it.
+    #[tokio::test]
+    async fn test_a_session_kept_goes_on_where_its_sandbox_is_not_held() {
+        let virtx = crate::test_sandbox().await.client().clone();
+        let spec = AgentSpec::new("parrot/x").sandbox(sandbox_args(None));
+        let first = parrots(spec.clone(), Some(virtx.clone()));
+        let client = Client::embed(admin_router(one(first.clone())));
+        let session = (client.create_session("p", &SessionCreateArgs::new()).await).unwrap();
+        let sandbox = session.sandbox_id.clone().unwrap();
+        let outcomes: Vec<_> = client.run_stream("p", &session.id, &ping()).collect().await;
+        assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+
+        let second = parrots(spec, Some(virtx.clone()));
+        let second = Project::new(DEFAULT_PROJECT, second.provider().clone())
+            .with_store(first.store().clone());
+        let client = Client::embed(admin_router(one(second)));
+        let outcomes: Vec<_> = client.run_stream("p", &session.id, &ping()).collect().await;
+        assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+        let state = client.get_session("p", &session.id).await.unwrap();
+        assert_eq!(state.history.len(), 4);
+
+        client.remove_session("p", &session.id).await.unwrap();
+        let gone = virtx.get_sandbox(&sandbox).await.err().unwrap();
+        assert_eq!(gone.status(), Some(404));
+    }
+
+    /// A session's sandbox is made for it on the provider's virtx, its turns work in it, and it
+    /// goes with the session.
+    #[tokio::test]
+    async fn test_a_session_works_in_the_sandbox_made_for_it_until_it_goes() {
+        let virtx = crate::test_sandbox().await.client().clone();
+        let spec = AgentSpec::new("parrot/x").sandbox(sandbox_args(None));
+        let project = parrots(spec, Some(virtx.clone()));
+        let client = Client::embed(admin_router(one(project)));
+        let session = (client.create_session("p", &SessionCreateArgs::new()).await).unwrap();
+        let sandbox = session.sandbox_id.clone().unwrap();
+        assert!(virtx.get_sandbox(&sandbox).await.is_ok());
+
+        let outcomes: Vec<_> = client.run_stream("p", &session.id, &ping()).collect().await;
+        assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+        let state = client.get_session("p", &session.id).await.unwrap();
+        assert_eq!(state.sandbox_id.as_deref(), Some(sandbox.as_str()));
+        assert_eq!(state.history.len(), 2);
+
+        client.remove_session("p", &session.id).await.unwrap();
+        let gone = virtx.get_sandbox(&sandbox).await.err().unwrap();
+        assert_eq!(gone.status(), Some(404));
+    }
+
+    /// A sandbox whose spec has a recipe is made of the image built of it, and its processes run
+    /// in the background from the start.
+    #[tokio::test]
+    async fn test_a_session_s_sandbox_is_built_of_its_recipe_and_runs_its_processes() {
+        let virtx = crate::test_sandbox().await.client().clone();
+        let built = uuid::Uuid::new_v4().simple().to_string();
+        let recipe = virtx::Recipe::new("python:3.12-slim").step(format!("echo {built} > /built"));
+        let sandbox = SandboxSpec::new(recipe).process(["sh", "-c", "echo up > /up; sleep 600"]);
+        let spec = AgentSpec::new("parrot/x").sandbox(sandbox);
+        let client = Client::embed(admin_router(one(parrots(spec, Some(virtx.clone())))));
+        let session = (client.create_session("p", &SessionCreateArgs::new()).await).unwrap();
+        let sandbox = virtx
+            .get_sandbox(session.sandbox_id.unwrap())
+            .await
+            .unwrap();
+
+        let read = crate::console::exec(&sandbox, ["cat", "/built"], None);
+        assert_eq!(read.await.unwrap().stdout, format!("{built}\n"));
+        let mut up = String::new();
+        for _ in 0..50 {
+            up = (crate::console::exec(&sandbox, ["cat", "/up"], None)
+                .await
+                .unwrap())
+            .stdout;
+            if !up.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(up, "up\n");
+        client.remove_session("p", &session.id).await.unwrap();
+    }
+
+    /// A user's volume is made for their first session, and what one session leaves in it is
+    /// there for the next.
+    #[tokio::test]
+    async fn test_a_user_s_volume_outlives_their_session() {
+        let virtx = crate::test_sandbox().await.client().clone();
+        let prefix = format!("t{}", uuid::Uuid::new_v4().simple());
+        let spec = AgentSpec::new("parrot/x").sandbox(sandbox_args(Some(&prefix)));
+        let client = Client::embed(admin_router(one(parrots(spec, Some(virtx.clone())))));
+        let args = SessionCreateArgs::new().user("u1");
+
+        let first = client.create_session("p", &args).await.unwrap();
+        let sandbox = virtx.get_sandbox(first.sandbox_id.unwrap()).await.unwrap();
+        let wrote = ["sh", "-c", "echo kept > /home/u/note"];
+        crate::console::exec(&sandbox, wrote, None).await.unwrap();
+        client.remove_session("p", &first.id).await.unwrap();
+
+        let second = client.create_session("p", &args).await.unwrap();
+        let sandbox = virtx.get_sandbox(second.sandbox_id.unwrap()).await.unwrap();
+        let read = crate::console::exec(&sandbox, ["cat", "/home/u/note"], None).await;
+        client.remove_session("p", &second.id).await.unwrap();
+        virtx
+            .get_volume(format!("{prefix}-default.u1"))
+            .await
+            .unwrap()
+            .remove()
+            .await
+            .unwrap();
+        assert_eq!(read.unwrap().stdout, "kept\n");
+    }
+
+    #[tokio::test]
+    async fn test_a_turn_that_fails_partway_ends_on_its_error() {
+        let (client, id) = parrot_session("parrot/fails").await;
+        let outcomes: Vec<_> = client.run_stream("p", &id, &ping()).collect().await;
+        let error = outcomes.last().unwrap().as_ref().err().unwrap();
+        assert_eq!(error.code(), Some("turn_failed"));
+        assert!(error.to_string().contains("no words today"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn test_a_session_runs_one_turn_at_a_time() {
+        let (client, id) = parrot_session("parrot/slow").await;
+        let client = Arc::new(client);
+        let first = tokio::spawn({
+            let (client, id) = (client.clone(), id.clone());
+            async move {
+                client
+                    .run_stream("p", &id, &ping())
+                    .collect::<Vec<_>>()
+                    .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let outcomes: Vec<_> = client.run_stream("p", &id, &ping()).collect().await;
+        let error = outcomes[0].as_ref().err().unwrap();
+        assert_eq!(error.status(), Some(409));
+        assert_eq!(error.code(), Some("busy"));
+        assert!(first.await.unwrap().iter().all(Result::is_ok));
+    }
+
+    #[tokio::test]
+    async fn test_a_turn_of_an_agent_that_cannot_be_made_is_refused() {
+        // It has a skill, and no sandbox to read it from.
+        let spec = AgentSpec::new("parrot/x").skill("/skills/x");
+        let client = Client::embed(admin_router(one(parrots(spec, None))));
+        let args = SessionCreateArgs::new();
+        let id = client.create_session("p", &args).await.unwrap().id;
+        let outcomes: Vec<_> = client.run_stream("p", &id, &ping()).collect().await;
+        let error = outcomes[0].as_ref().err().unwrap();
+        assert_eq!(error.status(), Some(422));
+        assert_eq!(error.code(), Some("unusable"));
+        // The session is free again for the next turn.
+        let outcomes: Vec<_> = client.run_stream("p", &id, &ping()).collect().await;
+        assert_eq!(outcomes[0].as_ref().err().unwrap().code(), Some("unusable"));
+    }
+
+    /// An app's session runs its turns, is kept as its user's, and goes as they close it.
+    #[tokio::test]
+    async fn test_an_app_reaches_its_session_and_removes_it() {
+        let project = parrots(AgentSpec::new("parrot/x"), None);
+        let client = Client::embed(admin_router(one(project.clone())));
+        let args = AppSessionCreateArgs::new("p");
+        let app = AppClient::over(signed_in(router(one(project.clone())), Some("as-a")), &args)
+            .await
+            .unwrap();
+
+        let outcomes: Vec<_> = app.run_stream(&ping()).collect().await;
+        assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+        let state = app.get_session().await.unwrap();
+        assert_eq!(state.history.len(), 2);
+        assert_eq!(
+            client
+                .get_session("p", app.id())
+                .await
+                .unwrap()
+                .history
+                .len(),
+            2
+        );
+
+        let kept = project.store().get_session("p", app.id()).await.unwrap();
+        let kept = kept.unwrap();
+        assert_eq!(kept.user.as_deref(), Some("a"));
+
+        let id = app.id().to_owned();
+        app.close().await.unwrap();
+        let error = client.get_session("p", &id).await.err().unwrap();
+        assert_eq!(error.status(), Some(404));
+    }
+
+    /// An app's user reaches their own sessions alone: another's is as one not kept, and
+    /// without a token the sign-in names them by they are refused.
+    #[tokio::test]
+    async fn test_an_app_s_user_reaches_their_own_sessions_alone() {
+        let served = router(one(parrots(AgentSpec::new("parrot/x"), None)));
+        let args = AppSessionCreateArgs::new("p");
+        let as_b = signed_in(served.clone(), Some("as-b"));
+        let theirs: AgentState = as_b.post("/sessions/", &args).await.unwrap();
+        let raw = signed_in(served.clone(), Some("as-a"));
+        let mine: AgentState = raw.post("/sessions/", &args).await.unwrap();
+
+        let path = format!("/sessions/{}", theirs.id);
+        let error = raw.get::<AgentState>(&path).await.err().unwrap();
+        assert_eq!(error.status(), Some(404));
+        let path = format!("/sessions/{}", mine.id);
+        let state: AgentState = raw.get(&path).await.unwrap();
+        assert_eq!(state.id, mine.id);
+
+        for token in [None, Some("someone")] {
+            let raw = signed_in(served.clone(), token);
+            let error = raw.get::<AgentState>(&path).await.err().unwrap();
+            assert_eq!(error.status(), Some(401));
+            let error = raw
+                .post::<AgentState>("/sessions/", &args)
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(error.status(), Some(401));
+        }
+    }
+
+    /// A project without a sign-in lets no app's user in.
+    #[tokio::test]
+    async fn test_no_app_s_user_is_let_in_without_a_sign_in() {
+        let parrots = parrots(AgentSpec::new("parrot/x"), None);
+        let project = Project::new(DEFAULT_PROJECT, parrots.provider().clone())
+            .with_store(parrots.store().clone());
+        let args = AppSessionCreateArgs::new("p");
+        let error = AppClient::over(signed_in(router(one(project)), Some("as-a")), &args).await;
+        let error = error.err().unwrap();
+        assert_eq!(error.status(), Some(401));
+        assert!(error.to_string().contains("no app's user"), "{error}");
+    }
+
+    /// A request reaches the project its `ailoy-project` header names, the default project
+    /// without one, each with its own agents and its own sign-in; a name no project here has is
+    /// refused.
+    #[tokio::test]
+    async fn test_a_request_reaches_the_project_its_header_names() {
+        let membership = MemoryMembership::of(["default", "other"]);
+        let projects = Projects::new(Arc::new(membership), |name: &str| match name {
+            "default" => Ok(parrot_project(name, AgentSpec::new("parrot/x"), None)),
+            _ => {
+                let users = |token: &str| token.strip_prefix("other-").map(str::to_owned);
+                let project = parrot_project(name, AgentSpec::new("parrot/fails"), None);
+                Ok(project.with_app_authenticator(Arc::new(users)))
+            }
+        });
+        let projects = Arc::new(projects);
+        let default = Client::embed(admin_router(projects.clone()));
+        let other = Client::embed(admin_router(projects.clone()));
+        other.set_project(Some("other")).unwrap();
+        assert_eq!(default.get_agent("p").await.unwrap().spec.model, "parrot/x");
+        assert_eq!(
+            other.get_agent("p").await.unwrap().spec.model,
+            "parrot/fails"
+        );
+        other.remove_agent("p").await.unwrap();
+        assert!(default.get_agent("p").await.is_ok());
+
+        let nowhere = Client::embed(admin_router(projects.clone()));
+        nowhere.set_project(Some("nowhere")).unwrap();
+        let error = nowhere.list_agent().await.err().unwrap();
+        assert_eq!(error.status(), Some(403));
+
+        // A token of the default project's sign-in names no user of the other.
+        let app = signed_in(router(projects.clone()), Some("as-a"));
+        let project = header::HeaderValue::from_static("other");
+        app.set_header(
+            header::HeaderName::from_static(PROJECT_HEADER),
+            Some(project),
+        );
+        let args = AppSessionCreateArgs::new("p");
+        let error = app
+            .post::<AgentState>("/sessions/", &args)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.status(), Some(401));
+    }
+
+    /// Each router serves its own client's paths and none of the other's.
+    #[tokio::test]
+    async fn test_the_routers_share_no_path() {
+        let project = parrots(AgentSpec::new("parrot/x"), None);
+        let client = Client::embed(router(one(project.clone())));
+        assert_eq!(client.list_agent().await.err().unwrap().status(), Some(404));
+        let args = AppSessionCreateArgs::new("p");
+        let error = AppClient::embed(admin_router(one(project)), &args).await;
+        assert_eq!(error.err().unwrap().status(), Some(404));
+    }
+}

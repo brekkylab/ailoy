@@ -12,8 +12,8 @@
 //! and airports, buys vehicles and lets time pass, and sees from the company's books what
 //! earns.
 //!
-//! **One sandbox**: the game and the agent's commands run side by side in it, the game as one
-//! job that runs for as long as it does.
+//! **One sandbox**: the agent's, made as its spec says. The game runs in it as a process the
+//! spec starts in the background, and the agent's commands beside it.
 //!
 //! **How it plays**: the skill's `ttd.py` speaks to the server's admin port, and the
 //! `AiloyBridge` Game Script inside the game takes what it says as commands and carries them
@@ -36,15 +36,12 @@
 //! game there spectates, and its view follows what the agent builds. You can start a company
 //! of your own from its menu and play against the agent.
 //!
-//! Two volumes on the virtx server are mounted into the sandbox:
-//!
-//! * `ailoy-gameplay` at `/skills/openttd`, read-only — `../shared/`, put there each run: the
-//!   skill (`SKILL.md`, `ttd.py`, `admin.py`) and, in `server/`, `start.sh`, the Game Script
-//!   and the AI.
-//! * `ailoy-gameplay-artifacts` at `/artifacts`, writable — the agent's notes, the screenshots
-//!   it took, the saved games in `user/openttd/save/` (the last as `ailoy-final.sav`), and the
-//!   logs. It stays on the server between runs, and is copied to `artifacts/` beside this file
-//!   at the end.
+//! * The volume `ailoy-gameplay` at `/skills/openttd`, read-only — `../shared/`, put there each
+//!   run: the skill (`SKILL.md`, `ttd.py`, `admin.py`) and, in `server/`, `start.sh`, the Game
+//!   Script and the AI.
+//! * `/artifacts` in the sandbox — the agent's notes, the screenshots it took, the saved games
+//!   in `user/openttd/save/` (the last as `ailoy-final.sav`), and the logs, copied to
+//!   `artifacts/` beside this file at the end.
 //!
 //! Environment, also read from `.env`:
 //!
@@ -53,8 +50,6 @@
 //!   screenshots when it looks, so it should take images.
 //! * `OPENTTD_YEARS` — how many years of the game the agent plays, `3` by default. A game
 //!   month takes a minute to pass.
-//! * `OPENTTD_SAVE` — a saved game in `user/openttd/save/` of the artifacts to go on with, such
-//!   as `ailoy-final.sav`, rather than a new game.
 //! * `OPENTTD_SEED`, `OPENTTD_YEAR`, `OPENTTD_MAP_X`, `OPENTTD_MAP_Y` — the new game's random
 //!   seed, its first year (`1950`), and its size as powers of two (`8`, 256 tiles).
 //! * `OPENTTD_SIZE` — the viewer's display, `1280x720` by default.
@@ -63,19 +58,14 @@
 use std::{io::Write as _, path::Path};
 
 use ailoy::{
-    agent::{Agent, AgentBuilder, TruncationPolicy},
+    Agent,
+    agent::{AgentSpec, SandboxSpec, TruncationPolicy, default_provider},
+    console::exec,
     message::{FinishReason, Message, Part, Role},
-    tool::exec,
 };
 use anyhow::{Context as _, bail};
 use futures::StreamExt as _;
-use virtx::{
-    Client, Files as _, PortForwarder, Recipe, SandboxCreateArgs, SandboxExecArgs, SandboxJobEntry,
-    SandboxVolume,
-};
-
-/// The image the sandbox boots, built once on the virtx server and kept under this tag.
-const IMAGE: &str = "ailoy-gameplay:1";
+use virtx::{Client, Files as _, PortForwarder, PortSide, Recipe};
 
 /// The VNC server's port in the sandbox.
 const VNC_PORT: u16 = 5900;
@@ -114,42 +104,20 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or(3);
     let size = std::env::var("OPENTTD_SIZE").unwrap_or_else(|_| "1280x720".to_string());
     let password = std::env::var("OPENTTD_VNC_PASSWORD").unwrap_or_else(|_| "openttd".to_string());
-    let save = std::env::var("OPENTTD_SAVE").unwrap_or_default();
-    let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/gameplay");
+    let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/gameplay");
 
     // The virtx server, fetched into virtx's cache the first time: a host that installed only
     // ailoy has none. The sandboxes it holds go when this program does.
     let client = Client::spawn_virtx([] as [&str; 0]).await?;
+    default_provider().write().unwrap().virtx = Some(client.clone());
 
-    // The image, built once: the game, and the free graphics, sounds and music it needs, and
-    // Python for `ttd.py`. The viewer's screen and its screenshots are the `display` abin's.
-    // The server answers a tag in its full form, as `docker.io/library/ailoy-gameplay:1`.
-    let images = client.list_image().await?;
-    if !images
-        .iter()
-        .any(|i| i.reference.rsplit('/').next() == Some(IMAGE))
-    {
-        println!("Building {IMAGE}, once; it takes a few minutes.");
-        let recipe = Recipe::new("debian:trixie-slim").step(
-            "apt-get update \
-            && apt-get install -y --no-install-recommends \
-                openttd openttd-opengfx openttd-opensfx openttd-openmsx python3 \
-            && rm -rf /var/lib/apt/lists/*",
-        );
-        client.build_image(recipe, IMAGE).complete(false).await?;
-    }
+    // The volume, made the first time and kept on the server: `409` says it is there already.
+    let files = match client.create_volume(Some("ailoy-gameplay")).await {
+        Err(e) if e.status() == Some(409) => client.get_volume("ailoy-gameplay").await?,
+        made => made?,
+    };
 
-    // The volumes, made the first time and kept on the server: `409` says one is there already.
-    let mut volumes = Vec::new();
-    for name in ["ailoy-gameplay", "ailoy-gameplay-artifacts"] {
-        volumes.push(match client.create_volume(Some(name)).await {
-            Err(e) if e.status() == Some(409) => client.get_volume(name).await?,
-            made => made?,
-        });
-    }
-    let [files, artifacts] = <[_; 2]>::try_from(volumes).unwrap();
-
-    // `shared/`, every file of it, onto the first.
+    // `shared/`, every file of it, onto it.
     let mut dirs = vec![(here.join("shared"), String::new())];
     while let Some((dir, at)) = dirs.pop() {
         for entry in std::fs::read_dir(&dir)? {
@@ -166,26 +134,9 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    let mut args = SandboxCreateArgs::new(IMAGE);
-    args.volumes = vec![
-        SandboxVolume {
-            volume: files.name().to_string(),
-            path: "/skills/openttd".to_string(),
-            readonly: true,
-        },
-        SandboxVolume {
-            volume: artifacts.name().to_string(),
-            path: "/artifacts".to_string(),
-            readonly: false,
-        },
-    ];
-    args.ports = vec![VNC_PORT];
-    args.abins = vec!["display".to_string()];
-    args.vcpus = Some(2);
-    args.memory_mib = Some(2048);
-    let sandbox = client.create_sandbox(&args).await?;
-
-    // An exec takes no environment of its own, so the settings go through `env`.
+    // The game, started in the background as the sandbox is made, for as long as the game runs.
+    // A process takes no environment of its own, so the settings go through `env`. `start.sh`
+    // says `ready` once the game is up, into `/tmp/start.log`, and `exited` follows if it ends.
     let mut start = vec!["env".to_string()];
     for name in GAME_SETTINGS {
         if let Ok(value) = std::env::var(name) {
@@ -194,32 +145,32 @@ async fn main() -> anyhow::Result<()> {
     }
     start.extend([
         "sh".to_string(),
-        "/skills/openttd/server/start.sh".to_string(),
+        "-c".to_string(),
+        "sh /skills/openttd/server/start.sh \"$@\" >/tmp/start.log 2>&1; \
+         echo exited >>/tmp/start.log"
+            .to_string(),
+        "start.sh".to_string(),
         size,
         password.clone(),
-        save,
     ]);
-    // The game is one job, running for as long as the game does; `start.sh` says `ready` once
-    // it is up. Leaving its log leaves the job running.
-    let mut game = sandbox.exec(&SandboxExecArgs::new(start)).log();
-    while let Some(entry) = game.next().await {
-        match entry?.entry {
-            SandboxJobEntry::Stdout(line) if line == "ready" => break,
-            SandboxJobEntry::Stdout(line) | SandboxJobEntry::Stderr(line) => println!("{line}"),
-            SandboxJobEntry::End(end) => bail!("OpenTTD did not start (exit {})", end.code),
-            SandboxJobEntry::Truncated {} => {}
-        }
-    }
-    let viewer = PortForwarder::open(&client, &sandbox.info().ports[0].url)?;
-    println!(
-        "OpenTTD is running. Watch it at vnc://{} (password: {password}).",
-        viewer.address()
+
+    // The image: the game, and the free graphics, sounds and music it needs, and Python for
+    // `ttd.py`. The viewer's screen and its screenshots are the `display` abin's. Built the
+    // first time a sandbox needs it, and kept on the virtx server for the next.
+    let recipe = Recipe::new("debian:trixie-slim").step(
+        "apt-get update \
+        && apt-get install -y --no-install-recommends \
+            openttd openttd-opengfx openttd-opensfx openttd-openmsx python3 \
+        && rm -rf /var/lib/apt/lists/*",
     );
-
-    let mut date = game_date(&sandbox).await?;
-    let until = year_of(&date)? + years;
-
-    let mut agent = AgentBuilder::new(
+    let sandbox = SandboxSpec::new(recipe)
+        .process(start)
+        .readonly_volume(files.name(), "/skills/openttd")
+        .port(VNC_PORT)
+        .abin("display")
+        .vcpus(2)
+        .memory_mib(2048);
+    let spec = AgentSpec::new(
         std::env::var("AILOY_MODEL").unwrap_or_else(|_| "anthropic/claude-sonnet-5".to_string()),
     )
     .instruction(concat!(
@@ -235,7 +186,7 @@ async fn main() -> anyhow::Result<()> {
         "vehicles, what each earns, and your plan. Update them as you go. Command output from ",
         "earlier rounds drops out of what you remember; the notes do not.",
     ))
-    .sandbox(sandbox.clone())
+    .sandbox(sandbox)
     .skill("/skills/openttd")
     // Many commands a round, each with its output: keep the last two rounds' results whole,
     // and of the screenshots the agent reads, the latest ten once more than thirty have
@@ -244,9 +195,31 @@ async fn main() -> anyhow::Result<()> {
         max_input_tokens: 80_000,
         preserve_recent_turns: 2,
         ..Default::default()
-    })
-    .build()
-    .await?;
+    });
+    println!("Making the sandbox; the first time, its image is built, which takes a few minutes.");
+    let agent = Agent::from_spec(spec, Vec::new()).await?;
+    let sandbox = client
+        .get_sandbox(agent.sandbox_id().context("the agent has a sandbox")?)
+        .await?;
+
+    let wait = "until grep -qx ready /tmp/start.log 2>/dev/null; do \
+        grep -qx exited /tmp/start.log 2>/dev/null && exit 1; sleep 0.5; done";
+    if exec(&sandbox, ["sh", "-c", wait], Some(300_000))
+        .await?
+        .code
+        != 0
+    {
+        let log = exec(&sandbox, ["cat", "/tmp/start.log"], None).await?;
+        bail!("OpenTTD did not start:\n{}", log.stdout);
+    }
+    let viewer = PortForwarder::open(&sandbox, VNC_PORT, PortSide::Sandbox, None).await?;
+    println!(
+        "OpenTTD is running. Watch it at vnc://{} (password: {password}).",
+        viewer.local()
+    );
+
+    let mut date = game_date(&sandbox).await?;
+    let until = year_of(&date)? + years;
 
     let mut prompt = format!(
         "It is {date}, and the game is yours until {until}-01-01. {goal}\n\n\
@@ -255,7 +228,7 @@ async fn main() -> anyhow::Result<()> {
     );
     for round in 1..=MAX_ROUNDS {
         println!("\n=== Round {round}: {date} ===\n");
-        play(&mut agent, &prompt).await?;
+        play(&agent, &prompt).await?;
 
         date = game_date(&sandbox).await?;
         if year_of(&date)? >= until {
@@ -276,29 +249,34 @@ async fn main() -> anyhow::Result<()> {
     .await?;
     print!("{}", out.stdout);
 
-    // The artifacts, every file of them, to `artifacts/` here.
+    // The sandbox's `/artifacts`, every file of it, to `artifacts/` here.
     let mut dirs = vec![String::new()];
     while let Some(at) = dirs.pop() {
         std::fs::create_dir_all(here.join("rust/artifacts").join(&at))?;
-        for entry in artifacts.read_dir(at.clone()).await? {
+        for entry in sandbox.read_dir(format!("artifacts/{at}")).await? {
             let from = format!("{at}{}", entry.name);
             if entry.metadata.is_dir {
                 dirs.push(format!("{from}/"));
             } else {
-                let bytes = artifacts.read_file(from.clone(), 0, None).await?;
+                let bytes = sandbox
+                    .read_file(format!("artifacts/{from}"), 0, None)
+                    .await?;
                 std::fs::write(here.join("rust/artifacts").join(&from), bytes)?;
             }
         }
     }
+    // The sandbox goes as the agent closes, and the game with it.
     println!("The game is still there to look at. Press Enter to stop.");
     tokio::task::spawn_blocking(|| std::io::stdin().read_line(&mut String::new())).await??;
+    drop(viewer);
+    agent.close().await?;
     Ok(())
 }
 
 /// Run one round of the agent, printing what it says and does.
-async fn play(agent: &mut Agent, prompt: &str) -> anyhow::Result<()> {
+async fn play(agent: &Agent, prompt: &str) -> anyhow::Result<()> {
     let query = Message::new(Role::User).with_contents([Part::text(prompt)]);
-    let mut stream = agent.run(query);
+    let mut stream = std::pin::pin!(agent.run(&query));
     while let Some(output) = stream.next().await {
         let output = output?;
         // The run ends on any other reason as well, and without this it ends in silence.

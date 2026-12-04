@@ -1,0 +1,287 @@
+use std::sync::Mutex;
+
+use futures::future::{BoxFuture, FutureExt as _};
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    agent::{AgentPutArgs, AgentState},
+    tool::MCPServerPutArgs,
+};
+
+/// A session as it is kept: its state, and who it is of.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionRecord {
+    pub state: AgentState,
+
+    /// The user the session is of, who alone reaches it as an app's user; none for one the
+    /// code managing the server started without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+}
+
+impl SessionRecord {
+    /// A session working from `state`, of `user`.
+    pub fn new(state: AgentState, user: Option<String>) -> Self {
+        SessionRecord { state, user }
+    }
+}
+
+/// Where a project on a server keeps the agents put to it, by name,
+/// each one's sessions, by id, the MCP servers it is given the tools of, by name, and the key
+/// its models of each org are called with, by the org: in memory ([`MemoryStore`]), in files, or in a database, as
+/// the server chooses. An `Err` is the store's own failure, not a refusal: what is not there is
+/// `None`, or `false`.
+pub trait AgentStore: Send + Sync {
+    /// Keep the agent `args` describes under `name`, in place of one already there, whose
+    /// sessions stay.
+    fn put_agent<'a>(&'a self, name: &'a str, args: &'a AgentPutArgs) -> BoxFuture<'a, Result<()>>;
+
+    /// The agent kept under `name`.
+    fn get_agent<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Option<AgentPutArgs>>>;
+
+    /// Every agent kept, in the order each name was first put.
+    fn list_agents(&self) -> BoxFuture<'_, Result<Vec<(String, AgentPutArgs)>>>;
+
+    /// Keep the agent `name` no longer, nor its sessions, which are answered, for their
+    /// sandboxes to be removed.
+    fn remove_agent<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Vec<SessionRecord>>>;
+
+    /// Keep `session` as a new session of the agent `agent`: `false`, keeping nothing, where
+    /// there is no such agent.
+    fn create_session<'a>(
+        &'a self,
+        agent: &'a str,
+        session: &'a SessionRecord,
+    ) -> BoxFuture<'a, Result<bool>>;
+
+    /// Keep `session` in place of the session of its id of the agent `agent`: `false`,
+    /// keeping nothing, where there is no such session, as one removed while its turn ran.
+    fn update_session<'a>(
+        &'a self,
+        agent: &'a str,
+        session: &'a SessionRecord,
+    ) -> BoxFuture<'a, Result<bool>>;
+
+    /// The session `id` of the agent `agent`.
+    fn get_session<'a>(
+        &'a self,
+        agent: &'a str,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<SessionRecord>>>;
+
+    /// Every session of the agent `agent`, in the order each was started: `None` where there
+    /// is no such agent.
+    fn list_sessions<'a>(
+        &'a self,
+        agent: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Vec<SessionRecord>>>>;
+
+    /// Keep the session `id` of the agent `agent` no longer, answering it, for its sandbox to
+    /// be removed.
+    fn remove_session<'a>(
+        &'a self,
+        agent: &'a str,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<SessionRecord>>>;
+
+    /// The session `id`, of whichever agent, with the name of its agent.
+    fn find_session<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<(String, SessionRecord)>>>;
+
+    /// Keep the MCP server `args` describes under `name`, in place of one already there.
+    fn put_mcp_server<'a>(
+        &'a self,
+        name: &'a str,
+        args: &'a MCPServerPutArgs,
+    ) -> BoxFuture<'a, Result<()>>;
+
+    /// Every MCP server kept, by name, in the order each name was first put.
+    fn list_mcp_servers(&self) -> BoxFuture<'_, Result<Vec<(String, MCPServerPutArgs)>>>;
+
+    /// Keep the MCP server `name` no longer: `false` where none is kept under it.
+    fn remove_mcp_server<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<bool>>;
+
+    /// Keep `key` as the one the models of `org` are called with, in place of one there.
+    fn put_model_key<'a>(&'a self, org: &'a str, key: &'a str) -> BoxFuture<'a, Result<()>>;
+
+    /// Every model key kept, by its org.
+    fn list_model_keys(&self) -> BoxFuture<'_, Result<Vec<(String, String)>>>;
+
+    /// Keep the model key of `org` no longer: `false` where none is kept for it.
+    fn remove_model_key<'a>(&'a self, org: &'a str) -> BoxFuture<'a, Result<bool>>;
+}
+
+type Result<T> = anyhow::Result<T>;
+
+/// Agents, sessions, MCP servers and model keys kept in memory, gone with the process.
+#[derive(Default)]
+pub struct MemoryStore {
+    agents: Mutex<IndexMap<String, Kept>>,
+    mcp_servers: Mutex<IndexMap<String, MCPServerPutArgs>>,
+    model_keys: Mutex<IndexMap<String, String>>,
+}
+
+/// An agent kept in memory, and its sessions by id.
+struct Kept {
+    args: AgentPutArgs,
+    sessions: IndexMap<String, SessionRecord>,
+}
+
+impl MemoryStore {
+    /// Answer `f` of the agents, as a future that is ready.
+    fn with<'a, T: Send + 'a>(
+        &'a self,
+        f: impl FnOnce(&mut IndexMap<String, Kept>) -> T,
+    ) -> BoxFuture<'a, Result<T>> {
+        let answer = f(&mut self.agents.lock().unwrap());
+        futures::future::ready(Ok(answer)).boxed()
+    }
+}
+
+impl AgentStore for MemoryStore {
+    fn put_agent<'a>(&'a self, name: &'a str, args: &'a AgentPutArgs) -> BoxFuture<'a, Result<()>> {
+        self.with(|agents| match agents.get_mut(name) {
+            Some(kept) => kept.args = args.clone(),
+            None => {
+                let sessions = IndexMap::new();
+                agents.insert(
+                    name.to_owned(),
+                    Kept {
+                        args: args.clone(),
+                        sessions,
+                    },
+                );
+            }
+        })
+    }
+
+    fn get_agent<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Option<AgentPutArgs>>> {
+        self.with(|agents| agents.get(name).map(|kept| kept.args.clone()))
+    }
+
+    fn list_agents(&self) -> BoxFuture<'_, Result<Vec<(String, AgentPutArgs)>>> {
+        self.with(|agents| {
+            (agents.iter())
+                .map(|(name, kept)| (name.clone(), kept.args.clone()))
+                .collect()
+        })
+    }
+
+    fn remove_agent<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Vec<SessionRecord>>> {
+        self.with(|agents| match agents.shift_remove(name) {
+            Some(kept) => kept.sessions.into_values().collect(),
+            None => Vec::new(),
+        })
+    }
+
+    fn create_session<'a>(
+        &'a self,
+        agent: &'a str,
+        session: &'a SessionRecord,
+    ) -> BoxFuture<'a, Result<bool>> {
+        self.with(|agents| match agents.get_mut(agent) {
+            Some(kept) => {
+                kept.sessions
+                    .insert(session.state.id.clone(), session.clone());
+                true
+            }
+            None => false,
+        })
+    }
+
+    fn update_session<'a>(
+        &'a self,
+        agent: &'a str,
+        session: &'a SessionRecord,
+    ) -> BoxFuture<'a, Result<bool>> {
+        self.with(|agents| {
+            let kept =
+                (agents.get_mut(agent)).and_then(|kept| kept.sessions.get_mut(&session.state.id));
+            match kept {
+                Some(kept) => {
+                    *kept = session.clone();
+                    true
+                }
+                None => false,
+            }
+        })
+    }
+
+    fn get_session<'a>(
+        &'a self,
+        agent: &'a str,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<SessionRecord>>> {
+        self.with(|agents| agents.get(agent)?.sessions.get(id).cloned())
+    }
+
+    fn list_sessions<'a>(
+        &'a self,
+        agent: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Vec<SessionRecord>>>> {
+        self.with(|agents| Some(agents.get(agent)?.sessions.values().cloned().collect()))
+    }
+
+    fn remove_session<'a>(
+        &'a self,
+        agent: &'a str,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<SessionRecord>>> {
+        self.with(|agents| agents.get_mut(agent)?.sessions.shift_remove(id))
+    }
+
+    fn find_session<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<(String, SessionRecord)>>> {
+        self.with(|agents| {
+            agents.iter().find_map(|(name, kept)| {
+                let session = kept.sessions.get(id)?;
+                Some((name.clone(), session.clone()))
+            })
+        })
+    }
+
+    fn put_mcp_server<'a>(
+        &'a self,
+        name: &'a str,
+        args: &'a MCPServerPutArgs,
+    ) -> BoxFuture<'a, Result<()>> {
+        let mut servers = self.mcp_servers.lock().unwrap();
+        servers.insert(name.to_owned(), args.clone());
+        futures::future::ready(Ok(())).boxed()
+    }
+
+    fn list_mcp_servers(&self) -> BoxFuture<'_, Result<Vec<(String, MCPServerPutArgs)>>> {
+        let servers = self.mcp_servers.lock().unwrap();
+        let listed = servers
+            .iter()
+            .map(|(name, args)| (name.clone(), args.clone()));
+        futures::future::ready(Ok(listed.collect())).boxed()
+    }
+
+    fn remove_mcp_server<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<bool>> {
+        let removed = self.mcp_servers.lock().unwrap().shift_remove(name);
+        futures::future::ready(Ok(removed.is_some())).boxed()
+    }
+
+    fn put_model_key<'a>(&'a self, org: &'a str, key: &'a str) -> BoxFuture<'a, Result<()>> {
+        let mut keys = self.model_keys.lock().unwrap();
+        keys.insert(org.to_owned(), key.to_owned());
+        futures::future::ready(Ok(())).boxed()
+    }
+
+    fn list_model_keys(&self) -> BoxFuture<'_, Result<Vec<(String, String)>>> {
+        let keys = self.model_keys.lock().unwrap();
+        let listed = keys.iter().map(|(org, key)| (org.clone(), key.clone()));
+        futures::future::ready(Ok(listed.collect())).boxed()
+    }
+
+    fn remove_model_key<'a>(&'a self, org: &'a str) -> BoxFuture<'a, Result<bool>> {
+        let removed = self.model_keys.lock().unwrap().shift_remove(org);
+        futures::future::ready(Ok(removed.is_some())).boxed()
+    }
+}

@@ -1,0 +1,307 @@
+use std::{io, process::Command};
+
+use futures::Stream;
+use http_over_x::{
+    Auth, Error,
+    http::{HeaderMap, HeaderName, HeaderValue},
+    segment,
+};
+
+use crate::{
+    agent::{
+        AgentListOutputItem, AgentPutArgs, AgentState, PROJECT_HEADER, SessionCreateArgs,
+        SessionListOutputItem,
+    },
+    message::{Message, MessageDeltaOutput},
+    model::{ModelKeyPutArgs, ModelListOutputItem},
+    project::{
+        AppAuth, ProjectCreateArgs, ProjectListOutputItem, ProjectMemberListOutputItem,
+        ProjectMemberSetArgs, Role,
+    },
+    tool::{MCPServerListOutputItem, MCPServerPutArgs, ToolDesc},
+};
+
+/// What the code that manages a server talks to it with: the tools and models a project is
+/// provided, the agents it keeps, and their sessions, each with the sandbox the server makes for
+/// it. The project is the one the `ailoy-project` header names, among the headers given or as
+/// [`set_project`](Self::set_project) sets it; the default project without one.
+pub struct Client {
+    inner: http_over_x::Client,
+}
+
+impl Client {
+    /// Serve `service` in this process, and talk to it over an in-memory pipe: `service` is
+    /// the server's admin router. No credentials are sent, and the service is dropped once
+    /// the client is. Must be called inside a tokio runtime.
+    #[cfg(feature = "embed")]
+    pub fn embed<S, B>(service: S) -> Client
+    where
+        S: tower_service::Service<
+                http_over_x::http::Request<hyper::body::Incoming>,
+                Response = http_over_x::http::Response<B>,
+            > + Clone
+            + Send
+            + 'static,
+        S::Future: Send + 'static,
+        S::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+        B: http_body::Body<Data = bytes::Bytes> + Send + 'static,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let inner = http_over_x::Client::embed(service);
+        Client { inner }
+    }
+
+    /// Start `command` as the server, and talk to it over its stdin and stdout. Must be called
+    /// inside a tokio runtime.
+    pub fn spawn(command: Command) -> io::Result<Client> {
+        let inner = http_over_x::Client::spawn(command)?;
+        Ok(Client { inner })
+    }
+
+    /// Reach the server at `url`, its base `http` or `https` URL, sending `auth`, the
+    /// credentials it wants, and `headers`, whatever else it asks of each request, with every
+    /// request. Refused when a token or a password would go in the clear: over `http` to any
+    /// host but this machine.
+    pub fn connect(url: &str, auth: Auth, headers: HeaderMap) -> Result<Client, Error> {
+        let inner = http_over_x::Client::connect(url, auth, headers)?;
+        Ok(Client { inner })
+    }
+
+    /// Name `project` in each request from now on, in place of an `ailoy-project` among the
+    /// headers given; with `None`, the one among those headers, or the default project. Refused
+    /// for a name no header carries.
+    pub fn set_project(&self, project: Option<&str>) -> Result<(), Error> {
+        let value = project.map(HeaderValue::from_str).transpose();
+        let value = value.map_err(|e| Error::Client(format!("not a project's name: {e}")))?;
+        let name = HeaderName::from_static(PROJECT_HEADER);
+        self.inner.set_header(name, value);
+        Ok(())
+    }
+
+    /// Every project this client's caller has a role in, with that role; every project, for the
+    /// server's admin.
+    pub async fn list_project(&self) -> Result<Vec<ProjectListOutputItem>, Error> {
+        self.inner.get("/projects/").await
+    }
+
+    /// Make the project `name`, its owner the caller, where they are a member's sign-in's user.
+    /// Refused for a name a project here has.
+    pub async fn create_project(
+        &self,
+        name: impl Into<String>,
+    ) -> Result<ProjectListOutputItem, Error> {
+        let args = ProjectCreateArgs { name: name.into() };
+        self.inner.post("/projects/", &args).await
+    }
+
+    /// Remove the project `name`, its agents and their sessions and sandboxes, where the caller
+    /// owns it.
+    pub async fn remove_project(&self, name: impl AsRef<str>) -> Result<(), Error> {
+        let path = format!("/projects/{}", segment(name.as_ref()));
+        self.inner.delete(&path).await
+    }
+
+    /// How the app users of the project `name` sign in, where the caller is a member: none,
+    /// where it lets none in.
+    pub async fn get_app_auth(&self, name: impl AsRef<str>) -> Result<Option<AppAuth>, Error> {
+        let path = format!("/projects/{}/app-auth", segment(name.as_ref()));
+        self.inner.get(&path).await
+    }
+
+    /// Let the app users of the project `name` sign in as `auth` says, where the caller owns
+    /// it. Refused for an issuer or a key set at no `https` URL, but on the server's loopback,
+    /// and where the server does not fetch the issuer's keys as it is set.
+    pub async fn set_app_auth(
+        &self,
+        name: impl AsRef<str>,
+        auth: &AppAuth,
+    ) -> Result<AppAuth, Error> {
+        let path = format!("/projects/{}/app-auth", segment(name.as_ref()));
+        self.inner.put(&path, auth).await
+    }
+
+    /// Let no app's user of the project `name` in, where the caller owns it.
+    pub async fn remove_app_auth(&self, name: impl AsRef<str>) -> Result<(), Error> {
+        let path = format!("/projects/{}/app-auth", segment(name.as_ref()));
+        self.inner.delete(&path).await
+    }
+
+    /// The members of the project `name`, where the caller is one.
+    pub async fn list_project_member(
+        &self,
+        name: impl AsRef<str>,
+    ) -> Result<Vec<ProjectMemberListOutputItem>, Error> {
+        let path = format!("/projects/{}/members/", segment(name.as_ref()));
+        self.inner.get(&path).await
+    }
+
+    /// Give `user` `role` in the project `name`, where the caller owns it.
+    pub async fn set_project_member(
+        &self,
+        name: impl AsRef<str>,
+        user: impl AsRef<str>,
+        role: Role,
+    ) -> Result<ProjectMemberListOutputItem, Error> {
+        let (name, user) = (segment(name.as_ref()), segment(user.as_ref()));
+        let path = format!("/projects/{name}/members/{user}");
+        self.inner.put(&path, &ProjectMemberSetArgs { role }).await
+    }
+
+    /// Take `user`'s role in the project `name` away, where the caller owns it: refused where
+    /// it would leave the project with no owner.
+    pub async fn remove_project_member(
+        &self,
+        name: impl AsRef<str>,
+        user: impl AsRef<str>,
+    ) -> Result<(), Error> {
+        let (name, user) = (segment(name.as_ref()), segment(user.as_ref()));
+        self.inner
+            .delete(&format!("/projects/{name}/members/{user}"))
+            .await
+    }
+
+    /// Every tool the server provides, as it describes each to a model. A spec names the ones
+    /// its agent uses.
+    pub async fn list_tool(&self) -> Result<Vec<ToolDesc>, Error> {
+        self.inner.get("/tools").await
+    }
+
+    /// Every org whose models the server makes. A spec names one of their models.
+    pub async fn list_model(&self) -> Result<Vec<ModelListOutputItem>, Error> {
+        self.inner.get("/models").await
+    }
+
+    /// Call the project's models of `org` with `key`, in place of one it had. Refused where
+    /// the server makes them with no key given them.
+    pub async fn put_model_key(
+        &self,
+        org: impl AsRef<str>,
+        key: impl Into<String>,
+    ) -> Result<ModelListOutputItem, Error> {
+        let path = format!("/models/{}/key", segment(org.as_ref()));
+        let args = ModelKeyPutArgs { key: key.into() };
+        self.inner.put(&path, &args).await
+    }
+
+    /// Keep no key for the project's models of `org`, which are then refused.
+    pub async fn remove_model_key(&self, org: impl AsRef<str>) -> Result<(), Error> {
+        let path = format!("/models/{}/key", segment(org.as_ref()));
+        self.inner.delete(&path).await
+    }
+
+    /// Every MCP server the project is given the tools of.
+    pub async fn list_mcp_server(&self) -> Result<Vec<MCPServerListOutputItem>, Error> {
+        self.inner.get("/mcp-servers/").await
+    }
+
+    /// Give the project the tools of the MCP server `args` describes, as `{name}__{tool}`, in
+    /// place of one under `name`, kept and reached again as the server is. Refused as the
+    /// server is not reached, or does not answer as an MCP server.
+    pub async fn put_mcp_server(
+        &self,
+        name: impl AsRef<str>,
+        args: &MCPServerPutArgs,
+    ) -> Result<MCPServerListOutputItem, Error> {
+        let path = format!("/mcp-servers/{}", segment(name.as_ref()));
+        self.inner.put(&path, args).await
+    }
+
+    /// Give the project the tools of the MCP server `name` no longer.
+    pub async fn remove_mcp_server(&self, name: impl AsRef<str>) -> Result<(), Error> {
+        let path = format!("/mcp-servers/{}", segment(name.as_ref()));
+        self.inner.delete(&path).await
+    }
+
+    /// Every agent the server keeps.
+    pub async fn list_agent(&self) -> Result<Vec<AgentListOutputItem>, Error> {
+        self.inner.get("/agents/").await
+    }
+
+    /// Keep the agent `args` describes under `name`, in place of one already there, whose
+    /// sessions stay. Refused when the server lacks a tool the spec names.
+    pub async fn put_agent(
+        &self,
+        name: impl AsRef<str>,
+        args: &AgentPutArgs,
+    ) -> Result<AgentListOutputItem, Error> {
+        let path = format!("/agents/{}", segment(name.as_ref()));
+        self.inner.put(&path, args).await
+    }
+
+    /// The agent `name`.
+    pub async fn get_agent(&self, name: impl AsRef<str>) -> Result<AgentListOutputItem, Error> {
+        let path = format!("/agents/{}", segment(name.as_ref()));
+        self.inner.get(&path).await
+    }
+
+    /// Keep the agent `name` no longer, nor its sessions and their sandboxes.
+    pub async fn remove_agent(&self, name: impl AsRef<str>) -> Result<(), Error> {
+        let path = format!("/agents/{}", segment(name.as_ref()));
+        self.inner.delete(&path).await
+    }
+
+    /// Start a session of the agent `agent`, as `args` describes it, with the sandbox the spec
+    /// names made on the server's virtx. The answer is its state, whose id, made by the server,
+    /// the session is known by. Refused when the spec's sandbox mounts a volume of its user and
+    /// `args` names none, and as virtx refuses making it.
+    pub async fn create_session(
+        &self,
+        agent: impl AsRef<str>,
+        args: &SessionCreateArgs,
+    ) -> Result<AgentState, Error> {
+        let path = format!("/agents/{}/sessions/", segment(agent.as_ref()));
+        self.inner.post(&path, args).await
+    }
+
+    /// Every session of the agent `agent`.
+    pub async fn list_session(
+        &self,
+        agent: impl AsRef<str>,
+    ) -> Result<Vec<SessionListOutputItem>, Error> {
+        let path = format!("/agents/{}/sessions/", segment(agent.as_ref()));
+        self.inner.get(&path).await
+    }
+
+    /// The state of the session `id` of the agent `agent`.
+    pub async fn get_session(
+        &self,
+        agent: impl AsRef<str>,
+        id: impl AsRef<str>,
+    ) -> Result<AgentState, Error> {
+        let (agent, id) = (segment(agent.as_ref()), segment(id.as_ref()));
+        let path = format!("/agents/{agent}/sessions/{id}");
+        self.inner.get(&path).await
+    }
+
+    /// Keep the session `id` of the agent `agent` no longer, nor its sandbox.
+    pub async fn remove_session(
+        &self,
+        agent: impl AsRef<str>,
+        id: impl AsRef<str>,
+    ) -> Result<(), Error> {
+        let (agent, id) = (segment(agent.as_ref()), segment(id.as_ref()));
+        let path = format!("/agents/{agent}/sessions/{id}");
+        self.inner.delete(&path).await
+    }
+
+    /// Run one turn of the session `id` of the agent `agent` on `query`, and stream what it
+    /// produces: the model's output as it is generated, and each tool's result whole, one delta
+    /// each. The server keeps the session's history once the turn ends, read or not. Refused
+    /// while the session has a turn running.
+    pub fn run_stream<'a>(
+        &'a self,
+        agent: impl AsRef<str>,
+        id: impl AsRef<str>,
+        query: &Message,
+    ) -> impl Stream<Item = Result<MessageDeltaOutput, Error>> + Send + 'a {
+        let (agent, id) = (segment(agent.as_ref()), segment(id.as_ref()));
+        super::run_stream(&self.inner, format!("/agents/{agent}/sessions/{id}"), query)
+    }
+}
+
+/// A client of the server `inner` reaches, however it was made.
+impl From<http_over_x::Client> for Client {
+    fn from(inner: http_over_x::Client) -> Self {
+        Client { inner }
+    }
+}

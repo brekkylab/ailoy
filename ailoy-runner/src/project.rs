@@ -1,0 +1,1111 @@
+//! Projects: what a server keeps, each with an [`AgentProvider`] of its own, its tools and
+//! models, and its own store of agents and sessions, and authenticator of app users. [`Projects`] holds them, those its [`Membership`] has,
+//! each made as it is first reached; makes and removes them, and gives and takes their members'
+//! roles, as the caller's own role lets. A request reaches the one it names in `ailoy-project`,
+//! as a [`Project`]: what
+//! keeps its agents, the MCP servers it is given the tools of and the keys its models are called
+//! with, and starts, runs and removes their sessions, each with its sandbox.
+
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex, RwLock},
+};
+
+use ailoy_core::{
+    agent::{
+        AgentListOutputItem, AgentProvider, AgentPutArgs, AgentState, AgentStore, MemoryStore,
+        Refusal, SandboxSpec, SessionListOutputItem, SessionRecord,
+    },
+    message::{Message, MessageDeltaOutput},
+    model::{ModelKeyProvider, ModelListOutputItem},
+    project::{AppAuth, ProjectListOutputItem, ProjectMemberListOutputItem, Role, is_project_name},
+    tool::{MCPServerListOutputItem, MCPServerPutArgs, ToolDesc},
+};
+use futures::{Stream, StreamExt as _};
+use sha2::{Digest as _, Sha256};
+use tracing::{Instrument as _, Span, field::Empty};
+
+use crate::{
+    agent::AgentRuntime,
+    membership::{Caller, Membership, MemoryMembership, ProjectRecord},
+    serve::{AppAuthenticator, Jwt},
+    tool::{MCPServer, MCPTransport},
+};
+
+/// Why a [`Project`] did not do what was asked.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Refused(#[from] Refusal),
+    /// No app's user is let in as asked, for the reason given.
+    #[error("{0}")]
+    Unauthorized(&'static str),
+    /// The project's sign-in failed, as its keys not fetched.
+    #[error("the sign-in: {0:#}")]
+    SignIn(anyhow::Error),
+    /// Args no change may be made with, for the reason given, as a name nothing may be kept
+    /// under.
+    #[error("{0}")]
+    InvalidArgs(String),
+    /// The caller has no role in the project, or not the one asked for: a project that is not
+    /// here is refused so too, not told apart.
+    #[error("{0}")]
+    Forbidden(String),
+    /// A project of this name is here already.
+    #[error("a project named {0:?} is here already")]
+    Conflict(String),
+    /// The change would leave the project with no owner.
+    #[error("the project {0:?} would be left with no owner")]
+    NoOwner(String),
+    /// The MCP server was not reached, or did not answer as one.
+    #[error("the MCP server: {0:#}")]
+    MCP(anyhow::Error),
+    /// The agent's model is called with the client's key, and none is given.
+    #[error("the agent's model is called with the client's key, and none is sent")]
+    NoModelKey,
+    /// What the session needs is not here, as a virtx to make its sandbox on, or its agent
+    /// cannot be made.
+    #[error("{0}")]
+    Unusable(String),
+    #[error("virtx: {0}")]
+    Virtx(#[from] virtx::Error),
+    /// The store's own failure.
+    #[error("the store: {0:#}")]
+    Store(anyhow::Error),
+}
+
+/// What makes a project as it is first reached, as a server sets it up: its store, its tools
+/// and models, its app auth set from its record then; and removes what it kept, as the project is. A function of the
+/// project's name is one, which keeps nothing to remove.
+pub trait ProjectMaker: Send + Sync {
+    /// The project `name`, which its [`Membership`] has.
+    fn make(&self, name: &str) -> anyhow::Result<Project>;
+
+    /// Remove what the project `name` kept, as its store's files: it is no longer reached.
+    fn remove(&self, _name: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+impl<F: Fn(&str) -> anyhow::Result<Project> + Send + Sync> ProjectMaker for F {
+    fn make(&self, name: &str) -> anyhow::Result<Project> {
+        self(name)
+    }
+}
+
+/// The projects a server has, as its [`Membership`] keeps them, each made by its
+/// [`ProjectMaker`] as it is first reached, and held from then on.
+pub struct Projects {
+    membership: Arc<dyn Membership>,
+    reached: Mutex<HashMap<String, Project>>,
+    /// Held while a project is made, so that one is made once.
+    making: tokio::sync::Mutex<()>,
+    maker: Box<dyn ProjectMaker>,
+}
+
+impl Projects {
+    /// The projects `membership` has, which `maker` makes.
+    pub fn new(membership: Arc<dyn Membership>, maker: impl ProjectMaker + 'static) -> Projects {
+        Projects {
+            membership,
+            reached: Mutex::new(HashMap::new()),
+            making: tokio::sync::Mutex::new(()),
+            maker: Box::new(maker),
+        }
+    }
+
+    /// `project` alone, with no members: what a program serves of its own project, to itself
+    /// as the admin, the default project as its name is
+    /// [`DEFAULT_PROJECT`](ailoy_core::agent::DEFAULT_PROJECT).
+    pub fn one(project: Project) -> Projects {
+        let name = project.name().to_owned();
+        Projects {
+            membership: Arc::new(MemoryMembership::of([name.as_str()])),
+            reached: Mutex::new(HashMap::from([(name, project)])),
+            making: tokio::sync::Mutex::new(()),
+            maker: Box::new(|name: &str| anyhow::bail!("no project {name:?} is made here")),
+        }
+    }
+
+    /// The project `name`, where `caller` may do there what takes `role`.
+    pub async fn get(&self, caller: &Caller, name: &str, role: Role) -> Result<Project, Error> {
+        self.record(caller, name, role).await?;
+        let project = self.reach(name).await.map_err(Error::Store)?;
+        project.ok_or_else(|| Error::Forbidden(format!("no project here is {name:?}")))
+    }
+
+    /// Every project `caller` has a role in, with that role; every one, for the admin.
+    pub async fn list(&self, caller: &Caller) -> Result<Vec<ProjectListOutputItem>, Error> {
+        let all = self.membership.projects().await.map_err(Error::Store)?;
+        let listed = all.into_iter().filter_map(|project| {
+            let role = match caller {
+                Caller::Admin => None,
+                Caller::User(user) => Some(*project.members.get(user)?),
+            };
+            Some(ProjectListOutputItem {
+                name: project.name,
+                role,
+            })
+        });
+        Ok(listed.collect())
+    }
+
+    /// Make the project `name`, `caller` its owner where they are a user: refused for a name
+    /// no project may have, or one here has.
+    pub async fn create(
+        &self,
+        caller: &Caller,
+        name: &str,
+    ) -> Result<ProjectListOutputItem, Error> {
+        if !is_project_name(name) {
+            let why = format!(
+                "{name:?} is not a project's name: lower-case letters, digits, '.', '_' and '-', \
+                 starting with neither '.' nor '-'"
+            );
+            return Err(Error::InvalidArgs(why));
+        }
+        let (members, role) = match caller {
+            Caller::Admin => (Default::default(), None),
+            Caller::User(user) => ([(user.clone(), Role::Owner)].into(), Some(Role::Owner)),
+        };
+        let project = ProjectRecord {
+            name: name.to_owned(),
+            members,
+            app_auth: None,
+        };
+        match self
+            .membership
+            .create(&project)
+            .await
+            .map_err(Error::Store)?
+        {
+            true => Ok(ProjectListOutputItem {
+                name: project.name,
+                role,
+            }),
+            false => Err(Error::Conflict(name.to_owned())),
+        }
+    }
+
+    /// Remove the project `name`, where `caller` owns it, with its agents, their sessions and
+    /// sandboxes, and what it kept.
+    pub async fn remove(&self, caller: &Caller, name: &str) -> Result<(), Error> {
+        self.record(caller, name, Role::Owner).await?;
+        if let Some(project) = self.reach(name).await.map_err(Error::Store)? {
+            for agent in project.list_agents().await? {
+                project.remove_agent(&agent.name).await?;
+            }
+        }
+        self.membership.remove(name).await.map_err(Error::Store)?;
+        self.reached.lock().unwrap().remove(name);
+        self.maker.remove(name).map_err(Error::Store)
+    }
+
+    /// The members of the project `name`, where `caller` is one.
+    pub async fn members(
+        &self,
+        caller: &Caller,
+        name: &str,
+    ) -> Result<Vec<ProjectMemberListOutputItem>, Error> {
+        let project = self.record(caller, name, Role::Member).await?;
+        let members = (project.members.into_iter())
+            .map(|(user, role)| ProjectMemberListOutputItem { user, role });
+        Ok(members.collect())
+    }
+
+    /// Give `user` `role` in the project `name`, or with `None` take theirs away, where
+    /// `caller` owns it: refused where it would leave a project that had an owner with none.
+    pub async fn set_member(
+        &self,
+        caller: &Caller,
+        name: &str,
+        user: &str,
+        role: Option<Role>,
+    ) -> Result<(), Error> {
+        let mut project = self.record(caller, name, Role::Owner).await?;
+        let owned = project.members.values().any(|had| *had == Role::Owner);
+        match role {
+            Some(role) => project.members.insert(user.to_owned(), role),
+            None => project.members.remove(user),
+        };
+        if owned && !project.members.values().any(|had| *had == Role::Owner) {
+            return Err(Error::NoOwner(name.to_owned()));
+        }
+        match self
+            .membership
+            .update(&project)
+            .await
+            .map_err(Error::Store)?
+        {
+            true => Ok(()),
+            false => Err(Error::Forbidden(format!("no project here is {name:?}"))),
+        }
+    }
+
+    /// How the app users of the project `name` sign in, where `caller` is a member of it.
+    pub async fn app_auth(&self, caller: &Caller, name: &str) -> Result<Option<AppAuth>, Error> {
+        Ok(self.record(caller, name, Role::Member).await?.app_auth)
+    }
+
+    /// Let the app users of the project `name` sign in as `auth` says, or with `None` let none
+    /// in, where `caller` owns it: refused for an issuer or a key set at no `https` URL, as the
+    /// server fetches its keys from there, but on this machine's loopback; and where its keys
+    /// are not fetched now, as the issuer is not reached or its discovery document names another.
+    pub async fn set_app_auth(
+        &self,
+        caller: &Caller,
+        name: &str,
+        auth: Option<AppAuth>,
+    ) -> Result<(), Error> {
+        let users = match &auth {
+            Some(auth) => {
+                let fetched_safely = |url: &str| match url::Url::parse(url) {
+                    Ok(url) if url.scheme() == "https" => true,
+                    Ok(url) if url.scheme() == "http" => match url.host() {
+                        Some(url::Host::Domain(domain)) => domain == "localhost",
+                        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                        None => false,
+                    },
+                    _ => false,
+                };
+                let urls = std::iter::once(&auth.issuer).chain(&auth.jwks_uri);
+                if let Some(url) = urls.into_iter().find(|url| !fetched_safely(url)) {
+                    let why = format!(
+                        "{url:?} is no https URL, as an issuer's keys are fetched from, nor one on \
+                         this machine's loopback"
+                    );
+                    return Err(Error::InvalidArgs(why));
+                }
+                // Its owner alone has the server reach the issuer.
+                self.record(caller, name, Role::Owner).await?;
+                let users = Jwt::from(auth);
+                let checked = users.check().await;
+                checked.map_err(|e| Error::InvalidArgs(format!("the issuer's keys: {e:#}")))?;
+                Some(users)
+            }
+            None => None,
+        };
+        // Held so that a project being made meanwhile is made with the record as it is updated.
+        let _making = self.making.lock().await;
+        let mut project = self.record(caller, name, Role::Owner).await?;
+        project.app_auth = auth;
+        if !self
+            .membership
+            .update(&project)
+            .await
+            .map_err(Error::Store)?
+        {
+            return Err(Error::Forbidden(format!("no project here is {name:?}")));
+        }
+        if let Some(reached) = self.reached.lock().unwrap().get(name) {
+            reached.let_in(users);
+        }
+        Ok(())
+    }
+
+    /// The project `name` as the membership keeps it, where `caller` may do there what takes
+    /// `role`: one that is not here is refused as one they may not reach.
+    async fn record(
+        &self,
+        caller: &Caller,
+        name: &str,
+        role: Role,
+    ) -> Result<ProjectRecord, Error> {
+        let project = self.membership.project(name).await.map_err(Error::Store)?;
+        match project {
+            Some(project) if caller.may(&project, role) => Ok(project),
+            _ => Err(Error::Forbidden(format!(
+                "no project here is {name:?} that this caller may reach so"
+            ))),
+        }
+    }
+
+    /// The project `name`, made as it is first reached, its app auth, model keys and MCP
+    /// servers set and reached again then: none, for a name the membership has no project of. An app's
+    /// request reaches it so, its user signed in by the project.
+    pub async fn reach(&self, name: &str) -> anyhow::Result<Option<Project>> {
+        if let Some(project) = self.reached.lock().unwrap().get(name) {
+            return Ok(Some(project.clone()));
+        }
+        let _making = self.making.lock().await;
+        if let Some(project) = self.reached.lock().unwrap().get(name) {
+            return Ok(Some(project.clone()));
+        }
+        let Some(record) = self.membership.project(name).await? else {
+            return Ok(None);
+        };
+        let project = self.maker.make(name)?;
+        project.let_in(record.app_auth.as_ref().map(Jwt::from));
+        for (org, key) in project.store().list_model_keys().await? {
+            if let Err(e) = project.provider.write().unwrap().models.set_key(&org, key) {
+                log::warn!("setting the key of '{org}' of the project '{name}': {e:#}");
+            }
+        }
+        for (server, args) in project.store().list_mcp_servers().await? {
+            if let Err(e) = project.connect_mcp_server(&server, &args).await {
+                log::warn!("reaching the MCP server '{server}' of the project '{name}': {e:#}");
+            }
+        }
+        let mut reached = self.reached.lock().unwrap();
+        reached.insert(name.to_owned(), project.clone());
+        Ok(Some(project))
+    }
+}
+
+/// One project, as a request reaches it: its provider, which its agents run with, its store,
+/// which keeps its agents and their sessions, and its authenticator, which names its app's
+/// users; with the sessions that have a turn running, and the sandboxes held for them, while
+/// this process runs.
+#[derive(Clone)]
+pub struct Project {
+    name: Arc<str>,
+    provider: Arc<RwLock<AgentProvider>>,
+    store: Arc<dyn AgentStore>,
+    /// Who an app's user is: none lets no app's user in.
+    app_authenticator: Arc<RwLock<Option<Arc<dyn AppAuthenticator>>>>,
+    /// The sessions with a turn running, by id.
+    running: Arc<Mutex<HashSet<String>>>,
+    /// The sandboxes of the sessions reached since this process began, by session id.
+    sandboxes: Arc<Mutex<HashMap<String, virtx::Sandbox>>>,
+}
+
+impl Project {
+    /// The project `name`, its agents run with `provider` and kept in memory, which lets no
+    /// app's user in.
+    pub fn new(name: &str, provider: Arc<RwLock<AgentProvider>>) -> Project {
+        Project {
+            name: name.into(),
+            provider,
+            store: Arc::new(MemoryStore::default()),
+            app_authenticator: Default::default(),
+            running: Default::default(),
+            sandboxes: Default::default(),
+        }
+    }
+
+    /// Keep its agents and their sessions in `store`.
+    pub fn with_store(mut self, store: Arc<dyn AgentStore>) -> Project {
+        self.store = store;
+        self
+    }
+
+    /// Let in the app users `authenticator` names: a sign-in for tests, which need no issuer
+    /// of JSON Web Tokens. A server's project lets in those its app auth names alone.
+    #[cfg(test)]
+    pub(crate) fn with_app_authenticator(
+        self,
+        authenticator: Arc<dyn AppAuthenticator>,
+    ) -> Project {
+        *self.app_authenticator.write().unwrap() = Some(authenticator);
+        self
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// What its agents run with.
+    pub fn provider(&self) -> &Arc<RwLock<AgentProvider>> {
+        &self.provider
+    }
+
+    /// Where its agents and sessions are kept.
+    pub fn store(&self) -> &Arc<dyn AgentStore> {
+        &self.store
+    }
+
+    /// Let in the app users `users` names, or with none let none in.
+    fn let_in(&self, users: Option<Jwt>) {
+        let users = users.map(|users| Arc::new(users) as Arc<dyn AppAuthenticator>);
+        *self.app_authenticator.write().unwrap() = users;
+    }
+
+    /// Every agent it keeps.
+    pub async fn list_agents(&self) -> Result<Vec<AgentListOutputItem>, Error> {
+        let agents = self.store().list_agents().await.map_err(Error::Store)?;
+        let agents = agents.into_iter();
+        Ok(agents
+            .map(|(name, args)| AgentListOutputItem::new(name, args))
+            .collect())
+    }
+
+    /// Keep the agent `args` describes under `name`: refused where it names a model or a tool
+    /// this project is not provided.
+    pub async fn put_agent(&self, name: &str, args: &AgentPutArgs) -> Result<(), Error> {
+        self.provider.read().unwrap().check_agent(args)?;
+        self.store()
+            .put_agent(name, args)
+            .await
+            .map_err(Error::Store)
+    }
+
+    pub async fn get_agent(&self, name: &str) -> Result<AgentPutArgs, Error> {
+        let args = self.store().get_agent(name).await.map_err(Error::Store)?;
+        Ok(args.ok_or_else(|| Refusal::NoAgent(name.to_owned()))?)
+    }
+
+    /// Keep the agent `name` no longer, nor its sessions, removing their sandboxes.
+    pub async fn remove_agent(&self, name: &str) -> Result<(), Error> {
+        let sessions = self
+            .store()
+            .remove_agent(name)
+            .await
+            .map_err(Error::Store)?;
+        for session in sessions {
+            self.remove_sandbox(&session).await;
+        }
+        Ok(())
+    }
+
+    /// Every tool it is provided, as each is described to a model.
+    pub fn list_tools(&self) -> Vec<ToolDesc> {
+        self.provider.read().unwrap().tools.descs()
+    }
+
+    /// Every org whose models it is provided.
+    pub fn list_models(&self) -> Vec<ModelListOutputItem> {
+        let provider = self.provider.read().unwrap();
+        let models = (provider.models.list()).map(|(org, set)| ModelListOutputItem {
+            org: org.to_owned(),
+            backend: set.name(),
+            takes_key: set.takes_key(org),
+            key_set: provider.models.has_key(org),
+        });
+        models.collect()
+    }
+
+    /// Call its models of `org` with `key`, in place of one it had, and keep it, to set it again
+    /// as the project is reached: refused where they are not made with a key given them.
+    /// Answers with the org, as [`list_models`](Self::list_models) does.
+    pub async fn put_model_key(&self, org: &str, key: &str) -> Result<ModelListOutputItem, Error> {
+        let set = self.provider.write().unwrap().models.set_key(org, key);
+        set.map_err(|_| Refusal::NoClientKey(org.to_owned()))?;
+        self.store()
+            .put_model_key(org, key)
+            .await
+            .map_err(Error::Store)?;
+        let listed = self
+            .list_models()
+            .into_iter()
+            .find(|model| model.org == org);
+        Ok(listed.expect("an org a key is set for is listed"))
+    }
+
+    /// Keep no key for its models of `org`, nor call them with one.
+    pub async fn remove_model_key(&self, org: &str) -> Result<(), Error> {
+        self.store()
+            .remove_model_key(org)
+            .await
+            .map_err(Error::Store)?;
+        self.provider.write().unwrap().models.remove_key(org);
+        Ok(())
+    }
+
+    /// Every MCP server it is given the tools of.
+    pub async fn list_mcp_servers(&self) -> Result<Vec<MCPServerListOutputItem>, Error> {
+        let servers = self
+            .store()
+            .list_mcp_servers()
+            .await
+            .map_err(Error::Store)?;
+        let descs = self.provider.read().unwrap().tools.descs();
+        let listed = servers.into_iter().map(|(name, args)| {
+            let prefix = MCPServer::name_prefix(&name);
+            let tools = (descs.iter())
+                .filter(|desc| desc.name.starts_with(&prefix))
+                .map(|desc| desc.name.clone());
+            MCPServerListOutputItem {
+                tools: tools.collect(),
+                url: args.url,
+                name,
+            }
+        });
+        Ok(listed.collect())
+    }
+
+    /// Be given the tools of the MCP server `args` describes, as `{name}__{tool}`, in place of
+    /// one kept under `name`; and keep it, to reach it again as the project is.
+    pub async fn put_mcp_server(
+        &self,
+        name: &str,
+        args: &MCPServerPutArgs,
+    ) -> Result<MCPServerListOutputItem, Error> {
+        let named =
+            !name.is_empty() && (name.bytes()).all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        if !named {
+            let why =
+                format!("{name:?} is not an MCP server's name: letters, digits and '-' alone");
+            return Err(Error::InvalidArgs(why));
+        }
+        let tools = self
+            .connect_mcp_server(name, args)
+            .await
+            .map_err(Error::MCP)?;
+        self.store()
+            .put_mcp_server(name, args)
+            .await
+            .map_err(Error::Store)?;
+        Ok(MCPServerListOutputItem {
+            name: name.to_owned(),
+            url: args.url.clone(),
+            tools,
+        })
+    }
+
+    /// Be given the tools of the MCP server `name` no longer, nor keep it.
+    pub async fn remove_mcp_server(&self, name: &str) -> Result<(), Error> {
+        self.store()
+            .remove_mcp_server(name)
+            .await
+            .map_err(Error::Store)?;
+        let prefix = MCPServer::name_prefix(name);
+        self.provider
+            .write()
+            .unwrap()
+            .tools
+            .remove_by_prefix(&prefix);
+        Ok(())
+    }
+
+    /// Start a session of the agent `agent`, of `user`, with `history`, working in the sandbox
+    /// its spec names, made as [`make_sandbox`](Self::make_sandbox) makes it.
+    pub async fn create_session(
+        &self,
+        agent: &str,
+        history: Vec<Message>,
+        user: Option<String>,
+    ) -> Result<AgentState, Error> {
+        let spec = self.get_agent(agent).await?.spec;
+        let sandbox = match spec.sandbox_of(&self.name, user.as_deref())? {
+            Some(sandbox) => Some(self.make_sandbox(&sandbox).await?),
+            None => None,
+        };
+
+        let mut state = AgentState::new().with_history(history);
+        state.sandbox_id = sandbox.as_ref().map(|sandbox| sandbox.id().to_owned());
+        let session = SessionRecord::new(state, user);
+        let kept = self.store().create_session(agent, &session).await;
+        match (&kept, sandbox) {
+            (Ok(true), Some(sandbox)) => self.hold_sandbox(&session.state.id, sandbox),
+            (_, Some(sandbox)) => drop(sandbox.remove().await),
+            (_, None) => {}
+        }
+        match kept.map_err(Error::Store)? {
+            true => Ok(session.state),
+            false => Err(Refusal::NoAgent(agent.to_owned()).into()),
+        }
+    }
+
+    /// Every session of the agent `agent`.
+    pub async fn list_sessions(&self, agent: &str) -> Result<Vec<SessionListOutputItem>, Error> {
+        let sessions = self
+            .store()
+            .list_sessions(agent)
+            .await
+            .map_err(Error::Store)?;
+        let sessions = sessions.ok_or_else(|| Refusal::NoAgent(agent.to_owned()))?;
+        let sessions = sessions.into_iter().map(|session| SessionListOutputItem {
+            message_count: session.state.history.len(),
+            id: session.state.id,
+        });
+        Ok(sessions.collect())
+    }
+
+    /// The session `id` of the agent `agent`.
+    pub async fn get_session(&self, agent: &str, id: &str) -> Result<SessionRecord, Error> {
+        let session = self
+            .store()
+            .get_session(agent, id)
+            .await
+            .map_err(Error::Store)?;
+        Ok(session.ok_or_else(|| Refusal::NoSession(id.to_owned()))?)
+    }
+
+    /// Keep the session `id` of the agent `agent` no longer, and remove its sandbox.
+    pub async fn remove_session(&self, agent: &str, id: &str) -> Result<(), Error> {
+        let removed = self.store().remove_session(agent, id).await;
+        if let Some(session) = removed.map_err(Error::Store)? {
+            self.remove_sandbox(&session).await;
+        }
+        Ok(())
+    }
+
+    /// The app's user `token` names, by the project's sign-in.
+    pub async fn app_user(&self, token: Option<&str>) -> Result<String, Error> {
+        let users = self.app_authenticator.read().unwrap().clone();
+        let users = users.ok_or(Error::Unauthorized("this project lets no app's user in"))?;
+        let token = token.ok_or(Error::Unauthorized("no bearer token is sent"))?;
+        match users.authenticate(token).await.map_err(Error::SignIn)? {
+            Some(user) => Ok(user),
+            None => Err(Error::Unauthorized(
+                "the token names no user of this project",
+            )),
+        }
+    }
+
+    /// The agent of the session `id`, where it is `user`'s: refused as for one not kept where it
+    /// is anyone else's.
+    pub async fn agent_of(&self, user: &str, id: &str) -> Result<String, Error> {
+        match self.store().find_session(id).await.map_err(Error::Store)? {
+            Some((agent, session)) if session.user.as_deref() == Some(user) => Ok(agent),
+            _ => Err(Refusal::NoSession(id.to_owned()).into()),
+        }
+    }
+
+    /// Run one turn of the session `id` of the agent `agent` on `query`, its model called with
+    /// `model_key` where the agent's is the client's, and stream what it produces. The turn runs
+    /// on a task of its own, so it ends, and the session keeps its history, whether or not the
+    /// stream is read to its end: the history is kept as each message is added to it, and once
+    /// more as the turn ends. A turn that fails partway ends the stream on its error, once the
+    /// session is free for the next. Refused while the session has a turn running.
+    pub async fn run_stream(
+        &self,
+        agent: &str,
+        id: &str,
+        query: Message,
+        model_key: Option<&str>,
+    ) -> Result<impl Stream<Item = anyhow::Result<MessageDeltaOutput>> + use<>, Error> {
+        self.begin_turn(id)?;
+        // The turn's span, its sandbox reached and its runtime made in it, then its model's
+        // calls and tools'.
+        let span = tracing::info_span!(
+            "invoke_agent",
+            otel.name = %format!("invoke_agent {agent}"),
+            otel.status_code = Empty,
+            otel.status_description = Empty,
+            gen_ai.operation.name = "invoke_agent",
+            gen_ai.agent.name = agent,
+            gen_ai.conversation.id = id,
+            ailoy.project = %self.name,
+            enduser.id = Empty,
+        );
+        let begun = self
+            .runtime(agent, id, model_key)
+            .instrument(span.clone())
+            .await;
+        let (mut runtime, mut session) = match begun {
+            Ok(begun) => begun,
+            Err(e) => {
+                span.record("otel.status_code", "ERROR");
+                span.record("otel.status_description", e.to_string());
+                self.end_turn(id);
+                return Err(e);
+            }
+        };
+        if let Some(user) = &session.user {
+            span.record("enduser.id", user.as_str());
+        }
+
+        // Each state to keep, kept in order on a task of its own, as the turn does not wait on it.
+        let (keeps, mut kept) = futures::channel::mpsc::unbounded::<AgentState>();
+        let keeper = {
+            let (store, agent) = (self.store.clone(), agent.to_owned());
+            tokio::spawn(async move {
+                while let Some(state) = kept.next().await {
+                    session.state = state;
+                    match store.update_session(&agent, &session).await {
+                        Ok(true) => {}
+                        // Removed while its turn ran: it stays removed.
+                        Ok(false) => break,
+                        Err(e) => log::warn!("keeping the session '{}': {e:#}", session.state.id),
+                    }
+                }
+            })
+        };
+        let noted = keeps.clone();
+        runtime.on_message(move |state| {
+            let _ = noted.unbounded_send(state.clone());
+        });
+
+        let (deltas, stream) = futures::channel::mpsc::unbounded();
+        let (project, id) = (self.clone(), id.to_owned());
+        tokio::spawn(
+            async move {
+                let mut failed = None;
+                {
+                    let mut turn = runtime.run_stream(query);
+                    while let Some(delta) = turn.next().await {
+                        match delta {
+                            // A reader gone leaves the turn to finish.
+                            Ok(delta) => drop(deltas.unbounded_send(Ok(delta))),
+                            Err(e) => failed = Some(e),
+                        }
+                    }
+                }
+                let _ = keeps.unbounded_send(runtime.state.clone());
+                drop((keeps, runtime));
+                let _ = keeper.await;
+                project.end_turn(&id);
+                if let Some(failed) = failed {
+                    let span = Span::current();
+                    span.record("otel.status_code", "ERROR");
+                    span.record("otel.status_description", format!("{failed:#}"));
+                    let _ = deltas.unbounded_send(Err(failed));
+                }
+            }
+            .instrument(span),
+        );
+        Ok(stream)
+    }
+
+    /// The runtime of a turn of the session `id` of the agent `agent`, with the session as it is
+    /// kept.
+    async fn runtime(
+        &self,
+        agent: &str,
+        id: &str,
+        model_key: Option<&str>,
+    ) -> Result<(AgentRuntime, SessionRecord), Error> {
+        let args = self.get_agent(agent).await?;
+        let model_key = match args.model_key_provider {
+            ModelKeyProvider::Project => None,
+            ModelKeyProvider::Client => Some(model_key.ok_or(Error::NoModelKey)?),
+        };
+        let session = self.get_session(agent, id).await?;
+        let sandbox = self.reach_sandbox(&session).await?;
+        let state = session.state.clone();
+        let made = AgentRuntime::try_in(&self.provider, args.spec, state, sandbox, model_key).await;
+        let runtime = made.map_err(|e| Error::Unusable(format!("{e:#}")))?;
+        Ok((runtime, session))
+    }
+
+    /// Connect to the MCP server `args` describes, and provide its tools as `{name}__{tool}`, in
+    /// place of those under `name`: answers with their names.
+    async fn connect_mcp_server(
+        &self,
+        name: &str,
+        args: &MCPServerPutArgs,
+    ) -> anyhow::Result<Vec<String>> {
+        let transport = MCPTransport::StreamableHTTP {
+            url: args.url.clone(),
+            headers: args.headers.clone(),
+        };
+        let server = MCPServer::connect(name, transport).await?;
+        let mut provider = self.provider.write().unwrap();
+        provider
+            .tools
+            .remove_by_prefix(&MCPServer::name_prefix(name));
+        Ok(provider.tools.set(server))
+    }
+
+    /// Begin a turn of the session `id`: refused while one runs in it, until
+    /// [`end_turn`](Self::end_turn).
+    fn begin_turn(&self, id: &str) -> Result<(), Refusal> {
+        match self.running.lock().unwrap().insert(id.to_owned()) {
+            true => Ok(()),
+            false => Err(Refusal::Busy(id.to_owned())),
+        }
+    }
+
+    /// End the turn running in the session `id`.
+    fn end_turn(&self, id: &str) {
+        self.running.lock().unwrap().remove(id);
+    }
+
+    /// Hold `sandbox` as the session `id`'s, for its turns to work in.
+    fn hold_sandbox(&self, id: &str, sandbox: virtx::Sandbox) {
+        self.sandboxes
+            .lock()
+            .unwrap()
+            .insert(id.to_owned(), sandbox);
+    }
+
+    /// Let go of the sandbox of the session `id`, answering it, if it was held.
+    fn release_sandbox(&self, id: &str) -> Option<virtx::Sandbox> {
+        self.sandboxes.lock().unwrap().remove(id)
+    }
+
+    /// The virtx its sandboxes are made on.
+    /// A sandbox made as `spec` says on the provider's virtx: each volume it mounts made first
+    /// where virtx has none, its image built where virtx has none, and its processes started,
+    /// none waited on.
+    async fn make_sandbox(&self, spec: &SandboxSpec) -> Result<virtx::Sandbox, Error> {
+        let virtx = self.virtx()?;
+        for volume in &spec.volumes {
+            let Err(missing) = virtx.get_volume(&volume.volume).await else {
+                continue;
+            };
+            if missing.status() != Some(404) {
+                return Err(missing.into());
+            }
+            match virtx.create_volume(Some(&volume.volume)).await {
+                // Made by another session meanwhile.
+                Err(e) if e.status() == Some(409) => {}
+                made => drop(made?),
+            }
+        }
+
+        // The image is tagged by what its recipe declares, so the same recipe finds it again.
+        let declared = serde_json::to_vec(&spec.image).expect("a recipe serializes");
+        let tag = format!(
+            "ailoy-recipe:{}",
+            hex::encode(&Sha256::digest(&declared)[..16])
+        );
+        let image = virtx::ImageName::Tag { tag: tag.clone() };
+        let sandbox = match virtx.create_sandbox(&spec.create_args(image)).await {
+            Err(e) if e.status() == Some(404) => {
+                let job = virtx.build_image(spec.image.clone(), &tag);
+                let digest = job.complete(false).await?;
+                let image = virtx::ImageName::Digest { digest };
+                virtx.create_sandbox(&spec.create_args(image)).await?
+            }
+            made => made?,
+        };
+
+        for cmd in &spec.processes {
+            if let Err(e) = sandbox.exec(&virtx::SandboxExecArgs::new(cmd)).await {
+                drop(sandbox.remove().await);
+                return Err(e.into());
+            }
+        }
+        Ok(sandbox)
+    }
+
+    fn virtx(&self) -> Result<virtx::Client, Error> {
+        let virtx = self.provider.read().unwrap().virtx.clone();
+        virtx
+            .ok_or_else(|| Error::Unusable("this project has no virtx to make a sandbox on".into()))
+    }
+
+    /// The sandbox of `session`, if it has one: the one held for it, or, since this process began
+    /// without it, reached again on virtx.
+    async fn reach_sandbox(
+        &self,
+        session: &SessionRecord,
+    ) -> Result<Option<virtx::Sandbox>, Error> {
+        let Some(sandbox_id) = &session.state.sandbox_id else {
+            return Ok(None);
+        };
+        let id = &session.state.id;
+        let held = self.sandboxes.lock().unwrap().get(id).cloned();
+        if let Some(held) = held {
+            return Ok(Some(held));
+        }
+        let sandbox = self.virtx()?.get_sandbox(sandbox_id).await?;
+        self.hold_sandbox(id, sandbox.clone());
+        Ok(Some(sandbox))
+    }
+
+    /// Remove the sandbox of `session`, if it has one. One already gone, or not reached, is as
+    /// good as removed.
+    async fn remove_sandbox(&self, session: &SessionRecord) {
+        let held = self.release_sandbox(&session.state.id);
+        let sandbox = match held {
+            Some(held) => Some(held),
+            None => self.reach_sandbox(session).await.ok().flatten(),
+        };
+        self.release_sandbox(&session.state.id);
+        if let Some(sandbox) = sandbox {
+            let _ = sandbox.remove().await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ailoy_core::agent::DEFAULT_PROJECT;
+
+    use super::*;
+    use crate::tool::r#impl::mcp::tests::served_over_http;
+
+    /// Projects whose `default`, its one, keeps what it keeps in `store`.
+    fn over(store: Arc<MemoryStore>) -> Projects {
+        let membership = Arc::new(MemoryMembership::of([DEFAULT_PROJECT]));
+        Projects::new(membership, move |name: &str| {
+            let provider = Arc::new(RwLock::new(AgentProvider::new()));
+            Ok(Project::new(name, provider).with_store(store.clone()))
+        })
+    }
+
+    /// The default project of `projects`, as the admin reaches it.
+    async fn default(projects: &Projects) -> Project {
+        let got = projects.get(&Caller::Admin, DEFAULT_PROJECT, Role::Member);
+        got.await.unwrap()
+    }
+
+    /// An MCP server put to a project gives it its tools, sent its headers, and is reached again
+    /// as the project is, until removed.
+    #[tokio::test]
+    async fn test_a_project_is_given_the_tools_of_an_mcp_server_put_to_it() {
+        let url = served_over_http("k").await;
+        let store = Arc::new(MemoryStore::default());
+        let project = default(&over(store.clone())).await;
+        let args = MCPServerPutArgs::new(&url).header("x-key", "k");
+        let put = project.put_mcp_server("search", &args).await.unwrap();
+        assert!(
+            put.tools.contains(&"search__echo".to_owned()),
+            "{:?}",
+            put.tools
+        );
+
+        // Another process over the same store reaches it again.
+        let again = default(&over(store)).await;
+        let listed = again.list_mcp_servers().await.unwrap();
+        assert_eq!(listed, [put]);
+        assert!(
+            again
+                .provider()
+                .read()
+                .unwrap()
+                .tools
+                .contains("search__echo")
+        );
+
+        again.remove_mcp_server("search").await.unwrap();
+        assert!(again.list_mcp_servers().await.unwrap().is_empty());
+        assert!(
+            !again
+                .provider()
+                .read()
+                .unwrap()
+                .tools
+                .contains("search__echo")
+        );
+    }
+
+    /// An MCP server is refused a name its tools' names would not tell apart, and as it is not
+    /// reached, and nothing of it is kept.
+    #[tokio::test]
+    async fn test_an_mcp_server_is_refused_a_bad_name_and_where_it_is_not_reached() {
+        let url = served_over_http("k").await;
+        let project = default(&over(Arc::default())).await;
+        let args = MCPServerPutArgs::new(&url).header("x-key", "k");
+        let refused = project.put_mcp_server("a__b", &args).await.err().unwrap();
+        assert!(matches!(refused, Error::InvalidArgs(_)), "{refused}");
+
+        let unkeyed = MCPServerPutArgs::new(&url);
+        let refused = project
+            .put_mcp_server("search", &unkeyed)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(refused, Error::MCP(_)), "{refused}");
+        assert!(project.list_mcp_servers().await.unwrap().is_empty());
+    }
+
+    /// A user makes a project they then own, and reach as no one else does until they give
+    /// others roles there; a member reaches it, an owner alone changes its members, and its last
+    /// owner stays.
+    #[tokio::test]
+    async fn test_a_project_is_reached_by_whom_it_gives_a_role() {
+        let projects = over(Arc::default());
+        let (alice, bob) = (Caller::User("alice".into()), Caller::User("bob".into()));
+        let made = projects.create(&alice, "acme").await.unwrap();
+        assert_eq!(made.role, Some(Role::Owner));
+        let refused = projects.create(&bob, "acme").await.err().unwrap();
+        assert!(matches!(refused, Error::Conflict(_)), "{refused}");
+        let refused = projects.create(&bob, "Acme").await.err().unwrap();
+        assert!(matches!(refused, Error::InvalidArgs(_)), "{refused}");
+
+        let refused = projects
+            .get(&bob, "acme", Role::Member)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(refused, Error::Forbidden(_)), "{refused}");
+        assert!(projects.list(&bob).await.unwrap().is_empty());
+
+        projects
+            .set_member(&alice, "acme", "bob", Some(Role::Member))
+            .await
+            .unwrap();
+        assert!(projects.get(&bob, "acme", Role::Member).await.is_ok());
+        let listed = projects.list(&bob).await.unwrap();
+        assert_eq!(
+            (listed[0].name.as_str(), listed[0].role),
+            ("acme", Some(Role::Member))
+        );
+        let refused = projects
+            .set_member(&bob, "acme", "carol", Some(Role::Member))
+            .await;
+        assert!(matches!(refused, Err(Error::Forbidden(_))));
+        let refused = projects.remove(&bob, "acme").await;
+        assert!(matches!(refused, Err(Error::Forbidden(_))));
+
+        let refused = projects.set_member(&alice, "acme", "alice", None).await;
+        assert!(matches!(refused, Err(Error::NoOwner(_))));
+        let members = projects.members(&bob, "acme").await.unwrap();
+        assert_eq!(members.len(), 2);
+
+        // The admin reaches every project, with no role of its own.
+        let all = projects.list(&Caller::Admin).await.unwrap();
+        let names: Vec<_> = all
+            .iter()
+            .map(|project| (project.name.as_str(), project.role))
+            .collect();
+        assert_eq!(names, [("acme", None), ("default", None)]);
+
+        projects.remove(&alice, "acme").await.unwrap();
+        assert!(projects.get(&alice, "acme", Role::Member).await.is_err());
+    }
+
+    /// A project's owner sets how its app users sign in, which its members read, at an https
+    /// issuer, or one on the loopback, whose keys are fetched as it is set; the project reached
+    /// is let its users in by it from then on, and none once it is taken away.
+    #[tokio::test]
+    async fn test_a_project_s_owner_sets_how_its_app_users_sign_in() {
+        use axum::{Json, routing::get};
+        use serde_json::json;
+
+        // An issuer on the loopback, whose discovery document names it, and a key set.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let document = json!({"issuer": issuer, "jwks_uri": format!("{issuer}/jwks")});
+        let keys = json!({"keys": [{"kty": "oct", "kid": "k1", "alg": "HS256", "k": "c2VjcmV0"}]});
+        let idp = axum::Router::new()
+            .route(
+                "/.well-known/openid-configuration",
+                get(move || async { Json(document) }),
+            )
+            .route("/jwks", get(move || async { Json(keys) }))
+            .route("/other/.well-known/openid-configuration", {
+                let named = json!({"issuer": "https://another.example", "jwks_uri": "x"});
+                get(move || async { Json(named) })
+            });
+        tokio::spawn(async move { axum::serve(listener, idp).await });
+
+        let projects = over(Arc::default());
+        let (alice, bob) = (Caller::User("alice".into()), Caller::User("bob".into()));
+        projects.create(&alice, "acme").await.unwrap();
+        projects
+            .set_member(&alice, "acme", "bob", Some(Role::Member))
+            .await
+            .unwrap();
+        let reached = projects.get(&alice, "acme", Role::Member).await.unwrap();
+        let let_in = || reached.app_authenticator.read().unwrap().is_some();
+        assert!(!let_in());
+
+        let auth = AppAuth::new(&issuer, "my-app");
+        let refused = projects
+            .set_app_auth(&bob, "acme", Some(auth.clone()))
+            .await;
+        assert!(matches!(refused, Err(Error::Forbidden(_))));
+        for wrong in [
+            // Neither https nor on the loopback.
+            "http://10.0.0.1".to_owned(),
+            // Not reached.
+            "http://127.0.0.1:1".to_owned(),
+            // No discovery document there.
+            format!("{issuer}/none"),
+            // A discovery document of another issuer.
+            format!("{issuer}/other"),
+        ] {
+            let wrong = AppAuth::new(&wrong, "my-app");
+            let refused = projects.set_app_auth(&alice, "acme", Some(wrong)).await;
+            assert!(matches!(refused, Err(Error::InvalidArgs(_))), "{refused:?}");
+        }
+        assert_eq!(projects.app_auth(&bob, "acme").await.unwrap(), None);
+
+        projects
+            .set_app_auth(&alice, "acme", Some(auth.clone()))
+            .await
+            .unwrap();
+        assert_eq!(projects.app_auth(&bob, "acme").await.unwrap(), Some(auth));
+        assert!(let_in());
+
+        projects.set_app_auth(&alice, "acme", None).await.unwrap();
+        assert_eq!(projects.app_auth(&bob, "acme").await.unwrap(), None);
+        assert!(!let_in());
+    }
+}

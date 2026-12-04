@@ -10,10 +10,9 @@
 // AI) that the three sides share, goes each run onto a volume of the virtx server mounted at
 // `/skills/openttd`.
 //
-// * The volume `ailoy-gameplay-artifacts` at `/artifacts`, writable — the agent's notes, the
-//   screenshots it took, the saved games in `user/openttd/save/` (the last as
-//   `ailoy-final.sav`), and the logs. It stays on the server between runs, and is copied to
-//   `artifacts/` here at the end.
+// * `/artifacts` in the sandbox — the agent's notes, the screenshots it took, the saved games in
+//   `user/openttd/save/` (the last as `ailoy-final.sav`), and the logs, copied to `artifacts/`
+//   here at the end.
 //
 // Watch at the `vnc://` address it prints (Screen Sharing on macOS, or any VNC viewer) with
 // the password `openttd`.
@@ -25,14 +24,12 @@
 //   screenshots when it looks, so it should take images.
 // * `OPENTTD_YEARS` — how many years of the game the agent plays, `3` by default. A game month
 //   takes a minute to pass.
-// * `OPENTTD_SAVE` — a saved game in `user/openttd/save/` of the artifacts to go on with, such
-//   as `ailoy-final.sav`, rather than a new game.
 // * `OPENTTD_SEED`, `OPENTTD_YEAR`, `OPENTTD_MAP_X`, `OPENTTD_MAP_Y` — the new game's random
 //   seed, its first year (`1950`), and its size as powers of two (`8`, 256 tiles).
 // * `OPENTTD_SIZE` — the viewer's display, `1280x720` by default.
 // * `OPENTTD_VNC_PASSWORD` — the viewer's password, `openttd` by default.
 //
-// `npm install` here first, after building the addon (`npm run build` in `bindings/node`).
+// `npm install` here first, after building the addon (`npm run build` in `ailoy-node`).
 
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
@@ -48,11 +45,25 @@ const SHARED = resolve(HERE, '../shared')
 // What a run reads and writes, beside this file.
 const PROJECT = HERE
 
-const { AgentBuilder } = ailoy
-const { Client, PortForwarder, Recipe } = virtx
+const { Agent, setVirtx } = ailoy
+const { Client, PortForwarder } = virtx
 
-// The image the sandbox boots, built once on the virtx server and kept under this tag.
-const IMAGE = 'ailoy-gameplay:1'
+// The image the sandbox boots: the game, and the free graphics, sounds and music it needs, and
+// Python for `ttd.py`. The viewer's screen and its screenshots are the `display` abin's. Built the
+// first time a sandbox needs it, and kept on the virtx server for the next.
+const RECIPE = {
+  v: 1,
+  base: 'debian:trixie-slim',
+  steps: [
+    {
+      run:
+        'apt-get update ' +
+        '&& apt-get install -y --no-install-recommends ' +
+        'openttd openttd-opengfx openttd-opensfx openttd-openmsx python3 ' +
+        '&& rm -rf /var/lib/apt/lists/*',
+    },
+  ],
+}
 
 // The VNC server's port in the sandbox.
 const VNC_PORT = 5900
@@ -101,122 +112,114 @@ async function main(goal) {
   if (!Number.isInteger(years)) throw new Error('OPENTTD_YEARS is a number of years')
   const size = process.env.OPENTTD_SIZE ?? '1280x720'
   const password = process.env.OPENTTD_VNC_PASSWORD ?? 'openttd'
-  const save = process.env.OPENTTD_SAVE ?? ''
 
   // The virtx server, fetched into virtx's cache the first time: a host that installed only
   // ailoy has none. The sandboxes it holds go when it is closed.
   const client = Client.spawn()
+  setVirtx(client)
 
-  // The image, built once: the game, and the free graphics, sounds and music it needs, and
-  // Python for `ttd.py`. The viewer's screen and its screenshots are the `display` abin's.
-  // The server answers a tag in its full form, as `docker.io/library/ailoy-gameplay:1`.
-  if (!(await client.listImage()).some((image) => image.reference.split('/').pop() === IMAGE)) {
-    console.log(`Building ${IMAGE}, once; it takes a few minutes.`)
-    const recipe = new Recipe('debian:trixie-slim').run(
-      'apt-get update ' +
-        '&& apt-get install -y --no-install-recommends ' +
-        'openttd openttd-opengfx openttd-opensfx openttd-openmsx python3 ' +
-        '&& rm -rf /var/lib/apt/lists/*',
-    )
-    await client.buildImage(recipe, IMAGE).complete()
-  }
+  // The volume, made the first time and kept on the server: `409` says it is there already.
+  const files = await client.createVolume('ailoy-gameplay').catch((e) => {
+    if (e.status !== 409) throw e
+    return client.getVolume('ailoy-gameplay')
+  })
 
-  // The volumes, made the first time and kept on the server: `409` says one is there already.
-  const volumes = []
-  for (const name of ['ailoy-gameplay', 'ailoy-gameplay-artifacts']) {
-    volumes.push(await client.createVolume(name).catch((e) => {
-      if (e.status !== 409) throw e
-      return client.getVolume(name)
-    }))
-  }
-  const [files, artifacts] = volumes
-
-  // `shared/`, every file of it, onto the first.
+  // `shared/`, every file of it, onto it.
   for (const to of readdirSync(SHARED, { recursive: true }).sort()) {
     const path = join(SHARED, to)
     if (statSync(path).isDirectory()) await files.createDirAll(to)
     else await files.writeFile(to, readFileSync(path))
   }
 
-  const sandbox = await client.createSandbox(IMAGE, {
-    volumes: [
-      { volume: files, path: '/skills/openttd', readonly: true },
-      { volume: artifacts, path: '/artifacts' },
-    ],
-    ports: [VNC_PORT],
-    abins: ['display'],
-    vcpus: 2,
-    memoryMib: 2048,
-  })
-
-  // An exec takes no environment of its own, so the settings go through `env`.
+  // The game, started in the background as the sandbox is made, for as long as the game runs.
+  // A process takes no environment of its own, so the settings go through `env`. `start.sh` says
+  // `ready` once the game is up, into `/tmp/start.log`, and `exited` follows if it ends.
   const start = ['env']
   for (const name of GAME_SETTINGS) {
     if (process.env[name] !== undefined) start.push(`${name}=${process.env[name]}`)
   }
-  start.push('sh', '/skills/openttd/server/start.sh', size, password, save)
-  // The game is one job, running for as long as the game does; `start.sh` says `ready` once it
-  // is up. Leaving its log leaves the job running.
-  for await (const entry of sandbox.exec(start)) {
-    if (entry.stdout === 'ready') break
-    if ('stdout' in entry) console.log(entry.stdout)
-    else if ('stderr' in entry) console.log(entry.stderr)
-    else if ('end' in entry) throw new Error(`OpenTTD did not start (exit ${entry.end.code})`)
+  start.push(
+    'sh',
+    '-c',
+    'sh /skills/openttd/server/start.sh "$@" >/tmp/start.log 2>&1; echo exited >>/tmp/start.log',
+    'start.sh',
+    size,
+    password,
+  )
+  const spec = {
+    model: process.env.AILOY_MODEL ?? 'anthropic/claude-sonnet-5',
+    instruction: INSTRUCTION,
+    skills: ['/skills/openttd'],
+    // Many commands a round, each with its output: keep the last two rounds' results whole, and
+    // of the screenshots the agent reads, the latest ten once more than thirty have built up.
+    truncation: { max_input_tokens: 80_000, preserve_recent_turns: 2 },
+    sandbox: {
+      image: RECIPE,
+      processes: [start],
+      volumes: [{ volume: files.name, path: '/skills/openttd', readonly: true }],
+      ports: [VNC_PORT],
+      abins: ['display'],
+      vcpus: 2,
+      memory_mib: 2048,
+    },
   }
-  const viewer = PortForwarder.open(client, sandbox.ports[0].url)
-  console.log(`OpenTTD is running. Watch it at vnc://${viewer.address} (password: ${password}).`)
-
-  let date = await gameDate(sandbox)
-  const until = yearOf(date) + years
-
-  const agent = await new AgentBuilder(process.env.AILOY_MODEL ?? 'anthropic/claude-sonnet-5')
-    .instruction(INSTRUCTION)
-    .sandbox(sandbox)
-    .skill('/skills/openttd')
-    // Many commands a round, each with its output: keep the last two rounds' results
-    // whole, and of the screenshots the agent reads, the latest ten once more than
-    // thirty have built up.
-    .truncation({ maxInputTokens: 80_000, preserveRecentTurns: 2 })
-    .build()
-
-  let prompt =
-    `It is ${date}, and the game is yours until ${until}-01-01. ${goal}\n\n` +
-    'Start by reading the skill, then look at the company, the largest towns and the ' +
-    'industries, and build a first route that will earn.'
-  for (let round = 1; round <= MAX_ROUNDS; round++) {
-    console.log(`\n=== Round ${round}: ${date} ===\n`)
-    await play(agent, prompt)
-
-    date = await gameDate(sandbox)
-    if (yearOf(date) >= until) {
-      console.log(`\n=== The game has reached ${date} ===`)
-      break
+  console.log('Making the sandbox; the first time, its image is built, which takes a few minutes.')
+  const agent = await Agent.fromSpec(spec)
+  try {
+    const sandbox = await client.getSandbox(agent.sandboxId)
+    const wait =
+      'until grep -qx ready /tmp/start.log 2>/dev/null; do ' +
+      'grep -qx exited /tmp/start.log 2>/dev/null && exit 1; sleep 0.5; done'
+    if ((await sandbox.exec(['sh', '-c', wait], { timeoutMs: 300_000 }).complete()) !== 0) {
+      console.error(await sandbox.readText('tmp/start.log'))
+      throw new Error('OpenTTD did not start')
     }
-    prompt =
-      `It is ${date}; the game is yours until ${until}-01-01. Go on: read your notes, check ` +
-      'the report, then fix what needs fixing, grow what earns, and let time pass.'
-  }
+    const viewer = await PortForwarder.open(sandbox, VNC_PORT)
+    console.log(`OpenTTD is running. Watch it at vnc://${viewer.local} (password: ${password}).`)
 
-  const saving = sandbox.exec(['python3', '/skills/openttd/ttd.py', 'save', 'ailoy-final'], { timeoutMs: 60_000 })
-  for await (const entry of saving) if ('stdout' in entry) console.log(entry.stdout)
+    let date = await gameDate(sandbox)
+    const until = yearOf(date) + years
 
-  // The artifacts, every file of them, to `artifacts/` here.
-  const dirs = ['']
-  while (dirs.length) {
-    const at = dirs.pop()
-    mkdirSync(join(PROJECT, 'artifacts', at), { recursive: true })
-    for (const entry of await artifacts.readDir(at)) {
-      if (entry.metadata.isDir) dirs.push(`${at}${entry.name}/`)
-      else writeFileSync(join(PROJECT, 'artifacts', at, entry.name), await artifacts.readFile(`${at}${entry.name}`))
+    let prompt =
+      `It is ${date}, and the game is yours until ${until}-01-01. ${goal}\n\n` +
+      'Start by reading the skill, then look at the company, the largest towns and the ' +
+      'industries, and build a first route that will earn.'
+    for (let round = 1; round <= MAX_ROUNDS; round++) {
+      console.log(`\n=== Round ${round}: ${date} ===\n`)
+      await play(agent, prompt)
+
+      date = await gameDate(sandbox)
+      if (yearOf(date) >= until) {
+        console.log(`\n=== The game has reached ${date} ===`)
+        break
+      }
+      prompt =
+        `It is ${date}; the game is yours until ${until}-01-01. Go on: read your notes, check ` +
+        'the report, then fix what needs fixing, grow what earns, and let time pass.'
     }
-  }
-  const rl = createInterface({ input: process.stdin, output: process.stdout })
-  await rl.question('The game is still there to look at. Press Enter to stop.\n')
-  rl.close()
 
-  await agent.close()
-  viewer.close()
-  await client.close()
+    const saving = sandbox.exec(['python3', '/skills/openttd/ttd.py', 'save', 'ailoy-final'], { timeoutMs: 60_000 })
+    for await (const entry of saving) if ('stdout' in entry) console.log(entry.stdout)
+
+    // The sandbox's `/artifacts`, every file of it, to `artifacts/` here.
+    const dirs = ['']
+    while (dirs.length) {
+      const at = dirs.pop()
+      mkdirSync(join(PROJECT, 'artifacts', at), { recursive: true })
+      for (const entry of await sandbox.readDir(`artifacts/${at}`)) {
+        if (entry.metadata.isDir) dirs.push(`${at}${entry.name}/`)
+        else writeFileSync(join(PROJECT, 'artifacts', at, entry.name), await sandbox.readFile(`artifacts/${at}${entry.name}`))
+      }
+    }
+    // The sandbox goes as the agent closes, and the game with it.
+    const rl = createInterface({ input: process.stdin, output: process.stdout })
+    await rl.question('The game is still there to look at. Press Enter to stop.\n')
+    rl.close()
+    viewer.close()
+  } finally {
+    await agent.close()
+    await client.close()
+  }
 }
 
 // Run one round of the agent, printing what it says and does.
