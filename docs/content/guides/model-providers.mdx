@@ -58,13 +58,15 @@ A backend is how Ailoy reaches the model. Each org uses one backend at a time:
 
 | Backend | Runs the model through | Needs |
 | --- | --- | --- |
-| `cli` | The org's CLI: Claude Code (`claude`), Codex (`codex`) or Gemini CLI (`gemini`) | The CLI on `PATH`, logged in |
+| `cli` | The org's CLI: Claude Code (`claude`), Codex (`codex`) or Gemini CLI (`gemini`) | The CLI on `PATH`, logged in. Claude Code and Codex run on the login even when a key is set |
 | `api` | The org's own API | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`, `KIMI_API_KEY` (or `MOONSHOT_API_KEY`), `ZAI_API_KEY`, `DASHSCOPE_API_KEY` (Qwen) or `EXAONE_API_KEY` |
 | `bedrock` | Amazon Bedrock | `AWS_BEARER_TOKEN_BEDROCK`; the region from `AWS_REGION`, then `AWS_DEFAULT_REGION`, else `us-east-1` |
 | `openrouter` | OpenRouter | `OPENROUTER_API_KEY` |
 | `self-hosted` | A server you run that serves the OpenAI-compatible Chat Completions API: vLLM, llama-server, Ollama, LM Studio or SGLang | `SELF_HOSTED_BASE_URL`, plus `SELF_HOSTED_API_KEY` if the server requires one |
 
-By default, Claude, GPT and Gemini use `cli`, and the other orgs in [Name a model](#name-a-model) use `api`. Ailoy reads keys from the environment when it builds the model, so set them before you call `build()`.
+By default, Claude and GPT use `cli` when their CLI is logged in, else `api` when their key is set, else `cli`. Gemini uses `cli`, and the other orgs in [Name a model](#name-a-model) use `api`. Ailoy decides an org's default the first time the org is used, when you build a model or call `get_lang_model_provider`, and keeps it, so set keys and log in before then. `get_lang_model_provider` shows the backend it chose; `remove_lang_model_provider` lets the org decide again on its next use. A model given as the org alone, such as `anthropic`, runs only on `cli`.
+
+`cli` leaves out what the CLI would take from the environment instead of its login: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL` and `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX` or `CLAUDE_CODE_USE_FOUNDRY` for Claude Code, and `OPENAI_BASE_URL` for Codex.
 
 `cli` and `api` support only the orgs in [Name a model](#name-a-model). `bedrock`, `openrouter` and `self-hosted` work for any org, such as `meta-llama` or `mistralai`. An org outside that table has no default backend: set one with `set_lang_model_provider` before you build its model, or the build fails. Which backends support which orgs:
 
@@ -414,7 +416,7 @@ In Python and Node.js, the factory itself must return the model directly, not an
 | Error | Cause and fix |
 | --- | --- |
 | `failed to start the claude CLI` (or `codex`, `gemini`), on the first turn | The CLI isn't installed, or isn't on the `PATH` of your program. Install it ([Option A: log in to a CLI](/docs/guides/installation/#option-a-log-in-to-a-cli-no-api-key)), or switch the org to `api`. |
-| The CLI's own error on the first turn, such as Claude Code's "Not logged in" | Log in: `claude auth login`, `codex login`, or run `gemini` and sign in. Codex is read from its `auth.json` (in `$CODEX_HOME`, `~/.codex` by default), so a login kept in the system keyring (`cli_auth_credentials_store`) isn't found. |
+| The CLI's own error on the first turn, such as Claude Code's "Not logged in" | Log in: `claude auth login`, `codex login`, or run `gemini` and sign in. Codex is read from its `auth.json` (in `$CODEX_HOME`, `~/.codex` by default), so a login kept in the system keyring (`cli_auth_credentials_store`) isn't found. A key in the environment doesn't count as a login for Claude Code or Codex: to run on the key, switch the org to `api`. |
 | `ANTHROPIC_API_KEY is not set` (or another `…_API_KEY`), at `build()` | Set the variable before building the agent; a blank one counts as unset. [Backends](#backends) lists each org's variable. |
 | `'<org>' has no CLI`, or `'<org>' has no API of its own` | Only `anthropic`, `openai` and `google` have a CLI, and `api` knows only the orgs in [Name a model](#name-a-model). Use `bedrock`, `openrouter` or `self-hosted` for any other. |
 | `no provider set for lang model org '<org>'` | The org has no default backend. Set one with `set_lang_model_provider` first. |
