@@ -12,7 +12,6 @@ use std::{
     sync::{Mutex, PoisonError},
 };
 
-use ailoy::agent::default_provider;
 use napi::{
     Env,
     bindgen_prelude::{Function, FunctionRef, Object},
@@ -68,8 +67,6 @@ pub fn set_virtx(
     #[napi(ts_arg_type = "Client | null")] client: Option<Object<'_>>,
 ) -> Result<()> {
     let client = client.map(|given| self::client(env, &given)).transpose()?;
-    let before = std::mem::replace(&mut default_provider().write().unwrap().virtx, client);
-    // Let go of the one before off this thread: a last hold waits there for its session to end.
-    std::thread::spawn(move || drop(before));
+    ailoy::agent::set_virtx(client);
     Ok(())
 }
