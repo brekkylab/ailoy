@@ -516,6 +516,20 @@ mod tests {
     }
 
     #[test]
+    fn parse_chunk_continues_a_call_after_an_empty_id() {
+        let out = accumulate(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"f","arguments":"{\"a\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"","function":{"arguments":"\"b\"}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+        ])
+        .unwrap();
+        assert_eq!(
+            out.message.tool_calls,
+            Some(vec![Part::function("call_1", "f", to_value!({"a": "b"}))])
+        );
+    }
+
+    #[test]
     fn parse_chunk_maps_finish_reasons() {
         let cases = [
             ("stop", FinishReason::Stop {}),
@@ -615,6 +629,27 @@ mod tests {
     }
 
     #[test]
+    fn chat_messages_sends_user_values_as_text_and_images_as_urls() {
+        let messages = [Message::new(Role::User).with_contents([
+            Part::value(to_value!({"k": 1})),
+            Part::image_embedded("image/png", crate::datatype::Bytes::from(b"abc".to_vec()))
+                .unwrap(),
+            Part::image_url("https://example.com/pic.png".into()).unwrap(),
+        ])];
+        assert_eq!(
+            chat_messages(&messages).unwrap(),
+            vec![to_value!({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "{\"k\":1}"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,YWJj"}},
+                    {"type": "image_url", "image_url": {"url": "https://example.com/pic.png"}},
+                ],
+            })]
+        );
+    }
+
+    #[test]
     fn chat_messages_does_not_send_thinking_back() {
         let messages = [Message::new(Role::Assistant)
             .with_thinking("secret reasoning")
@@ -622,6 +657,26 @@ mod tests {
         assert_eq!(
             chat_messages(&messages).unwrap(),
             vec![to_value!({"role": "assistant", "content": "Hi"})]
+        );
+    }
+
+    #[test]
+    fn chat_messages_writes_tool_result_parts_as_text() {
+        let messages = [Message::new(Role::Tool).with_id("call_1").with_contents([
+            Part::text("result: "),
+            Part::value(to_value!("plain")),
+            Part::text(" "),
+            Part::image_embedded("image/png", crate::datatype::Bytes::from(vec![1, 2, 3])).unwrap(),
+            Part::text(" "),
+            Part::image_url("https://example.com/pic.png".into()).unwrap(),
+        ])];
+        assert_eq!(
+            chat_messages(&messages).unwrap(),
+            vec![to_value!({
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": "result: plain [image: image/png] [image at https://example.com/pic.png]",
+            })]
         );
     }
 
