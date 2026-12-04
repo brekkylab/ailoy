@@ -13,7 +13,7 @@ const {
   registerTool,
   getLangModelProvider,
   removeLangModelProvider,
-  removeToolProvider,
+  removeTool,
   setLangModelProvider,
 } = ailoy
 const { Client } = virtx
@@ -402,14 +402,14 @@ test('a custom provider may hand back a built-in model', async (t) => {
   assert.equal((await model.infer(messages, [ADD])).finish_reason.type, 'tool_call')
 })
 
-test('a removed tool provider no longer builds', async (t) => {
+test('a removed tool no longer builds', async (t) => {
   setLangModelProvider('tooled', (org, name) => new Echo(name))
   t.after(() => removeLangModelProvider('tooled'))
   const name = registerTool({ name: 'fleeting', parameters: { type: 'object' } }, () => null)
 
   await Agent.fromSpec({ model: 'tooled/x', tools: [name] })
-  assert.equal(removeToolProvider(name), true)
-  assert.equal(removeToolProvider(name), false)
+  assert.equal(removeTool(name), true)
+  assert.equal(removeTool(name), false)
   await assert.rejects(Agent.fromSpec({ model: 'tooled/x', tools: [name] }), { message: /fleeting/ })
 })
 

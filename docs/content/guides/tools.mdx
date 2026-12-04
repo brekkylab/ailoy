@@ -257,7 +257,7 @@ Tool calls the model makes in one step run at the same time, the seven built-in 
 
 A Python or Node.js function runs in your program, not in the sandbox. To run a command or read a file there, it gets the agent's sandbox from your virtx client by its id, `await client.get_sandbox(agent.sandbox_id)` (`client.getSandbox(agent.sandboxId)`), and calls it, such as `sandbox.exec(...)` or `sandbox.read_file(...)`. In Rust, a closure that also takes `sandbox: &Sandbox` gets the agent's sandbox, as the built-in tools do, and `ailoy::tool::{exec, read, write}` run a command and read and write a file in it.
 
-Tools are registered by name for the whole process, the built-in ones included. An agent makes the tools its spec names as each turn starts, so registering a name again, `shell` among them, replaces its description and function for every turn after that, an existing agent's included. `remove_tool_provider` (`removeToolProvider` in Node.js, `remove_tool` in Rust) takes a name out.
+Tools are registered by name for the whole process, the built-in ones included. An agent makes the tools its spec names as each turn starts, so registering a name again, `shell` among them, replaces its description and function for every turn after that, an existing agent's included. `remove_tool` (`removeTool` in Node.js) takes a name out.
 
 ## How much of a result the model reads
 

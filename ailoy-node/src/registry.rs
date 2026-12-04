@@ -26,7 +26,7 @@ use crate::{
 
 /// Stop providing the tool `name`. Answers whether it was provided.
 #[napi]
-pub fn remove_tool_provider(name: String) -> bool {
+pub fn remove_tool(name: String) -> bool {
     remove_tool_rs(&name)
 }
 
