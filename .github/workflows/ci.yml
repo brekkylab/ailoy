@@ -57,6 +57,21 @@ jobs:
           key: rust
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - &virtx-version
+        id: virtx
+        run: |
+          pkgid=$(cargo pkgid -p virtx-core --offline)
+          echo "version=${pkgid##*@}" >> "$GITHUB_OUTPUT"
+        working-directory: .
+
+      # Keep the verified virtx-stdio binary across runs; `main` populates it once per version.
+      - &virtx-restore
+        id: virtx-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/virtx/virtx-stdio/${{ steps.virtx.outputs.version }}/bin
+          key: virtx-stdio-${{ runner.os }}-${{ runner.arch }}-${{ steps.virtx.outputs.version }}
+
       # GitHub's runner has KVM, but /dev/kvm is root's until a rule says otherwise.
       - name: KVM
         run: |
@@ -68,6 +83,20 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test
+
+      # Save the verified binary on `main` even if a test failed, as long as `virtx` placed it.
+      - id: virtx-ready
+        if: "!cancelled() && github.ref == 'refs/heads/main' && steps.virtx-cache.outputs.cache-hit != 'true'"
+        run: |
+          if [ -x "$HOME/.cache/virtx/virtx-stdio/${{ steps.virtx.outputs.version }}/bin/virtx-stdio" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/cache/save@v6
+        if: "!cancelled() && steps.virtx-ready.outputs.ready == 'true'"
+        with:
+          path: ~/.cache/virtx/virtx-stdio/${{ steps.virtx.outputs.version }}/bin
+          key: virtx-stdio-${{ runner.os }}-${{ runner.arch }}-${{ steps.virtx.outputs.version }}
 
   python:
     runs-on: ubuntu-24.04
@@ -93,6 +122,10 @@ jobs:
         with:
           key: python
           save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - *virtx-version
+
+      - *virtx-restore
 
       - name: KVM
         run: |
@@ -132,6 +165,10 @@ jobs:
         with:
           key: node
           save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - *virtx-version
+
+      - *virtx-restore
 
       - name: KVM
         run: |
