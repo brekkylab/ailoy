@@ -43,12 +43,6 @@ jobs:
       - id: toolchain
         run: echo "channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
 
-      - id: virtx
-        run: |
-          version=$(awk '/^name = "virtx-core"$/ { found=1; next } found && /^version = / { gsub(/"/, "", $3); print $3; exit }' Cargo.lock)
-          test -n "$version"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ steps.toolchain.outputs.channel }}
@@ -63,8 +57,16 @@ jobs:
           key: rust
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - &virtx-version
+        id: virtx
+        run: |
+          pkgid=$(cargo pkgid -p virtx-core --offline)
+          echo "version=${pkgid##*@}" >> "$GITHUB_OUTPUT"
+        working-directory: .
+
       # Keep the verified virtx-stdio binary across runs; `main` populates it once per version.
-      - id: virtx-cache
+      - &virtx-restore
+        id: virtx-cache
         uses: actions/cache/restore@v6
         with:
           path: ~/.cache/virtx/virtx-stdio/${{ steps.virtx.outputs.version }}/bin
@@ -109,13 +111,6 @@ jobs:
         run: echo "channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
         working-directory: .
 
-      - id: virtx
-        run: |
-          version=$(awk '/^name = "virtx-core"$/ { found=1; next } found && /^version = / { gsub(/"/, "", $3); print $3; exit }' Cargo.lock)
-          test -n "$version"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-        working-directory: .
-
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ steps.toolchain.outputs.channel }}
@@ -128,10 +123,9 @@ jobs:
           key: python
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - uses: actions/cache/restore@v6
-        with:
-          path: ~/.cache/virtx/virtx-stdio/${{ steps.virtx.outputs.version }}/bin
-          key: virtx-stdio-${{ runner.os }}-${{ runner.arch }}-${{ steps.virtx.outputs.version }}
+      - *virtx-version
+
+      - *virtx-restore
 
       - name: KVM
         run: |
@@ -160,13 +154,6 @@ jobs:
         run: echo "channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
         working-directory: .
 
-      - id: virtx
-        run: |
-          version=$(awk '/^name = "virtx-core"$/ { found=1; next } found && /^version = / { gsub(/"/, "", $3); print $3; exit }' Cargo.lock)
-          test -n "$version"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-        working-directory: .
-
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ steps.toolchain.outputs.channel }}
@@ -179,10 +166,9 @@ jobs:
           key: node
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - uses: actions/cache/restore@v6
-        with:
-          path: ~/.cache/virtx/virtx-stdio/${{ steps.virtx.outputs.version }}/bin
-          key: virtx-stdio-${{ runner.os }}-${{ runner.arch }}-${{ steps.virtx.outputs.version }}
+      - *virtx-version
+
+      - *virtx-restore
 
       - name: KVM
         run: |
