@@ -44,7 +44,7 @@ Ailoy reads both variables to find files. Codex runs with its own private home, 
 
 | Variable | Backend | Description |
 | --- | --- | --- |
-| `CODEX_HOME` | `openai` (Codex) | The directory that holds your Codex login, `auth.json`. Default `~/.codex`. Use an absolute path; a relative one isn't found by Codex. If `auth.json` isn't there, Codex reports it isn't logged in. |
+| `CODEX_HOME` | `openai` (Codex) | The directory that holds your Codex login, `auth.json`. Default `~/.codex`. Use an absolute path; a relative one isn't found by Codex. Without `auth.json` there, GPT's default backend is `api` when `OPENAI_API_KEY` is set, and on `cli` Codex reports it isn't logged in. |
 | `GEMINI_CLI_HOME` | `google` (Gemini CLI) | The directory that holds `.gemini/settings.json`, where Ailoy reads your hooks to turn them off. Default: your home directory. Gemini also uses this directory as its own config root. Use an absolute path; Ailoy and Gemini resolve a relative one from different directories. If the file isn't there, no hooks are turned off. |
 
 ## Sandbox server
