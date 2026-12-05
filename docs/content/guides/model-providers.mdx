@@ -84,13 +84,13 @@ Bedrock and OpenRouter use their own model ids. You still write `anthropic/claud
 
 Two environment variables move the files Ailoy reads for the `cli` backend. Both count as unset when empty. See [Configuration](/docs/sdk/configuration/#cli-backends).
 
-- **Codex** (`openai`): Ailoy links to the login in `$CODEX_HOME/auth.json`, or `~/.codex/auth.json` if `CODEX_HOME` is unset. Set `CODEX_HOME` to an absolute path: Ailoy links to the path as written, so a relative one is read from Ailoy's private Codex home and Codex won't find the login. The same file tells Ailoy whether Codex is logged in when it picks GPT's default backend: if the file is missing and `OPENAI_API_KEY` is set, GPT runs on `api`. On `cli`, Ailoy starts Codex even if the file is missing, and Codex then reports it isn't logged in.
-- **Gemini CLI** (`google`): Ailoy reads your hooks from `$GEMINI_CLI_HOME/.gemini/settings.json`, or `~/.gemini/settings.json` if `GEMINI_CLI_HOME` is unset, to turn them off for its calls. If that file is missing, there are no hooks to turn off and the call goes on. If the file exists but can't be read or parsed, the call fails. Set `GEMINI_CLI_HOME` to an absolute path too: Ailoy reads a relative one from your program's working directory, while Gemini runs in a directory Ailoy makes for each call and reads it from there.
+- **Codex** (`openai`): Ailoy links to the login in `$CODEX_HOME/auth.json`, or `~/.codex/auth.json` if `CODEX_HOME` is unset. A relative `CODEX_HOME` is resolved from your program's working directory. The same file tells Ailoy whether Codex is logged in when it picks GPT's default backend: if the file is missing and `OPENAI_API_KEY` is set, GPT runs on `api`. On `cli`, Ailoy starts Codex even if the file is missing, and Codex then reports it isn't logged in.
+- **Gemini CLI** (`google`): Ailoy reads your hooks from `$GEMINI_CLI_HOME/.gemini/settings.json`, or `~/.gemini/settings.json` if `GEMINI_CLI_HOME` is unset, to turn them off for its calls. If that file is missing, there are no hooks to turn off and the call goes on. If the file exists but can't be read or parsed, the call fails. A relative `GEMINI_CLI_HOME` is resolved from your program's working directory.
 
 :::note
 `CODEX_HOME` also changes Codex itself: the variable names the directory where Codex keeps its login, so set it the same way you did when you ran `codex login`. Ailoy runs Codex with a private home of its own and uses `CODEX_HOME` only to find the login.
 
-Gemini CLI reads `GEMINI_CLI_HOME` itself too. Ailoy passes its environment to Gemini unchanged, so the variable also sets the directory Gemini uses for its own settings and login during Ailoy's calls.
+Gemini CLI reads `GEMINI_CLI_HOME` itself too. Ailoy passes the variable on to Gemini, a relative one as an absolute path, so it also sets the directory Gemini uses for its own settings and login during Ailoy's calls.
 :::
 
 ## Choose a backend
