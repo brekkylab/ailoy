@@ -38,6 +38,15 @@ Claude, GPT and Gemini don't need a key by default: they use the `cli` backend a
 
 To use a different self-hosted server per org, pass a [`LangModelServer`](/docs/sdk/types/#langmodelserver) to `set_lang_model_provider` instead of setting these variables.
 
+## CLI backends
+
+Ailoy reads both variables to find files. Codex runs with its own private home, so it doesn't see `CODEX_HOME`. Ailoy passes `GEMINI_CLI_HOME` on to Gemini unchanged, so Gemini reads it as well. See [Where the Codex and Gemini CLI backends look](/docs/guides/model-providers/#where-the-codex-and-gemini-cli-backends-look).
+
+| Variable | Backend | Description |
+| --- | --- | --- |
+| `CODEX_HOME` | `openai` (Codex) | The directory that holds your Codex login, `auth.json`. Default `~/.codex`. Use an absolute path; a relative one isn't found by Codex. Without `auth.json` there, GPT's default backend is `api` when `OPENAI_API_KEY` is set, and on `cli` Codex reports it isn't logged in. |
+| `GEMINI_CLI_HOME` | `google` (Gemini CLI) | The directory that holds `.gemini/settings.json`, where Ailoy reads your hooks to turn them off. Default: your home directory. Gemini also uses this directory as its own config root. Use an absolute path; Ailoy and Gemini resolve a relative one from different directories. If the file isn't there, no hooks are turned off. |
+
 ## Sandbox server
 
 These are read by virtx when it starts the sandbox server. See virtx's [environment variables](https://virtx.sh/docs/reference/api/#environment-variables).
