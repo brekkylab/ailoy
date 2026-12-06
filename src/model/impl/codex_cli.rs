@@ -246,8 +246,9 @@ fn login_under(codex_home: Option<OsString>) -> anyhow::Result<PathBuf> {
 }
 
 /// The directory a CLI's home variable names, or `None` when it is unset or
-/// empty. A relative value is resolved from the working directory, since the
-/// link and the CLIs would read it from other directories.
+/// empty. A relative value is resolved from the working directory: the login
+/// link would resolve it from Codex's private home, and Gemini from its
+/// project directory.
 pub(super) fn env_dir(value: Option<OsString>) -> anyhow::Result<Option<PathBuf>> {
     value
         .filter(|value| !value.is_empty())
