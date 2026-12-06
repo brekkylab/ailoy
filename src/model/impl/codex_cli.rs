@@ -26,6 +26,7 @@
 //! turn, and its usage report waits for them.
 
 use std::{
+    ffi::OsString,
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -230,13 +231,32 @@ fn codex_home() -> anyhow::Result<PathBuf> {
 
 /// The user's own login: `auth.json` under `$CODEX_HOME`, `~/.codex` by default.
 fn user_login() -> anyhow::Result<PathBuf> {
-    let home = match std::env::var_os("CODEX_HOME") {
-        Some(home) if !home.is_empty() => PathBuf::from(home),
-        _ => dirs::home_dir()
+    login_under(std::env::var_os("CODEX_HOME"))
+}
+
+/// [`user_login`] for a `CODEX_HOME` of `codex_home`.
+fn login_under(codex_home: Option<OsString>) -> anyhow::Result<PathBuf> {
+    let home = match env_dir(codex_home)? {
+        Some(home) => home,
+        None => dirs::home_dir()
             .context("no home directory for this user")?
             .join(".codex"),
     };
     Ok(home.join("auth.json"))
+}
+
+/// The directory a CLI's home variable names, or `None` when it is unset or
+/// empty. A relative value is resolved from the working directory: the login
+/// link would resolve it from Codex's private home, and Gemini from its
+/// project directory.
+pub(super) fn env_dir(value: Option<OsString>) -> anyhow::Result<Option<PathBuf>> {
+    value
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            std::path::absolute(&value)
+                .with_context(|| format!("failed to resolve {}", value.display()))
+        })
+        .transpose()
 }
 
 /// Makes `auth.json` in `home` a link to the user's login, run before and
@@ -885,6 +905,30 @@ mod tests {
                 .get_envs()
                 .any(|(name, value)| name == "OPENAI_BASE_URL" && value.is_none())
         );
+    }
+
+    #[test]
+    fn a_relative_home_variable_is_resolved_from_the_working_directory() {
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(env_dir(Some("rel".into())).unwrap(), Some(cwd.join("rel")));
+        let absolute = cwd.join("abs");
+        assert_eq!(
+            env_dir(Some(absolute.clone().into())).unwrap(),
+            Some(absolute)
+        );
+        assert_eq!(env_dir(Some("".into())).unwrap(), None);
+        assert_eq!(env_dir(None).unwrap(), None);
+    }
+
+    #[test]
+    fn the_login_is_under_codex_home_or_the_default() {
+        assert_eq!(
+            login_under(Some("rel".into())).unwrap(),
+            std::env::current_dir().unwrap().join("rel/auth.json")
+        );
+        let default = dirs::home_dir().unwrap().join(".codex/auth.json");
+        assert_eq!(login_under(Some("".into())).unwrap(), default);
+        assert_eq!(login_under(None).unwrap(), default);
     }
 
     #[test]
