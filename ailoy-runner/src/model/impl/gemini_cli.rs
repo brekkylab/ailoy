@@ -270,19 +270,22 @@ impl GeminiCliModel {
     /// The `generateContentConfig` fields `options` set, or `None` when they set none.
     fn generate_config(&self, options: &LangModelOptions) -> Option<serde_json::Value> {
         let mut config = serde_json::Map::new();
-        if let Some(effort) = options.thinking_effort {
+        if let Some(effort) = &options.thinking_effort {
             // Gemini 2.x takes a token budget, later models a level.
             let legacy = self
                 .model
                 .as_deref()
                 .is_some_and(|m| m.starts_with("gemini-2"));
-            let thinking = match (legacy, effort) {
-                (true, ThinkingEffort::Low) => serde_json::json!({"thinkingBudget": 2048}),
-                (true, ThinkingEffort::Medium) => serde_json::json!({"thinkingBudget": 8192}),
-                (true, ThinkingEffort::High) => serde_json::json!({"thinkingBudget": 24576}),
-                (false, ThinkingEffort::Low) => serde_json::json!({"thinkingLevel": "LOW"}),
-                (false, ThinkingEffort::Medium) => serde_json::json!({"thinkingLevel": "MEDIUM"}),
-                (false, ThinkingEffort::High) => serde_json::json!({"thinkingLevel": "HIGH"}),
+            let thinking = if legacy {
+                let budget = match effort {
+                    ThinkingEffort::Low => 2048,
+                    ThinkingEffort::High => 24576,
+                    // `Medium`, and an effort this version does not know.
+                    _ => 8192,
+                };
+                serde_json::json!({"thinkingBudget": budget})
+            } else {
+                serde_json::json!({"thinkingLevel": effort.as_str().to_uppercase()})
             };
             config.insert("thinkingConfig".to_owned(), thinking);
         }
