@@ -104,10 +104,11 @@ mod tests {
     use ailoy_core::{
         agent::SandboxSpec,
         message::{FinishReason, Part, Role},
-        model::{InferLangModel, LangModelOptions},
+        model::LangModelOptions,
         tool::ToolDesc,
     };
     use futures::{future::BoxFuture, stream::BoxStream};
+    use model::InferLangModel;
 
     use super::*;
 

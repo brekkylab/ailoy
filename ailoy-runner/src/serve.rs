@@ -372,7 +372,7 @@ mod tests {
         AppClient, Auth, Client,
         agent::{AgentPutArgs, AgentSpec, AppSessionCreateArgs, SessionCreateArgs},
         message::{FinishReason, Message, MessageDeltaOutput, MessageOutput, Part, Role},
-        model::{InferLangModel, LangModelOptions},
+        model::LangModelOptions,
         tool::ToolDesc,
     };
     use futures::{
@@ -388,7 +388,9 @@ mod tests {
     use ailoy_core::agent::DEFAULT_PROJECT;
 
     use super::*;
-    use crate::{agent::AgentProvider, membership::MemoryMembership, project::Project};
+    use crate::{
+        agent::AgentProvider, membership::MemoryMembership, model::InferLangModel, project::Project,
+    };
 
     const TOKEN: &str = "admin-secret";
 
