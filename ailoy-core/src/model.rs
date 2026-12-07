@@ -4,12 +4,29 @@ use serde::{Deserialize, Serialize};
 use crate::datatype::Value;
 
 /// How much a model thinks before it answers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum ThinkingEffort {
     Low,
     Medium,
     High,
+    /// One this version does not know, as a server answered it. A server refuses a spec with
+    /// one.
+    #[serde(untagged)]
+    Other(String),
+}
+
+impl ThinkingEffort {
+    /// Its name, as a spec has it.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Other(name) => name,
+        }
+    }
 }
 
 /// Settings every model can apply, whichever way it is run.
@@ -67,3 +84,22 @@ pub struct ModelKeyPutArgs {
 /// with [`ModelKeyProvider::Client`]: given to the model alone, and kept nowhere. A client
 /// sends it with every request by the headers it is connected with.
 pub const MODEL_KEY_HEADER: &str = "ailoy-model-key";
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn test_an_effort_this_version_does_not_know_is_kept_as_it_was_sent() {
+        let effort: ThinkingEffort = serde_json::from_value(json!("ultra")).unwrap();
+        assert_eq!(effort, ThinkingEffort::Other("ultra".into()));
+        assert_eq!(effort.as_str(), "ultra");
+        assert_eq!(serde_json::to_value(&effort).unwrap(), "ultra");
+
+        let known: ThinkingEffort = serde_json::from_value(json!("high")).unwrap();
+        assert_eq!(known, ThinkingEffort::High);
+        assert!(serde_json::from_value::<ThinkingEffort>(json!(3)).is_err());
+    }
+}

@@ -28,21 +28,13 @@ const API_VERSION: &str = "2023-06-01";
 /// Claude model, so it cuts nothing the model would not. Thinking counts against it.
 const MAX_TOKENS: u64 = 128000;
 
-/// The API's name for `effort`.
-fn effort_str(effort: ThinkingEffort) -> &'static str {
-    match effort {
-        ThinkingEffort::Low => "low",
-        ThinkingEffort::Medium => "medium",
-        ThinkingEffort::High => "high",
-    }
-}
-
 /// Thinking budget for models before Claude 4.6, which take one instead of an effort.
-fn budget_tokens(effort: ThinkingEffort) -> u64 {
+fn budget_tokens(effort: &ThinkingEffort) -> u64 {
     match effort {
         ThinkingEffort::Low => 2048,
-        ThinkingEffort::Medium => 8192,
         ThinkingEffort::High => 24576,
+        // `Medium`, and an effort this version does not know.
+        _ => 8192,
     }
 }
 
@@ -121,7 +113,7 @@ impl ClaudeApiModel {
         // Without an effort, the model's default holds: older models do not think, newer
         // ones (e.g. claude-opus-5-5) think adaptively and send each thinking block with
         // its text omitted (empty) but signed.
-        if let Some(effort) = options.thinking_effort {
+        if let Some(effort) = &options.thinking_effort {
             if takes_thinking_budget(&self.model) {
                 // The budget must be below max_tokens, which every level's is.
                 let budget = budget_tokens(effort) as i64;
@@ -138,7 +130,7 @@ impl ClaudeApiModel {
                 output_config
                     .as_object_mut()
                     .unwrap()
-                    .insert("effort".into(), effort_str(effort).into());
+                    .insert("effort".into(), effort.as_str().into());
             }
         }
 

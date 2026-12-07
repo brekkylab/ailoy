@@ -132,19 +132,20 @@ impl BedrockApiModel {
         }
 
         // Unset keeps the model's default.
-        if let Some(effort) = options.thinking_effort {
+        if let Some(effort) = &options.thinking_effort {
             if self.is_vendor("anthropic") {
                 let thinking = if takes_thinking_budget(&self.model) {
                     let budget: i64 = match effort {
                         ThinkingEffort::Low => 2048,
-                        ThinkingEffort::Medium => 8192,
                         ThinkingEffort::High => 24576,
+                        // `Medium`, and an effort this version does not know.
+                        _ => 8192,
                     };
                     to_value!({"thinking": {"type": "enabled", "budget_tokens": budget}})
                 } else {
                     to_value!({
                         "thinking": {"type": "adaptive", "display": "summarized"},
-                        "output_config": {"effort": effort_name(effort)},
+                        "output_config": {"effort": effort.as_str()},
                     })
                 };
                 // No `maxTokens`: Converse's default is the model's own cap.
@@ -152,7 +153,7 @@ impl BedrockApiModel {
             } else if self.is_vendor("openai") {
                 obj.insert(
                     "additionalModelRequestFields".into(),
-                    to_value!({"reasoning_effort": effort_name(effort)}),
+                    to_value!({"reasoning_effort": effort.as_str()}),
                 );
             } else {
                 log::warn!(
@@ -255,14 +256,6 @@ impl InferLangModel for BedrockApiModel {
                 Err(anyhow::anyhow!("the Bedrock stream ended before the message stopped"))?;
             }
         })
-    }
-}
-
-fn effort_name(effort: ThinkingEffort) -> &'static str {
-    match effort {
-        ThinkingEffort::Low => "low",
-        ThinkingEffort::Medium => "medium",
-        ThinkingEffort::High => "high",
     }
 }
 

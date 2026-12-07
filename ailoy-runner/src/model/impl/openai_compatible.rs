@@ -17,14 +17,14 @@ use crate::{
         Delta as _, FinishReason, Message, MessageDeltaOutput, MessageOutput, Part, PartDelta,
         PartDeltaFunction, PartFunction, PartImage, Role, TokenUsage,
     },
-    model::{InferLangModel, LangModelOptions, ThinkingEffort, api_error},
+    model::{InferLangModel, LangModelOptions, api_error},
     to_value,
     tool::ToolDesc,
 };
 
 /// Runs a model on a server of the OpenAI-compatible Chat Completions API.
 ///
-/// - A [`ThinkingEffort`] is sent two ways, since servers read
+/// - A [`ThinkingEffort`](crate::model::ThinkingEffort) is sent two ways, since servers read
 ///   different ones: as `reasoning_effort` (`low`, `medium` or `high`), and as the chat
 ///   template's `enable_thinking` (read by Qwen's and GLM's) and `thinking` (read by
 ///   DeepSeek's) through `chat_template_kwargs`, which turn thinking on rather than grade it.
@@ -117,12 +117,8 @@ impl OpenAiCompatibleModel {
             obj.insert("tool_choice".into(), "auto".into());
         }
         // Unset keeps the model's default.
-        if let Some(effort) = options.thinking_effort {
-            let effort = match effort {
-                ThinkingEffort::Low => "low",
-                ThinkingEffort::Medium => "medium",
-                ThinkingEffort::High => "high",
-            };
+        if let Some(effort) = &options.thinking_effort {
+            let effort = effort.as_str();
             obj.insert("reasoning_effort".into(), effort.into());
             obj.insert(
                 "chat_template_kwargs".into(),
@@ -462,6 +458,7 @@ fn value_text(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::ThinkingEffort;
 
     fn body(thinking_effort: Option<ThinkingEffort>) -> serde_json::Value {
         let messages = [Message::new(Role::User).with_contents([Part::text("hi")])];

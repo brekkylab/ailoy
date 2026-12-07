@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 /// Who a request to the admin's API is from: the server's admin, who reaches every project, or
 /// a user the server's sign-in names, who reaches the projects they have a role in.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Caller {
     Admin,
     User(String),

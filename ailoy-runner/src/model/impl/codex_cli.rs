@@ -49,7 +49,7 @@ use crate::{
         Delta as _, FinishReason, Message, MessageDeltaOutput, MessageOutput, Part, PartDelta,
         PartDeltaFunction, Role, TokenUsage,
     },
-    model::{InferLangModel, LangModelOptions, ThinkingEffort},
+    model::{InferLangModel, LangModelOptions},
     tool::ToolDesc,
 };
 
@@ -385,13 +385,8 @@ impl InferLangModel for CodexCliModel {
         // it is in the next call's history.
         let mut turn = serde_json::json!({"input": []});
         // Unset keeps the model's default effort.
-        if let Some(effort) = options.thinking_effort {
-            turn["effort"] = match effort {
-                ThinkingEffort::Low => "low",
-                ThinkingEffort::Medium => "medium",
-                ThinkingEffort::High => "high",
-            }
-            .into();
+        if let Some(effort) = &options.thinking_effort {
+            turn["effort"] = effort.as_str().into();
         }
         if let Some(schema) = &options.output_schema {
             // Codex sends it in strict mode, which needs every object closed and fully required.

@@ -22,7 +22,7 @@ use crate::{
         Delta as _, FinishReason, Message, MessageDeltaOutput, MessageOutput, Part, PartDelta,
         PartDeltaFunction, PartFunction, PartImage, Role, TokenUsage,
     },
-    model::{InferLangModel, LangModelOptions, ThinkingEffort, api_error},
+    model::{InferLangModel, LangModelOptions, api_error},
     to_value,
     tool::ToolDesc,
 };
@@ -106,12 +106,8 @@ impl OpenRouterApiModel {
 
         // Unset keeps the model's default. OpenRouter maps the effort to each model's own
         // control, a level or a token budget.
-        if let Some(effort) = options.thinking_effort {
-            let effort = match effort {
-                ThinkingEffort::Low => "low",
-                ThinkingEffort::Medium => "medium",
-                ThinkingEffort::High => "high",
-            };
+        if let Some(effort) = &options.thinking_effort {
+            let effort = effort.as_str();
             obj.insert("reasoning".into(), to_value!({"effort": effort}));
         }
 

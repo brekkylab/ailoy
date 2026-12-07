@@ -157,6 +157,7 @@ impl MCPConnection {
 
 /// How an MCP (Model Context Protocol) server is reached.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum MCPTransport {
     /// Spawns a child process and communicates over its stdio.
     ///

@@ -32,7 +32,7 @@ use crate::{
         Delta as _, FinishReason, Message, MessageDeltaOutput, MessageOutput, Part, PartDelta,
         PartDeltaFunction, Role, TokenUsage,
     },
-    model::{InferLangModel, LangModelOptions, ThinkingEffort},
+    model::{InferLangModel, LangModelOptions},
     tool::ToolDesc,
 };
 
@@ -150,12 +150,8 @@ impl ClaudeCliModel {
             command.args(["--model", model.as_str()]);
         }
         // Unset keeps the CLI's own default effort.
-        if let Some(effort) = options.thinking_effort {
-            let effort = match effort {
-                ThinkingEffort::Low => "low",
-                ThinkingEffort::Medium => "medium",
-                ThinkingEffort::High => "high",
-            };
+        if let Some(effort) = &options.thinking_effort {
+            let effort = effort.as_str();
             command.args(["--effort", effort]);
         }
         if let Some(schema) = &options.output_schema {
