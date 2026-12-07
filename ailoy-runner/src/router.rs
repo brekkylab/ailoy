@@ -499,18 +499,24 @@ pub(crate) mod tests {
         AppClient, Client,
         agent::{AgentSpec, SandboxSpec},
         message::{FinishReason, MessageDeltaOutput, MessageOutput, Part, Role, into_messages},
-        model::{InferLangModel, LangModelOptions, LangModelSet, ModelKeyProvider},
-        tool::{ToolDescBuilder, ToolFunc, ToolSet},
-        tool_func,
+        model::{LangModelOptions, ModelKeyProvider},
+        tool::ToolDescBuilder,
     };
     use futures::{future::BoxFuture, stream::BoxStream};
 
     use std::sync::RwLock;
 
-    use ailoy_core::agent::{AgentProvider, DEFAULT_PROJECT};
+    use ailoy_core::agent::DEFAULT_PROJECT;
 
     use super::*;
-    use crate::{membership::MemoryMembership, project::Project};
+    use crate::{
+        agent::AgentProvider,
+        membership::MemoryMembership,
+        model::{InferLangModel, LangModelSet},
+        project::Project,
+        tool::{ToolFunc, ToolSet},
+        tool_func,
+    };
 
     /// `project` alone.
     pub(crate) fn one(project: Project) -> Arc<Projects> {

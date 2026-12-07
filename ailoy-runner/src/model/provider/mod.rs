@@ -72,11 +72,12 @@
 //! but the CLIs need a name in the desc.
 
 mod catalog;
+mod registry;
 
 use std::{collections::HashMap, sync::Arc};
 
-pub use ailoy_core::model::{LangModelProvider, LangModelSet};
 use futures::future::BoxFuture;
+pub use registry::*;
 
 use anyhow::{Context as _, bail};
 

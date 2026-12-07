@@ -31,7 +31,7 @@ tokio = { version = "1.0", default-features = false, features = ["rt"], optional
 tower-service = { version = "0.3", optional = true }
 url = { version = "2.5", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
-virtx = { workspace = true }
+virtx-core = { workspace = true }
 
 [dev-dependencies]
 ailoy-core = { path = ".", features = ["client"] }

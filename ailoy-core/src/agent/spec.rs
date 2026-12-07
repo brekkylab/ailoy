@@ -24,7 +24,7 @@ pub struct AgentSpec {
     pub instruction: Option<String>,
 
     /// The names of the tools exposed to the model. Where the agent runs has to provide each:
-    /// its [`ToolProvider`](crate::tool::ToolProvider) describes it to the model and makes it.
+    /// its `ToolProvider` describes it to the model and makes it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<String>,
 
@@ -225,7 +225,7 @@ pub struct SandboxSpec {
     /// The recipe of the image its root filesystem is built on, built where virtx has no image
     /// of it, so the spec alone says what the sandbox is wherever it is made. As JSON, as virtx
     /// writes a recipe: `{"v": 1, "base": "python:3.12-slim", "steps": [{"run": "…"}]}`.
-    pub image: virtx::Recipe,
+    pub image: virtx_core::Recipe,
 
     /// Commands started in the background once it is made, each an argv with no shell. None is
     /// waited on: the session starts as they do.
@@ -236,9 +236,9 @@ pub struct SandboxSpec {
     #[serde(default = "on", skip_serializing_if = "is_on")]
     pub network: bool,
 
-    /// Ports in it to open, each a number or a [`virtx::PortSpec`].
+    /// Ports in it to open, each a number or a [`virtx_core::PortSpec`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub ports: Vec<virtx::PortSpec>,
+    pub ports: Vec<virtx_core::PortSpec>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vcpus: Option<u8>,
@@ -257,7 +257,7 @@ pub struct SandboxSpec {
 
     /// The volumes mounted into it, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub volumes: Vec<virtx::SandboxVolume>,
+    pub volumes: Vec<virtx_core::SandboxVolume>,
 
     /// virtx's own programs it gets at `/abin`, by name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -274,7 +274,7 @@ fn is_on(b: &bool) -> bool {
 
 impl SandboxSpec {
     /// A sandbox of the image built of `image`, with everything else left to virtx.
-    pub fn new(image: virtx::Recipe) -> Self {
+    pub fn new(image: virtx_core::Recipe) -> Self {
         Self {
             image,
             processes: Vec::new(),
@@ -303,7 +303,7 @@ impl SandboxSpec {
     }
 
     /// Open `port`, beside those given before.
-    pub fn port(mut self, port: impl Into<virtx::PortSpec>) -> Self {
+    pub fn port(mut self, port: impl Into<virtx_core::PortSpec>) -> Self {
         self.ports.push(port.into());
         self
     }
@@ -335,7 +335,7 @@ impl SandboxSpec {
 
     /// Mount the volume `name` at `path`, after those given before.
     pub fn volume(mut self, name: impl Into<String>, path: impl Into<String>) -> Self {
-        self.volumes.push(virtx::SandboxVolume {
+        self.volumes.push(virtx_core::SandboxVolume {
             volume: name.into(),
             path: path.into(),
             readonly: false,
@@ -358,8 +358,8 @@ impl SandboxSpec {
 
     /// What virtx's `POST /sandboxes/` takes to make it of `image`, the image built of its
     /// [`image`](Self::image) on virtx.
-    pub fn create_args(&self, image: virtx::ImageName) -> virtx::SandboxCreateArgs {
-        let mut args = virtx::SandboxCreateArgs::new(image);
+    pub fn create_args(&self, image: virtx_core::ImageName) -> virtx_core::SandboxCreateArgs {
+        let mut args = virtx_core::SandboxCreateArgs::new(image);
         args.network = self.network;
         args.ports = self.ports.clone();
         args.vcpus = self.vcpus;
@@ -449,7 +449,7 @@ mod tests {
     /// A volume named by its user is the session's user's, and refused a session without one.
     #[test]
     fn test_a_user_s_volume_is_named_by_the_user() {
-        let mut sandbox = SandboxSpec::new(virtx::Recipe::new("python:3.12-slim"));
+        let mut sandbox = SandboxSpec::new(virtx_core::Recipe::new("python:3.12-slim"));
         sandbox.volumes = serde_json::from_value(serde_json::json!([
             {"volume": "shared", "path": "/data", "readonly": true},
             {"volume": "home-{user}", "path": "/home"},
@@ -479,14 +479,14 @@ mod tests {
             "ports": [8000],
         }))
         .unwrap();
-        let recipe = virtx::Recipe::new("python:3.12-slim").step("pip install numpy");
+        let recipe = virtx_core::Recipe::new("python:3.12-slim").step("pip install numpy");
         assert_eq!(spec.image, recipe);
         assert_eq!(spec.processes[0][0], "sh");
         assert!(spec.network);
 
         let json = serde_json::to_value(&spec).unwrap();
         assert_eq!(serde_json::from_value::<SandboxSpec>(json).unwrap(), spec);
-        let image = virtx::ImageName::Tag {
+        let image = virtx_core::ImageName::Tag {
             tag: "built:1".into(),
         };
         let args = spec.create_args(image.clone());
