@@ -26,6 +26,7 @@ use crate::{
 )]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
+#[non_exhaustive]
 pub enum WebSearchProvider {
     /// The result pages of Google, Bing, DuckDuckGo, Startpage, Yahoo, Mojeek and Yandex, one
     /// engine a call in turn, the next taking over when one blocks or finds nothing. Needs no

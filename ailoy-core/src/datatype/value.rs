@@ -839,6 +839,7 @@ macro_rules! to_value {
 }
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum ValueError {
     InvalidType,
     InvalidValue,

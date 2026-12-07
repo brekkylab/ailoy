@@ -96,6 +96,7 @@ use crate::agent::default_provider;
 )]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
+#[non_exhaustive]
 pub enum Backend {
     /// The org's CLI: Claude Code, Codex or Gemini CLI.
     Cli,
