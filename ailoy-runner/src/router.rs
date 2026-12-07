@@ -500,8 +500,7 @@ pub(crate) mod tests {
         agent::{AgentSpec, SandboxSpec},
         message::{FinishReason, MessageDeltaOutput, MessageOutput, Part, Role, into_messages},
         model::{InferLangModel, LangModelOptions, LangModelSet, ModelKeyProvider},
-        tool::{ToolDescBuilder, ToolFunc, ToolSet},
-        tool_func,
+        tool::ToolDescBuilder,
     };
     use futures::{future::BoxFuture, stream::BoxStream};
 
@@ -510,7 +509,13 @@ pub(crate) mod tests {
     use ailoy_core::agent::DEFAULT_PROJECT;
 
     use super::*;
-    use crate::{agent::AgentProvider, membership::MemoryMembership, project::Project};
+    use crate::{
+        agent::AgentProvider,
+        membership::MemoryMembership,
+        project::Project,
+        tool::{ToolFunc, ToolSet},
+        tool_func,
+    };
 
     /// `project` alone.
     pub(crate) fn one(project: Project) -> Arc<Projects> {

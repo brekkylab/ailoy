@@ -71,7 +71,7 @@ dependencies = [
  "tower-service",
  "url",
  "uuid",
- "virtx",
+ "virtx-core",
 ]
 
 [[package]]

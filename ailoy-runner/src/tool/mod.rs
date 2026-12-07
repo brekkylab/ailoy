@@ -21,10 +21,8 @@ mod func;
 pub(crate) mod r#impl;
 mod provider;
 
-pub use ailoy_core::tool::{
-    MAX_TOOL_NAME_LEN, ToolDesc, ToolDescBuilder, ToolFunc, ToolProvider, ToolSet,
-    sanitize_tool_name,
-};
+pub use ailoy_core::tool::{MAX_TOOL_NAME_LEN, ToolDesc, ToolDescBuilder, sanitize_tool_name};
+pub use func::*;
 pub use r#impl::*;
 pub use provider::*;
 
