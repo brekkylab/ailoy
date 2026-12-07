@@ -33,6 +33,7 @@ use crate::{
 
 /// Why a [`Project`] did not do what was asked.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     #[error(transparent)]
     Refused(#[from] Refusal),
