@@ -499,7 +499,7 @@ pub(crate) mod tests {
         AppClient, Client,
         agent::{AgentSpec, SandboxSpec},
         message::{FinishReason, MessageDeltaOutput, MessageOutput, Part, Role, into_messages},
-        model::{InferLangModel, LangModelOptions, LangModelSet, ModelKeyProvider},
+        model::{LangModelOptions, ModelKeyProvider},
         tool::ToolDescBuilder,
     };
     use futures::{future::BoxFuture, stream::BoxStream};
@@ -512,6 +512,7 @@ pub(crate) mod tests {
     use crate::{
         agent::AgentProvider,
         membership::MemoryMembership,
+        model::{InferLangModel, LangModelSet},
         project::Project,
         tool::{ToolFunc, ToolSet},
         tool_func,
