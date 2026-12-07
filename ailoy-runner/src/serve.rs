@@ -1,7 +1,7 @@
 //! [`Server`]: [`Projects`] served over TCP to a program elsewhere, [`router`] to an app's users
 //! on one listener and [`admin_router`] to the code that manages them on another, let in with
 //! the admin token alone. What a project keeps is its store's: a server keeps it in files, or a
-//! database, by the [`AgentStore`](ailoy_core::agent::AgentStore) it sets each project. An app's user is who the project's [`AppAuthenticator`] says, such as [`Jwt`]'s.
+//! database, by the [`AgentStore`](crate::agent::AgentStore) it sets each project. An app's user is who the project's [`AppAuthenticator`] says, such as [`Jwt`]'s.
 
 use std::{
     future::Future,
@@ -385,10 +385,10 @@ mod tests {
 
     use std::sync::RwLock;
 
-    use ailoy_core::agent::{AgentProvider, DEFAULT_PROJECT};
+    use ailoy_core::agent::DEFAULT_PROJECT;
 
     use super::*;
-    use crate::{membership::MemoryMembership, project::Project};
+    use crate::{agent::AgentProvider, membership::MemoryMembership, project::Project};
 
     const TOKEN: &str = "admin-secret";
 

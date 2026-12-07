@@ -507,10 +507,10 @@ pub(crate) mod tests {
 
     use std::sync::RwLock;
 
-    use ailoy_core::agent::{AgentProvider, DEFAULT_PROJECT};
+    use ailoy_core::agent::DEFAULT_PROJECT;
 
     use super::*;
-    use crate::{membership::MemoryMembership, project::Project};
+    use crate::{agent::AgentProvider, membership::MemoryMembership, project::Project};
 
     /// `project` alone.
     pub(crate) fn one(project: Project) -> Arc<Projects> {

@@ -17,10 +17,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use ailoy_core::{
-    agent::{AgentPutArgs, AgentStore, SessionRecord},
-    tool::MCPServerPutArgs,
-};
+use ailoy_core::{agent::AgentPutArgs, tool::MCPServerPutArgs};
+use ailoy_runner::agent::{AgentStore, SessionRecord};
 use anyhow::Context as _;
 use futures::future::{BoxFuture, FutureExt as _};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
