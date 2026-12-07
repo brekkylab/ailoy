@@ -21,4 +21,5 @@ repository = "https://github.com/brekkylab/ailoy"
 
 [workspace.dependencies]
 # The client. Its library is `ailoy`'s `embedded` feature, or the one a binding opens.
+virtx-core = { git = "https://github.com/brekkylab/virtx", rev = "49e99c487349cc15039c59e5b27d9606f2f8d959", default-features = false }
 virtx = { git = "https://github.com/brekkylab/virtx", rev = "49e99c487349cc15039c59e5b27d9606f2f8d959", default-features = false }

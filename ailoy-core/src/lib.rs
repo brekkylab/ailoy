@@ -1,9 +1,8 @@
 //! What names an agent and what it says, as data: the spec ([`agent`]), the messages of a
 //! conversation ([`message`]), a tool's description ([`tool`]) and a model's options
 //! ([`model`]). All of it is serde data that goes anywhere an agent runs; what builds a model
-//! from its name, and runs the agent, is the `ailoy-runner` crate. [`tool`] also holds what makes and
-//! runs a tool: its provider's trait and `ToolFunc`. [`project`] is what a server keeps its
-//! agents under, and whose members reach them.
+//! from its name, makes a tool of its name, and runs the agent, is the `ailoy-runner` crate.
+//! [`project`] is what a server keeps its agents under, and whose members reach them.
 //!
 //! The data is always built. `Client` and `AppClient`, which ask a server for what it keeps and
 //! runs, are the `client` feature; reaching a server in this process is `embed`.
