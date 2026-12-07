@@ -59,7 +59,7 @@ use std::{io::Write as _, path::Path};
 
 use ailoy::{
     Agent,
-    agent::{AgentSpec, SandboxSpec, TruncationPolicy, default_provider},
+    agent::{AgentSpec, SandboxSpec, TruncationPolicy, set_virtx},
     console::exec,
     message::{FinishReason, Message, Part, Role},
 };
@@ -109,7 +109,7 @@ async fn main() -> anyhow::Result<()> {
     // The virtx server, fetched into virtx's cache the first time: a host that installed only
     // ailoy has none. The sandboxes it holds go when this program does.
     let client = Client::spawn_virtx([] as [&str; 0]).await?;
-    default_provider().write().unwrap().virtx = Some(client.clone());
+    set_virtx(client.clone());
 
     // The volume, made the first time and kept on the server: `409` says it is there already.
     let files = match client.create_volume(Some("ailoy-gameplay")).await {

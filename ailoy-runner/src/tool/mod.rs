@@ -19,12 +19,14 @@
 
 mod func;
 pub(crate) mod r#impl;
+mod provider;
 
 pub use ailoy_core::tool::{
     MAX_TOOL_NAME_LEN, ToolDesc, ToolDescBuilder, ToolFunc, ToolProvider, ToolSet,
     sanitize_tool_name,
 };
 pub use r#impl::*;
+pub use provider::*;
 
 /// What a sandbox tool runs a command with, and reads and writes a file with.
 pub use crate::console::{ExecOutput, Sandbox, exec, read, resolve, write};

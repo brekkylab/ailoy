@@ -98,7 +98,7 @@ for entry in std::fs::read_dir("skills/laya")? {
         .await?;
 }
 
-default_provider().write().unwrap().virtx = Some(client.clone());
+ailoy::agent::set_virtx(client.clone());
 let sandbox =
     SandboxSpec::new(Recipe::new("python:3.12-slim-trixie")).readonly_volume(skill.name(), "/skills/laya");
 let spec = AgentSpec::new("anthropic/claude-haiku-5-5")

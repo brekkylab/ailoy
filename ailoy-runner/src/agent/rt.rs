@@ -973,7 +973,7 @@ mod tests {
         let script = [calls(&[("c1", "echo")]), answer("done")];
         let script: VecDeque<_> = script.into_iter().map(Result::unwrap).collect();
         let model: Arc<dyn InferLangModel> = Arc::new(TrailingUsage(StdMutex::new(script)));
-        default_provider().write().unwrap().models.set(
+        set_lang_model_provider(
             name,
             move |_: &str, _: Option<&str>| -> anyhow::Result<Arc<dyn InferLangModel>> {
                 Ok(model.clone())

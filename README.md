@@ -178,7 +178,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```rust
 use ailoy::{
     Agent,
-    agent::{AgentSpec, SandboxSpec, default_provider},
+    agent::{AgentSpec, SandboxSpec, set_virtx},
     message::{Message, Part, Role},
 };
 use futures::StreamExt as _;
@@ -190,7 +190,7 @@ async fn main() -> anyhow::Result<()> {
     let client = Client::spawn_virtx([] as [&str; 0]).await?;
     // Each agent's sandbox is made on this server, its image built the first time, and
     // removed as the agent closes.
-    default_provider().write().unwrap().virtx = Some(client.clone());
+    set_virtx(client.clone());
 
     // For openai, use "openai/gpt-6-luna"
     let spec = AgentSpec::new("anthropic/claude-haiku-5-5")
