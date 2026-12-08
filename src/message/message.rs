@@ -196,3 +196,102 @@ impl fmt::Display for MessageOutput {
         write!(f, "MessageOutput {}", s)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::message::Part;
+
+    fn roundtrip_message(json: serde_json::Value) -> Message {
+        let msg: Message = serde_json::from_value(json.clone()).expect("parse message");
+        let back = serde_json::to_value(&msg).expect("serialize message");
+        assert_eq!(back, json);
+        msg
+    }
+
+    /// User message example from docs/content/guides/message-format.mdx.
+    #[test]
+    fn guide_user_message_roundtrip() {
+        let json = serde_json::json!({
+            "role": "user",
+            "contents": [
+                { "type": "text", "text": "Can you explain how photosynthesis works?" }
+            ]
+        });
+        let msg = roundtrip_message(json);
+        assert_eq!(msg.role, Role::User);
+    }
+
+    /// Assistant message with tool_calls from docs/content/guides/message-format.mdx.
+    #[test]
+    fn guide_assistant_tool_call_roundtrip() {
+        let json = serde_json::json!({
+            "role": "assistant",
+            "contents": [{ "type": "text", "text": "Let me check the weather." }],
+            "tool_calls": [
+                {
+                    "type": "function",
+                    "id": "call_01HZX2",
+                    "function": { "name": "get_weather", "arguments": { "city": "Seoul" } }
+                }
+            ]
+        });
+        let msg = roundtrip_message(json);
+        assert_eq!(msg.role, Role::Assistant);
+        let calls = msg.tool_calls.as_ref().expect("tool_calls");
+        let (id, name, args) = calls[0].as_function().expect("function part");
+        assert_eq!(id, "call_01HZX2");
+        assert_eq!(name, "get_weather");
+        let city = args
+            .as_object()
+            .and_then(|o| o.get("city"))
+            .and_then(|v| v.as_str());
+        assert_eq!(city, Some("Seoul"));
+    }
+
+    /// Tool result message from docs/content/guides/message-format.mdx.
+    #[test]
+    fn guide_tool_message_roundtrip() {
+        let json = serde_json::json!({
+            "role": "tool",
+            "id": "call_01HZX2",
+            "contents": [{ "type": "value", "value": 12.3 }]
+        });
+        let msg = roundtrip_message(json);
+        assert_eq!(msg.role, Role::Tool);
+        assert_eq!(msg.id.as_deref(), Some("call_01HZX2"));
+    }
+
+    #[test]
+    fn image_url_part_roundtrip() {
+        let json = serde_json::json!({
+            "type": "image",
+            "image": { "type": "url", "url": "https://example.com/a.png" }
+        });
+        let part: Part = serde_json::from_value(json.clone()).expect("parse image part");
+        let expected = Part::image_url("https://example.com/a.png".into()).expect("image_url");
+        assert_eq!(part, expected);
+        let back = serde_json::to_value(&part).expect("serialize part");
+        assert_eq!(back, json);
+    }
+
+    #[test]
+    fn image_url_rejects_invalid_url() {
+        assert!(Part::image_url("not a url".into()).is_err());
+    }
+
+    #[test]
+    fn invalid_role_fails_to_parse() {
+        let json = serde_json::json!({
+            "role": "robot",
+            "contents": [{ "type": "text", "text": "hello" }]
+        });
+        assert!(serde_json::from_value::<Message>(json).is_err());
+    }
+
+    #[test]
+    fn part_without_type_fails_to_parse() {
+        let json = serde_json::json!({ "text": "hello" });
+        assert!(serde_json::from_value::<Part>(json).is_err());
+    }
+}
