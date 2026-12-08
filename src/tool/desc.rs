@@ -301,4 +301,23 @@ mod tests {
             r#"ToolDesc {"name":"weather","description":"Fetch current weather information","parameters":{"type":"object"},"returns":{"type":"number"}}"#
         );
     }
+
+    #[test]
+    fn a_setter_keeps_the_fields_set_before_it() {
+        let desc = ToolDescBuilder::new("weather")
+            .returns(to_value!({"type": "number"}))
+            .parameters(weather_parameters())
+            .description("Fetch current weather information")
+            .build();
+
+        assert_eq!(
+            desc,
+            ToolDesc::new(
+                "weather".to_owned(),
+                Some("Fetch current weather information".to_owned()),
+                weather_parameters(),
+                Some(to_value!({"type": "number"})),
+            )
+        );
+    }
 }
