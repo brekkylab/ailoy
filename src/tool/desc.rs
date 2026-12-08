@@ -186,3 +186,119 @@ pub(crate) fn warn_if_tool_name_too_long(name: &str) {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::to_value;
+
+    fn weather_parameters() -> Value {
+        to_value!({
+            "type": "object",
+            "properties": {
+                "location": {"type": "string"}
+            },
+            "required": ["location"]
+        })
+    }
+
+    #[test]
+    fn bare_builder_leaves_optional_fields_out_of_the_json() {
+        let desc = ToolDescBuilder::new("weather").build();
+
+        assert_eq!(desc.name, "weather");
+        assert_eq!(desc.description, None);
+        assert_eq!(desc.parameters, Value::Null);
+        assert_eq!(desc.returns, None);
+        assert_eq!(
+            serde_json::to_value(&desc).unwrap(),
+            json!({"name": "weather", "parameters": null})
+        );
+    }
+
+    #[test]
+    fn full_desc_round_trips_and_matches_new() {
+        let returns = to_value!({"type": "number"});
+        let desc = ToolDescBuilder::new("weather")
+            .description("first")
+            .description("Fetch current weather information")
+            .parameters(weather_parameters())
+            .returns(returns.clone())
+            .build();
+
+        assert_eq!(
+            desc.description.as_deref(),
+            Some("Fetch current weather information")
+        );
+        assert_eq!(
+            desc,
+            ToolDesc::new(
+                "weather".to_owned(),
+                Some("Fetch current weather information".to_owned()),
+                weather_parameters(),
+                Some(returns),
+            )
+        );
+
+        let json = serde_json::to_value(&desc).unwrap();
+        assert_eq!(
+            json,
+            json!({
+                "name": "weather",
+                "description": "Fetch current weather information",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "location": {"type": "string"}
+                    },
+                    "required": ["location"]
+                },
+                "returns": {"type": "number"}
+            })
+        );
+        assert_eq!(serde_json::from_value::<ToolDesc>(json).unwrap(), desc);
+    }
+
+    #[test]
+    fn json_without_optional_fields_parses_to_none() {
+        let desc: ToolDesc =
+            serde_json::from_value(json!({"name": "weather", "parameters": null})).unwrap();
+
+        assert_eq!(desc, ToolDescBuilder::new("weather").build());
+        assert_eq!(desc.description, None);
+        assert_eq!(desc.returns, None);
+    }
+
+    #[test]
+    fn json_without_a_required_field_fails_to_parse() {
+        let err = serde_json::from_value::<ToolDesc>(json!({"parameters": null})).unwrap_err();
+        assert!(err.to_string().contains("missing field `name`"), "{err}");
+
+        let err = serde_json::from_value::<ToolDesc>(json!({"name": "weather"})).unwrap_err();
+        assert!(
+            err.to_string().contains("missing field `parameters`"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn display_writes_the_type_name_and_the_json() {
+        let desc = ToolDescBuilder::new("weather").build();
+        assert_eq!(
+            desc.to_string(),
+            r#"ToolDesc {"name":"weather","parameters":null}"#
+        );
+
+        let desc = ToolDescBuilder::new("weather")
+            .description("Fetch current weather information")
+            .parameters(to_value!({"type": "object"}))
+            .returns(to_value!({"type": "number"}))
+            .build();
+        assert_eq!(
+            desc.to_string(),
+            r#"ToolDesc {"name":"weather","description":"Fetch current weather information","parameters":{"type":"object"},"returns":{"type":"number"}}"#
+        );
+    }
+}
