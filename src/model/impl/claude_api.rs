@@ -684,24 +684,35 @@ mod tests {
             }]
         );
         assert_eq!(text.delta.thinking, None);
+        assert!(text.delta.tool_calls.is_empty());
+        assert!(text.finish_reason.is_none());
+        assert_eq!(text.usage, None);
 
         let thinking = parse_event(
             r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Let me think"}}"#,
         )
         .unwrap()
         .unwrap();
-        assert_eq!(thinking.delta.thinking.as_deref(), Some("Let me think"));
+        assert_eq!(thinking.delta.role, None);
         assert!(thinking.delta.contents.is_empty());
+        assert_eq!(thinking.delta.thinking.as_deref(), Some("Let me think"));
         assert_eq!(thinking.delta.signature, None);
+        assert!(thinking.delta.tool_calls.is_empty());
+        assert!(thinking.finish_reason.is_none());
+        assert_eq!(thinking.usage, None);
 
         let signature = parse_event(
             r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"EqQBCgIYAhIM"}}"#,
         )
         .unwrap()
         .unwrap();
-        assert_eq!(signature.delta.signature.as_deref(), Some("EqQBCgIYAhIM"));
+        assert_eq!(signature.delta.role, None);
+        assert!(signature.delta.contents.is_empty());
         assert_eq!(signature.delta.thinking, None);
+        assert_eq!(signature.delta.signature.as_deref(), Some("EqQBCgIYAhIM"));
+        assert!(signature.delta.tool_calls.is_empty());
         assert!(signature.finish_reason.is_none());
+        assert_eq!(signature.usage, None);
     }
 
     #[test]
@@ -872,6 +883,7 @@ mod tests {
                 Part::text("sunny"),
                 Part::value("plain"),
                 Part::value(to_value!({"temp_c": 21})),
+                Part::image_url("https://example.com/sky.png".into()).unwrap(),
             ]),
         ];
         assert_eq!(
@@ -887,7 +899,8 @@ mod tests {
                     "content": [
                         {"type": "text", "text": "sunny"},
                         {"type": "text", "text": "plain"},
-                        {"type": "text", "text": r#"{"temp_c":21}"#}
+                        {"type": "text", "text": r#"{"temp_c":21}"#},
+                        {"type": "image", "source": {"type": "url", "url": "https://example.com/sky.png"}}
                     ]
                 }]}
             ])
