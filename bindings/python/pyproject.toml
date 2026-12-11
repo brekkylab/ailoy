@@ -21,6 +21,8 @@ classifiers = [
 ]
 
 [project.urls]
+Homepage = "https://ailoy.co"
+Documentation = "https://ailoy.co/docs/"
 Repository = "https://github.com/brekkylab/ailoy"
 
 [dependency-groups]
