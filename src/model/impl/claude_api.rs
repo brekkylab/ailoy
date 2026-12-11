@@ -913,6 +913,7 @@ mod tests {
             Message::new(Role::User).with_contents([Part::text("Weather in Seoul?")]),
             Message::new(Role::Assistant)
                 .with_signatured_thinking("I should call the tool.", "sig_1")
+                .with_contents([Part::text("Checking the weather.")])
                 .with_tool_calls([Part::function(
                     "toolu_1",
                     "get_weather",
@@ -931,6 +932,7 @@ mod tests {
                 {"role": "user", "content": [{"type": "text", "text": "Weather in Seoul?"}]},
                 {"role": "assistant", "content": [
                     {"type": "thinking", "thinking": "I should call the tool.", "signature": "sig_1"},
+                    {"type": "text", "text": "Checking the weather."},
                     {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Seoul"}}
                 ]},
                 {"role": "user", "content": [{
