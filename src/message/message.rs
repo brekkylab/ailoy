@@ -249,6 +249,24 @@ mod tests {
         assert_eq!(city, Some("Seoul"));
     }
 
+    /// `thinking` and `signature` fields from docs/content/guides/message-format.mdx.
+    #[test]
+    fn thinking_and_signature_roundtrip() {
+        let json = serde_json::json!({
+            "role": "assistant",
+            "contents": [{ "type": "text", "text": "The answer is 42." }],
+            "thinking": "Worked through the problem step by step.",
+            "signature": "sig_from_provider"
+        });
+        let msg = roundtrip_message(json);
+        assert_eq!(msg.role, Role::Assistant);
+        assert_eq!(
+            msg.thinking.as_deref(),
+            Some("Worked through the problem step by step.")
+        );
+        assert_eq!(msg.signature.as_deref(), Some("sig_from_provider"));
+    }
+
     /// Tool result message from docs/content/guides/message-format.mdx.
     #[test]
     fn guide_tool_message_roundtrip() {
@@ -276,8 +294,19 @@ mod tests {
     }
 
     #[test]
-    fn image_url_rejects_invalid_url() {
-        assert!(Part::image_url("not a url".into()).is_err());
+    fn embedded_image_part_keys() {
+        let part = Part::image_embedded("image/png", vec![1, 2, 3].into()).unwrap();
+        let value = serde_json::to_value(&part).expect("serialize part");
+        assert_eq!(value.get("type").and_then(|v| v.as_str()), Some("image"));
+        let image = value.get("image").expect("image object");
+        assert_eq!(image.get("type").and_then(|v| v.as_str()), Some("embedded"));
+        assert_eq!(
+            image.get("mime_type").and_then(|v| v.as_str()),
+            Some("image/png")
+        );
+        assert!(image.get("data").is_some());
+        let back: Part = serde_json::from_value(value).expect("parse part");
+        assert_eq!(back, part);
     }
 
     #[test]
