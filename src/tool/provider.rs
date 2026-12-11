@@ -198,3 +198,139 @@ pub async fn register_mcp_streamable_http(
 pub fn unregister_mcp(prefix: impl AsRef<str>) -> usize {
     remove_mcp(&mut TOOL_PROVIDERS.write().unwrap(), prefix.as_ref())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use futures::StreamExt;
+
+    use super::*;
+    use crate::{datatype::Value, tool::ToolDescBuilder, tool_func};
+
+    fn desc(name: &str) -> ToolDesc {
+        ToolDescBuilder::new(name).build()
+    }
+
+    /// A tool that answers every call with `answer`.
+    fn answering(answer: &'static str) -> ToolFunc {
+        tool_func!(|_args: Value| -> Value { Value::string(answer) })
+    }
+
+    async fn answer_of(tool: &ToolFunc) -> String {
+        let output = tool
+            .call_pure(Value::Null, "call")
+            .expect("the tool is pure")
+            .next()
+            .await
+            .expect("the tool answers once");
+        output.message.contents[0]
+            .as_value()
+            .and_then(|value| value.as_str())
+            .expect("the answer is a string value")
+            .to_owned()
+    }
+
+    #[test]
+    fn create_tool_fails_for_a_name_with_no_provider() {
+        let err = create_tool(&desc("provider_test_unset")).err().unwrap();
+
+        assert_eq!(
+            err.to_string(),
+            "no provider set for tool 'provider_test_unset'"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_tool_builds_the_tool_from_the_desc_it_was_asked_for() {
+        let name = "provider_test_function";
+        let seen = Arc::new(RwLock::new(Vec::new()));
+        let recorder = seen.clone();
+        set_tool_provider(
+            name,
+            ToolProvider::function(move |desc| {
+                recorder.write().unwrap().push(desc.clone());
+                Ok(answering("built"))
+            }),
+        );
+
+        let wanted = ToolDescBuilder::new(name).description("asked for").build();
+        let tool = create_tool(&wanted).unwrap();
+
+        assert_eq!(answer_of(&tool).await, "built");
+        assert_eq!(*seen.read().unwrap(), vec![wanted]);
+        remove_tool_provider(name);
+    }
+
+    #[tokio::test]
+    async fn setting_a_provider_under_an_existing_name_replaces_it() {
+        let name = "provider_test_replace";
+        set_tool_provider(name, ToolProvider::function(|_| Ok(answering("first"))));
+        set_tool_provider(name, ToolProvider::function(|_| Ok(answering("second"))));
+
+        let tool = create_tool(&desc(name)).unwrap();
+
+        assert_eq!(answer_of(&tool).await, "second");
+        remove_tool_provider(name);
+    }
+
+    #[tokio::test]
+    async fn a_tool_func_provider_serves_the_same_function_for_any_desc() {
+        let name = "provider_test_from_tool_func";
+        set_tool_provider(name, answering("fixed"));
+
+        let plain = create_tool(&desc(name)).unwrap();
+        let described =
+            create_tool(&ToolDescBuilder::new(name).description("other").build()).unwrap();
+
+        assert_eq!(answer_of(&plain).await, "fixed");
+        assert_eq!(answer_of(&described).await, "fixed");
+        remove_tool_provider(name);
+    }
+
+    #[test]
+    fn a_factory_error_is_what_create_tool_returns() {
+        let name = "provider_test_factory_error";
+        set_tool_provider(
+            name,
+            ToolProvider::function(|_| Err(anyhow::anyhow!("factory refused"))),
+        );
+
+        let err = create_tool(&desc(name)).err().unwrap();
+
+        assert_eq!(err.to_string(), "factory refused");
+        remove_tool_provider(name);
+    }
+
+    #[test]
+    fn remove_tool_provider_returns_the_provider_only_when_there_was_one() {
+        let name = "provider_test_remove";
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        set_tool_provider(
+            name,
+            ToolProvider::function(move |_| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(answering("removed"))
+            }),
+        );
+
+        assert!(remove_tool_provider(name).is_some());
+        assert!(remove_tool_provider(name).is_none());
+        assert!(create_tool(&desc(name)).is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn remove_tool_provider_returns_none_for_a_name_that_never_had_one() {
+        assert!(remove_tool_provider("provider_test_never_set").is_none());
+    }
+
+    #[test]
+    fn unregister_mcp_on_an_unknown_prefix_removes_nothing() {
+        assert_eq!(unregister_mcp("provider_test_no_such_server"), 0);
+    }
+}
