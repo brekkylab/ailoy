@@ -224,6 +224,43 @@ mod tests {
     }
 
     #[test]
+    fn each_kind_answers_only_its_own_is_check() {
+        let cases: [(&str, Part, bool, bool, bool, bool); 4] = [
+            ("text", Part::text("hi"), true, false, false, false),
+            (
+                "function",
+                Part::function("call_1", "get_weather", Value::object_empty()),
+                false,
+                true,
+                false,
+                false,
+            ),
+            (
+                "value",
+                Part::value(Value::null()),
+                false,
+                false,
+                true,
+                false,
+            ),
+            (
+                "image_url",
+                Part::image_url("https://example.com".into()).unwrap(),
+                false,
+                false,
+                false,
+                true,
+            ),
+        ];
+        for (label, part, text, function, value, image) in cases {
+            assert_eq!(part.is_text(), text, "{label}: is_text");
+            assert_eq!(part.is_function(), function, "{label}: is_function");
+            assert_eq!(part.is_value(), value, "{label}: is_value");
+            assert_eq!(part.is_image(), image, "{label}: is_image");
+        }
+    }
+
+    #[test]
     fn image_url_normalizes_and_rejects_invalid() {
         let part = Part::image_url("https://example.com".into()).unwrap();
         assert!(part.is_image());
