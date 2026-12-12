@@ -61,7 +61,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 virtx = { workspace = true }
 dedent = "0.1.1"
 derive_builder = "0.20.2"
-fancy-regex = "0.20"
+fancy-regex = "0.21"
 futures = "0.3"
 hex = "0.4"
 html-to-markdown-rs = { version = "3.4", features = ["metadata"] }
@@ -76,7 +76,7 @@ reqwest = { version = "0.13", features = ["form", "json", "stream"] }
 # MCP client only: no server/macros defaults, and just the two transports
 # `MCPTransport` names (stdio child process, streamable HTTP).
 rmcp = { version = "3", default-features = false, features = ["client", "reqwest", "transport-child-process", "transport-streamable-http-client", "transport-streamable-http-client-reqwest"] }
-scraper = "0.27"
+scraper = "0.29"
 schemars = { version = "1", features = ["preserve_order", "url2"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_bytes = "0.11"
