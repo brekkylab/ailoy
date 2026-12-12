@@ -762,6 +762,7 @@ fn closed_schema(schema: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::datatype::Bytes;
 
     /// A frame with string headers, the inverse of [`next_frame`].
     fn frame(event_type: &str, payload: &str) -> Vec<u8> {
@@ -859,5 +860,219 @@ mod tests {
             .body(&messages, &[], &LangModelOptions::default())
             .unwrap();
         assert!(!body.to_string().contains("cachePoint"));
+    }
+
+    fn json(value: Value) -> serde_json::Value {
+        value.into()
+    }
+
+    /// An event frame as [`next_frame`] gives it.
+    fn event(event_type: &str, payload: &str) -> Frame {
+        Frame {
+            headers: vec![
+                (":message-type".into(), "event".into()),
+                (":event-type".into(), event_type.into()),
+            ],
+            payload: payload.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_text_delta_gives_its_text_with_the_assistant_role() {
+        let out = parse_frame(&event(
+            "contentBlockDelta",
+            r#"{"delta":{"text":"Hello"},"contentBlockIndex":0}"#,
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(out.delta.role, Some(Role::Assistant));
+        assert_eq!(
+            out.delta.contents,
+            vec![PartDelta::Text {
+                text: "Hello".into()
+            }]
+        );
+        assert!(out.finish_reason.is_none());
+
+        let empty = parse_frame(&event(
+            "contentBlockDelta",
+            r#"{"delta":{"text":""},"contentBlockIndex":0}"#,
+        ))
+        .unwrap();
+        assert!(empty.is_none());
+    }
+
+    #[test]
+    fn reasoning_deltas_fill_the_thinking_and_the_signature() {
+        let thinking = parse_frame(&event(
+            "contentBlockDelta",
+            r#"{"delta":{"reasoningContent":{"text":"Let me think"}},"contentBlockIndex":0}"#,
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(thinking.delta.thinking.as_deref(), Some("Let me think"));
+        assert_eq!(thinking.delta.signature, None);
+        assert!(thinking.delta.contents.is_empty());
+
+        let signature = parse_frame(&event(
+            "contentBlockDelta",
+            r#"{"delta":{"reasoningContent":{"signature":"sig_1"}},"contentBlockIndex":0}"#,
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(signature.delta.signature.as_deref(), Some("sig_1"));
+        assert_eq!(signature.delta.thinking, None);
+    }
+
+    #[test]
+    fn a_content_block_stop_gives_nothing() {
+        let out = parse_frame(&event("contentBlockStop", r#"{"contentBlockIndex":0}"#)).unwrap();
+        assert!(out.is_none());
+    }
+
+    #[test]
+    fn message_stop_maps_every_stop_reason() {
+        for (payload, expected) in [
+            (r#"{"stopReason":"end_turn"}"#, FinishReason::Stop {}),
+            (r#"{"stopReason":"stop_sequence"}"#, FinishReason::Stop {}),
+            (r#"{"stopReason":"max_tokens"}"#, FinishReason::Length {}),
+            (
+                r#"{"stopReason":"model_context_window_exceeded"}"#,
+                FinishReason::Length {},
+            ),
+            (r#"{}"#, FinishReason::Stop {}),
+            (
+                r#"{"stopReason":"guardrail_intervened"}"#,
+                FinishReason::Refusal {
+                    reason: "reason: guardrail_intervened".into(),
+                },
+            ),
+        ] {
+            let out = parse_frame(&event("messageStop", payload))
+                .unwrap()
+                .unwrap();
+            assert_eq!(out.finish_reason, Some(expected), "{payload}");
+        }
+    }
+
+    #[test]
+    fn an_exception_frame_fails_with_its_type_and_message() {
+        let frame = Frame {
+            headers: vec![
+                (":message-type".into(), "exception".into()),
+                (":exception-type".into(), "throttlingException".into()),
+            ],
+            payload: br#"{"message":"slow down"}"#.to_vec(),
+        };
+        assert_eq!(
+            parse_frame(&frame).unwrap_err().to_string(),
+            "Bedrock stream exception (throttlingException): slow down"
+        );
+    }
+
+    #[test]
+    fn conversation_leaves_out_the_system_message_and_empty_text() {
+        let messages = [
+            Message::new(Role::System).with_contents([Part::text("be brief")]),
+            Message::new(Role::User).with_contents([Part::text(""), Part::text("hi")]),
+        ];
+        assert_eq!(
+            json(conversation(&messages, false).unwrap()),
+            serde_json::json!([{"role": "user", "content": [{"text": "hi"}]}])
+        );
+    }
+
+    #[test]
+    fn conversation_sends_tool_results_as_one_user_turn_with_the_next_message() {
+        let messages = [
+            Message::new(Role::User).with_contents([Part::text("Weather in Seoul and Busan?")]),
+            Message::new(Role::Assistant).with_tool_calls([
+                Part::function("t1", "get_weather", to_value!({"city": "Seoul"})),
+                Part::function("t2", "get_weather", to_value!({"city": "Busan"})),
+            ]),
+            Message::new(Role::Tool)
+                .with_id("t1")
+                .with_contents([Part::value(to_value!({"temp_c": 21}))]),
+            Message::new(Role::Tool).with_id("t2"),
+            Message::new(Role::User).with_contents([Part::text("and tomorrow?")]),
+        ];
+        assert_eq!(
+            json(conversation(&messages, false).unwrap()),
+            serde_json::json!([
+                {"role": "user", "content": [{"text": "Weather in Seoul and Busan?"}]},
+                {"role": "assistant", "content": [
+                    {"toolUse": {"toolUseId": "t1", "name": "get_weather", "input": {"city": "Seoul"}}},
+                    {"toolUse": {"toolUseId": "t2", "name": "get_weather", "input": {"city": "Busan"}}}
+                ]},
+                {"role": "user", "content": [
+                    {"toolResult": {"toolUseId": "t1", "content": [{"json": {"temp_c": 21}}]}},
+                    {"toolResult": {"toolUseId": "t2", "content": [{"text": "(no output)"}]}},
+                    {"text": "and tomorrow?"}
+                ]}
+            ])
+        );
+    }
+
+    #[test]
+    fn conversation_fails_on_a_tool_message_without_an_id() {
+        let messages = [Message::new(Role::Tool).with_contents([Part::text("sunny")])];
+        assert_eq!(
+            conversation(&messages, false).unwrap_err().to_string(),
+            "a tool message has no id to match its call"
+        );
+    }
+
+    #[test]
+    fn conversation_replays_thinking_only_after_the_last_user_message() {
+        let messages = [
+            Message::new(Role::User).with_contents([Part::text("q1")]),
+            Message::new(Role::Assistant)
+                .with_signatured_thinking("old thought", "sig_old")
+                .with_contents([Part::text("a1")]),
+            Message::new(Role::User).with_contents([Part::text("q2")]),
+            Message::new(Role::Assistant)
+                .with_signatured_thinking("new thought", "sig_new")
+                .with_contents([Part::text("a2")]),
+        ];
+        assert_eq!(
+            json(conversation(&messages, true).unwrap()),
+            serde_json::json!([
+                {"role": "user", "content": [{"text": "q1"}]},
+                {"role": "assistant", "content": [{"text": "a1"}]},
+                {"role": "user", "content": [{"text": "q2"}]},
+                {"role": "assistant", "content": [
+                    {"reasoningContent": {"reasoningText": {"text": "new thought", "signature": "sig_new"}}},
+                    {"text": "a2"}
+                ]}
+            ])
+        );
+        assert!(
+            !serde_json::Value::from(conversation(&messages, false).unwrap())
+                .to_string()
+                .contains("reasoningContent")
+        );
+    }
+
+    #[test]
+    fn image_block_names_the_format_and_rejects_urls() {
+        for (mime_type, format) in [("image/jpg", "jpeg"), ("image/png", "png")] {
+            let image = PartImage::Embedded {
+                mime_type: mime_type.into(),
+                data: Bytes::from(vec![1, 2, 3]),
+            };
+            assert_eq!(
+                json(image_block(&image).unwrap()),
+                serde_json::json!({"image": {"format": format, "source": {"bytes": "AQID"}}}),
+                "{mime_type}"
+            );
+        }
+
+        let url = PartImage::Url {
+            url: "https://example.com/a.png".into(),
+        };
+        assert_eq!(
+            image_block(&url).unwrap_err().to_string(),
+            "Bedrock takes no image URLs; embed the image: https://example.com/a.png"
+        );
     }
 }
