@@ -425,3 +425,8 @@ In Python and Node.js, the factory itself must return the model directly, not an
 | `SELF_HOSTED_BASE_URL is not set` | Set it, or give the server per org with `set_lang_model_provider` ([A server of your own](#use-your-own-model-server)). |
 | `chat completions request failed with status 404: …` | The `base_url` is missing its `/v1`. Ailoy adds `/chat/completions` to the URL as given. |
 | A connection error naming `<base_url>/chat/completions` on the first turn | The server isn't running, or the host or port is wrong. `build()` still succeeds and only logs `listing the models at <base_url>/models failed`. |
+
+## Next steps
+
+- [Define an agent](/docs/guides/agents/): everything else you can give an agent.
+- [Model providers at a glance](https://ailoy.co/features/models/): the six ways to reach a model, with the code for each.
