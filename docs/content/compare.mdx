@@ -17,7 +17,7 @@ The Ailoy team wrote this page. The facts about the other SDKs come from their o
 | Isolation in the local setup | A VM with its own kernel | None until you turn on the Bash sandbox, which Anthropic says "isn't a security boundary" | None on Linux with Unix-local, which "adds no OS-level confinement" | None with `LocalWorkspace` (a subprocess on the host) | None with the local shell backend |
 | GPU inside the sandbox | Yes, the host GPU through Vulkan; not on VirtX cloud yet | Not part of the SDK | Depends on the hosted provider | Depends on the container or server | Depends on the provider |
 | Runs on a subscription login | Claude and GPT through your Claude Code or Codex login, and Gemini through Gemini CLI with a Code Assist license, for an agent you run yourself | Your Claude plan, for your own use; third-party products need API keys | No, an API key (`OPENAI_API_KEY` by default) | ChatGPT Plus or Pro, for OpenAI's Codex models | No, each model provider's key |
-| License | Apache-2.0 | Use governed by Anthropic's Commercial Terms of Service | MIT | MIT | MIT |
+| License | Apache-2.0 | Use governed by Anthropic's Commercial Terms of Service; the Python package's code is MIT, the TypeScript package is all rights reserved | MIT | MIT | MIT |
 
 ## When to pick something else
 
@@ -70,7 +70,7 @@ Install with `pip install ailoy-py`, `npm install @brekkylab/ailoy` or `cargo ad
 
 ## Sources
 
-- Claude Agent SDK: [overview](https://code.claude.com/docs/en/agent-sdk/overview), [Bash sandboxing](https://code.claude.com/docs/en/sandboxing), [using it with your Claude plan](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan)
+- Claude Agent SDK: [Python repository](https://github.com/anthropics/claude-agent-sdk-python), [TypeScript repository](https://github.com/anthropics/claude-agent-sdk-typescript), [overview](https://code.claude.com/docs/en/agent-sdk/overview), [Bash sandboxing](https://code.claude.com/docs/en/sandboxing), [using it with your Claude plan](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan)
 - OpenAI Agents SDK: [sandbox clients](https://openai.github.io/openai-agents-python/sandbox/clients/), [models](https://openai.github.io/openai-agents-python/models/), [configuration](https://openai.github.io/openai-agents-python/config/)
 - OpenHands Software Agent SDK: [workspace](https://docs.openhands.dev/sdk/arch/workspace), [LLM subscriptions](https://docs.openhands.dev/sdk/guides/llm-subscriptions), [repository](https://github.com/OpenHands/software-agent-sdk)
 - LangChain Deep Agents: [backends](https://docs.langchain.com/oss/python/deepagents/backends), [sandboxes](https://docs.langchain.com/oss/python/deepagents/sandboxes)
