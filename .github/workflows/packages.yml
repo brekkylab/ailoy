@@ -237,7 +237,7 @@ jobs:
         run: |
           readobj="/c/Program Files/LLVM/bin/llvm-readobj.exe"
           cd dist
-          unzip -oq wheels/*.whl -d wheel
+          python -m zipfile -e wheels/*.whl wheel
           for f in node/*.node wheel/ailoy/*.pyd; do
             echo "== $f"
             "$readobj" --coff-imports "$f" | awk '/^Import \{/{k="load"} /^DelayImport \{/{k="delay"} /Name: .*\.dll/{print "  " k ": " $2}' | sort -u | tee imports.txt
