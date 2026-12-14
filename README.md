@@ -50,10 +50,12 @@ It supports <img src="https://cdn.simpleicons.org/python" width="16"/> Python, <
 - **A model-agnostic alternative to the Claude Agent SDK and the OpenAI Agents SDK.** The agent loop, shell and file tools, MCP, skills and memory are there, and [the model is one string](https://ailoy.co/features/models/): `anthropic/claude-haiku-5-5`, `openai/gpt-6-luna`, `google/gemini-3.1-pro`, `deepseek-ai/deepseek-chat`, or a model on your own server.
 - **The sandbox is built in and runs on your machine.** Each agent's commands and files live in [its own microVM](https://ailoy.co/features/agent-machine/), run by [virtx](https://github.com/brekkylab/virtx), with no Docker, no daemon to set up and no sandbox account. The VM can use [the host GPU](https://ailoy.co/features/gpu/) through Vulkan.
 - **One API in Python, Node.js and Rust.** The same builder and run loop in all three, from one Rust core.
-- **Runs on the CLI login you already have.** Claude and GPT go through your logged-in Claude Code or Codex by default, so an agent you run yourself on a Claude or ChatGPT plan needs no API key. Gemini goes through Gemini CLI, which now takes Gemini Code Assist licenses only; with a Gemini API key, switch `google` to the `api` backend as [Requirements](#requirements) shows. For a product other people use, Anthropic's terms call for an API key, which Ailoy also takes.
+- **Runs on the CLI login you already have.** Claude and GPT go through your logged-in Claude Code or Codex by default, so an agent you run yourself on a Claude or ChatGPT plan needs no API key. Gemini goes through Gemini CLI, whose Google sign-in now works only with a Gemini Code Assist license; with a Gemini API key, switch `google` to the `api` backend as [Quickstart](#quickstart) shows. For a product other people use, Anthropic's terms call for an API key, which Ailoy also takes.
 - **Where something else fits better:** if you need hosted, autoscaled sandboxes, or CUDA inside the sandbox (the guest GPU is Vulkan).
 
 [How Ailoy compares with the Claude Agent SDK, the OpenAI Agents SDK, OpenHands and Deep Agents](https://ailoy.co/docs/compare/).
+
+[What the Ailoy agent SDK does](https://ailoy.co/agent-sdk/).
 
 ## Requirements
 
@@ -69,6 +71,8 @@ Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform
 ```
 
 ## Quickstart
+
+The full walkthrough is in the [quick start](https://ailoy.co/docs/guides/quick-start/), and [Give an agent a sandbox](https://ailoy.co/docs/guides/sandbox/) covers the VM's image, volumes and resources.
 
 By default, Claude, GPT and Gemini run through their CLIs, so install and log in to the one for your model: [Claude Code](https://docs.anthropic.com/en/docs/claude-code) (`claude`), [Codex](https://github.com/openai/codex) (`codex`) or [Gemini CLI](https://github.com/google-gemini/gemini-cli) (`gemini`).
 
