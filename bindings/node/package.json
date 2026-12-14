@@ -8,7 +8,7 @@
     "url": "git+https://github.com/brekkylab/ailoy.git",
     "directory": "bindings/node"
   },
-  "homepage": "https://github.com/brekkylab/ailoy#readme",
+  "homepage": "https://ailoy.co",
   "main": "index.js",
   "types": "index.d.ts",
   "files": [
