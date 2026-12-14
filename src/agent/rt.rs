@@ -8,7 +8,7 @@ use futures::{
 };
 
 use super::{
-    AgentSpec, AgentState, ContextManager,
+    AgentSpec, AgentState, ContextManager, ToolCall, ToolHook, Verdict,
     image::fit_images_off_runtime,
     memory::{memory_tool, render_memory},
     skill::render_skills,
@@ -102,6 +102,13 @@ impl Agent {
                 tools.insert(desc.name.clone(), func);
                 tool_descs.push(desc);
             }
+        }
+
+        // Bound to this agent; one of a name a spec tool has takes its place.
+        for (desc, func) in std::mem::take(&mut state.bound_tools) {
+            tool_descs.retain(|d| d.name != desc.name);
+            tools.insert(desc.name.clone(), func);
+            tool_descs.push(desc);
         }
 
         if !state.history.iter().any(|m| m.role == Role::System) {
@@ -330,6 +337,7 @@ impl Agent {
     /// finishes, one per call.
     fn call_tools(&self, calls: Vec<Part>) -> BoxStream<'static, anyhow::Result<Message>> {
         let sandbox = self.state.sandbox.clone();
+        let hook = self.state.hook.clone();
         calls
             .iter()
             .filter_map(Part::as_function)
@@ -341,6 +349,7 @@ impl Agent {
                     args.clone(),
                     tool,
                     sandbox.clone(),
+                    hook.clone(),
                 )
             })
             .collect::<FuturesUnordered<_>>()
@@ -494,6 +503,28 @@ fn restore_results(history: &mut [Message], saved: Vec<Message>) {
 /// Whatever goes wrong (an unknown tool, a missing sandbox, a panic) becomes the result,
 /// so the model gets exactly one per call and can recover.
 async fn call_tool(
+    id: String,
+    name: String,
+    args: Value,
+    tool: Option<ToolFunc>,
+    sandbox: Option<Sandbox>,
+    hook: Option<Arc<dyn ToolHook>>,
+) -> Message {
+    let call = ToolCall::new(id.clone(), name.clone(), args.clone());
+    if let Some(hook) = &hook
+        && let Verdict::Deny(reason) = hook.before(&call).await
+    {
+        return tool_error(id, format!("the call to '{name}' was refused: {reason}"));
+    }
+    let message = run_tool(id, name, args, tool, sandbox).await;
+    match hook {
+        Some(hook) => hook.after(&call, message).await,
+        None => message,
+    }
+}
+
+/// [`call_tool`] past its hook's [`before`](ToolHook::before).
+async fn run_tool(
     id: String,
     name: String,
     args: Value,
@@ -756,6 +787,93 @@ mod tests {
             .flat_map(|m| &m.contents)
             .filter(|p| p.is_image())
             .count()
+    }
+
+    /// Refuses `shot` and marks every result it lets through.
+    struct RefuseShot;
+
+    impl ToolHook for RefuseShot {
+        fn before(&self, call: &ToolCall) -> futures::future::BoxFuture<'static, Verdict> {
+            let refused = call.name == "shot";
+            Box::pin(async move {
+                if refused {
+                    Verdict::Deny("not on this task".into())
+                } else {
+                    Verdict::Allow
+                }
+            })
+        }
+
+        fn after(
+            &self,
+            _call: &ToolCall,
+            mut result: Message,
+        ) -> futures::future::BoxFuture<'static, Message> {
+            Box::pin(async move {
+                result.contents.insert(0, Part::text("[after]"));
+                result
+            })
+        }
+    }
+
+    /// Each tool result of `history` by its call id, as its parts' debug form.
+    fn results_by_id(history: &[Message]) -> HashMap<String, String> {
+        history
+            .iter()
+            .filter(|m| m.role == Role::Tool)
+            .map(|m| (m.id.clone().unwrap(), format!("{:?}", m.contents)))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_a_hook_refuses_a_call_without_running_it_and_rewrites_the_others() {
+        let (_model, spec) = scripted(
+            "test-agent-hook",
+            [calls(&[("c1", "echo"), ("c2", "shot")]), answer("done")],
+        );
+        let state = AgentState::new().with_tool_hook(Arc::new(RefuseShot));
+        let mut agent = Agent::try_with_state(spec, state).await.unwrap();
+        agent
+            .run("go")
+            .for_each(|result| async {
+                result.unwrap();
+            })
+            .await;
+
+        let results = results_by_id(agent.history());
+        assert!(results["c1"].contains("[after]") && results["c1"].contains("echoed"));
+        assert!(results["c2"].contains("refused: not on this task"));
+        assert!(!results["c2"].contains("the page"));
+    }
+
+    #[tokio::test]
+    async fn test_a_bound_tool_takes_the_place_of_the_registry_s() {
+        let (_model, spec) = scripted(
+            "test-agent-bound-tool",
+            [calls(&[("c1", "echo")]), answer("done")],
+        );
+        let desc = ToolDescBuilder::new("echo")
+            .parameters(to_value!({"type": "object", "properties": {}}))
+            .build();
+        let state = AgentState::new().with_tool(
+            desc,
+            tool_func!(|_args: Value| -> Value { Value::string("bound") }),
+        );
+        let mut agent = Agent::try_with_state(spec, state).await.unwrap();
+        agent
+            .run("go")
+            .for_each(|result| async {
+                result.unwrap();
+            })
+            .await;
+
+        let results = results_by_id(agent.history());
+        assert!(results["c1"].contains("bound"));
+        assert!(!results["c1"].contains("echoed"));
+        assert_eq!(
+            agent.tool_descs.iter().filter(|d| d.name == "echo").count(),
+            1
+        );
     }
 
     #[tokio::test]
