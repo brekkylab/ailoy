@@ -14,6 +14,7 @@ edition = "2024"
 rust-version = "1.95.0"
 license = "Apache-2.0"
 repository = "https://github.com/brekkylab/ailoy"
+homepage = "https://ailoy.co"
 
 [workspace.dependencies]
 # The client. Its library is `ailoy`'s `embedded` feature, or the one a binding opens.
@@ -26,6 +27,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 description = "Agents that drive a language model through tool-augmented turns, in a virtx sandbox."
 readme = "README.md"
 keywords = ["agent", "llm", "ai", "tool-use", "sandbox"]
