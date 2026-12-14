@@ -144,7 +144,7 @@ You're set up. [Run the quick start](/docs/guides/quick-start/) to build your fi
 | Error | Cause | Fix |
 | --- | --- | --- |
 | `boot_failed` when you create a sandbox | This machine can't start a VM. | **Linux:** run `sudo usermod -aG kvm $USER`, then log out and back in. **Windows:** turn on the [Hypervisor Platform](#turn-on-the-windows-hypervisor-platform). **Any OS:** turn on virtualization (Intel VT-x or AMD-V) in the firmware. To see the hypervisor's own messages, set `KRUN_LOG=debug`. |
-| `no virtx-stdio release … for macos-x86_64` | Sandboxes run on Apple silicon only, not on Intel Macs. | Run the sandbox server on another machine and connect to it. See virtx's [Hello world](https://virtx.sh/docs/hello-world/). |
+| `no virtx-stdio release … for macos-x86_64` | Sandboxes run on Apple silicon only, not on Intel Macs. | Run the sandbox server on another machine and connect to it. See virtx's [Quick start](https://virtx.sh/docs/hello-world/). |
 | `fetching …/virtx/releases/…` on the first `Client.spawn()` | The server download failed. | Check your network or proxy. You can also set `VIRTX_DIST_URL` to a mirror, or download the server yourself and set `VIRTX_STDIO` to its path ([Environment variables](https://virtx.sh/docs/sdk/environment-variables/)). |
 | `… does not match its SHA256SUMS` | The download was changed on the way, often by a proxy. | Try again, or set `VIRTX_STDIO` as above. |
 | Rust: `failed to run custom build command for btls-sys`, with `Unable to find libclang` or a CMake error | Building `ailoy` compiles BoringSSL, which needs CMake and libclang. | Install [CMake](https://cmake.org/download/) and libclang ([bindgen's requirements](https://rust-lang.github.io/rust-bindgen/requirements.html)), then build again. |

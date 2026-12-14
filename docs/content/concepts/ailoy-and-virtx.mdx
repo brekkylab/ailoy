@@ -53,7 +53,7 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-Your code owns the sandbox. The agent never starts, stops or removes it, and closing the agent leaves it running. If `Client.spawn()` started the server, its sandboxes are also removed when your program exits.
+Your code owns the sandbox. The agent never starts, stops or removes it, and closing the agent leaves it running as long as your code still holds `client`. A server that `Client.spawn()` started stops, and its sandboxes with it, when the last hold on its client goes, whether that is your `client` or the agent's; at the latest, that is when your program exits.
 
 ## What each one does
 
@@ -94,4 +94,4 @@ Each Ailoy release is built on one virtx version, so use the two together:
 
 - [Give an agent a sandbox](/docs/guides/sandbox/): the full example in Python, Node.js and Rust.
 - [How an agent works](/docs/concepts/): what happens in a turn, and where each part runs.
-- [virtx's Hello world](https://virtx.sh/docs/hello-world/): a sandbox with no agent.
+- [virtx's Quick start](https://virtx.sh/docs/hello-world/): a sandbox with no agent.
