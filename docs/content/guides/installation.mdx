@@ -64,10 +64,10 @@ This also installs `@brekkylab/virtx`, the package you use to create sandboxes. 
 In a Cargo project (`cargo new my-agent && cd my-agent` makes one):
 
 ```sh
-cargo add ailoy virtx@0.2 futures anyhow tokio --features tokio/macros,tokio/rt-multi-thread
+cargo add ailoy virtx futures anyhow tokio --features tokio/macros,tokio/rt-multi-thread
 ```
 
-`virtx` is the crate you use to create sandboxes. Add it next to `ailoy`, because Cargo only lets your code use crates you list, and keep it at the `0.2` that `ailoy` 0.3 is built on: a plain `virtx` adds 0.3, whose sandbox `ailoy` doesn't accept. The code on these pages also uses `tokio`, `futures` and `anyhow`.
+`virtx` is the crate you use to create sandboxes. Add it next to `ailoy`, because Cargo only lets your code use crates you list. The code on these pages also uses `tokio`, `futures` and `anyhow`.
 
 Building the `ailoy` crate compiles BoringSSL, so the machine also needs [CMake](https://cmake.org/download/) and libclang. [bindgen's requirements](https://rust-lang.github.io/rust-bindgen/requirements.html) show how to install libclang on each OS.
 
@@ -148,5 +148,5 @@ You're set up. [Run the quick start](/docs/guides/quick-start/) to build your fi
 | `fetching …/virtx/releases/…` on the first `Client.spawn()` | The server download failed. | Check your network or proxy. You can also set `VIRTX_DIST_URL` to a mirror, or download the server yourself and set `VIRTX_STDIO` to its path ([Environment variables](https://virtx.sh/docs/reference/api/#environment-variables)). |
 | `… does not match its SHA256SUMS` | The download was changed on the way, often by a proxy. | Try again, or set `VIRTX_STDIO` as above. |
 | Rust: `failed to run custom build command for btls-sys`, with `Unable to find libclang` or a CMake error | Building `ailoy` compiles BoringSSL, which needs CMake and libclang. | Install [CMake](https://cmake.org/download/) and libclang ([bindgen's requirements](https://rust-lang.github.io/rust-bindgen/requirements.html)), then build again. |
-| Rust: `mismatched types`, expected `ailoy::console::Sandbox`, found `virtx::Sandbox`, at `.sandbox(...)` | `Cargo.toml` has `virtx` 0.3, and `ailoy` 0.3 is built on 0.2. | Set `virtx = "0.2"` in `Cargo.toml`. |
+| Rust: `mismatched types`, expected `ailoy::console::Sandbox`, found `virtx::Sandbox`, at `.sandbox(...)` | `Cargo.toml` has a `virtx` version other than the one `ailoy` is built on. | Set `virtx` in `Cargo.toml` to the version that `cargo tree -p ailoy --depth 1` lists. |
 | "Not logged in", or another CLI or API error on the first turn | The model isn't set up. | Log in to the CLI (Option A) or set the API key (Option B). See also [Model providers troubleshooting](/docs/guides/model-providers/#troubleshooting). |

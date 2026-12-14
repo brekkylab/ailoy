@@ -51,13 +51,13 @@ This also installs `@brekkylab/virtx`, the package you create sandboxes with. Wi
 
 ```sh
 cargo new my-agent && cd my-agent
-cargo add ailoy virtx@0.2 futures anyhow tokio --features tokio/macros,tokio/rt-multi-thread
+cargo add ailoy virtx futures anyhow tokio --features tokio/macros,tokio/rt-multi-thread
 ```
 
 | Crate | Why |
 | --- | --- |
 | `ailoy` | The SDK. |
-| `virtx` | Creates sandboxes. Cargo only lets your code use crates you list, so add it next to `ailoy`, at the `0.2` that `ailoy` 0.3 uses. |
+| `virtx` | Creates sandboxes. Cargo only lets your code use crates you list, so add it next to `ailoy`. |
 | `tokio` | The async runtime Ailoy runs on. |
 | `futures` | `StreamExt`, to read a turn's stream. |
 | `anyhow` | Ailoy returns `anyhow::Error`. |
