@@ -5,7 +5,8 @@ build-backend = "maturin"
 [project]
 name = "ailoy-py"
 dynamic = ["version"]
-description = "Agents that drive a language model through tool-augmented turns, in a virtx sandbox."
+description = "Open-source, model-agnostic agent SDK with the sandbox built in: every agent gets its own Linux microVM. Python, Node.js and Rust."
+keywords = ["ai-agents", "agent-sdk", "llm", "sandbox", "microvm", "claude", "openai", "gemini", "mcp", "tool-calling"]
 readme = "../../README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
@@ -13,6 +14,8 @@ dependencies = [
     "virtx>=0.3.0,<0.4",
 ]
 classifiers = [
+    "Intended Audience :: Developers",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Programming Language :: Rust",
     "Programming Language :: Python :: Implementation :: CPython",
     "Operating System :: MacOS",
@@ -23,7 +26,9 @@ classifiers = [
 [project.urls]
 Homepage = "https://ailoy.co"
 Documentation = "https://ailoy.co/docs/"
+Changelog = "https://ailoy.co/docs/changelog/"
 Repository = "https://github.com/brekkylab/ailoy"
+Issues = "https://github.com/brekkylab/ailoy/issues"
 
 [dependency-groups]
 dev = ["maturin>=1.9,<2", "pytest>=8", "pytest-asyncio>=1"]

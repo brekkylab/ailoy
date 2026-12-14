@@ -25,16 +25,16 @@
 
 <br>
 
-Ailoy is an open-source SDK for building AI agents right in your own code. Every agent gets a Linux VM of its own as its sandbox, so it can install software, write and run code and keep files without touching your machine. The sandbox is part of how you build the agent, not a separate service you wire in.
+Ailoy is an open-source, model-agnostic agent SDK for Python, Node.js and Rust, with the sandbox built in. Every agent gets a Linux microVM of its own, so it can install software, write and run code, use the GPU and keep files without touching your machine. The sandbox is part of how you build the agent, not a separate service you wire in.
 
 <table align="center">
   <tr>
-    <td align="center"><img src="docs/images/ailoy-cad.gif" alt="CAD modeling"><br><sub>CAD modeling</sub></td>
-    <td align="center"><img src="docs/images/ailoy-sam3-video.gif" alt="Image editing"><br><sub>Image editing</sub></td>
+    <td align="center"><img src="https://raw.githubusercontent.com/brekkylab/ailoy/main/docs/images/ailoy-cad.gif" alt="CAD modeling"><br><sub>CAD modeling</sub></td>
+    <td align="center"><img src="https://raw.githubusercontent.com/brekkylab/ailoy/main/docs/images/ailoy-sam3-video.gif" alt="Image editing"><br><sub>Image editing</sub></td>
   </tr>
   <tr>
-    <td align="center"><img src="docs/images/ailoy-openttd.gif" alt="Gameplay"><br><sub>Gameplay</sub></td>
-    <td align="center"><img src="docs/images/ailoy-laya.gif" alt="Laya(JEV)"><br><sub>Laya(JEV)</sub></td>
+    <td align="center"><img src="https://raw.githubusercontent.com/brekkylab/ailoy/main/docs/images/ailoy-openttd.gif" alt="Gameplay"><br><sub>Gameplay</sub></td>
+    <td align="center"><img src="https://raw.githubusercontent.com/brekkylab/ailoy/main/docs/images/ailoy-laya.gif" alt="Laya(JEV)"><br><sub>Laya(JEV)</sub></td>
   </tr>
 </table>
 
@@ -42,10 +42,24 @@ It supports <img src="https://cdn.simpleicons.org/python" width="16"/> Python, <
 
 > [!WARNING]
 > Ailoy is under active development, and its API may change between versions.
+>
+> Ailoy 0.3 is a different library from Ailoy 0.2: code that uses `ailoy-node` or `ailoy-web`, or runs models inside Ailoy itself, is for 0.2 (see the [changelog](https://ailoy.co/docs/changelog/)).
+
+## Why Ailoy
+
+- **A model-agnostic alternative to the Claude Agent SDK and the OpenAI Agents SDK.** The agent loop, shell and file tools, MCP, skills and memory are there, and the model is one string: `anthropic/claude-haiku-5-5`, `openai/gpt-6-luna`, `google/gemini-3.1-pro`, `deepseek-ai/deepseek-chat`, or a model on your own server.
+- **The sandbox is built in and runs on your machine.** Each agent's commands and files live in its own microVM ([virtx](https://github.com/brekkylab/virtx)), with no Docker, no daemon and no sandbox account. The VM can use the host GPU through Vulkan.
+- **One API in Python, Node.js and Rust.** The same builder and run loop in all three, from one Rust core.
+- **Runs on the CLI login you already have.** Claude, GPT and Gemini go through Claude Code, Codex or Gemini CLI by default, so an agent you run yourself on a Claude or ChatGPT plan needs no API key. Gemini CLI now needs a Gemini Code Assist license, so most Gemini users set `GEMINI_API_KEY` instead. For a product other people use, Anthropic's terms call for an API key, which Ailoy also takes.
+- **Where something else fits better:** if you need hosted, autoscaled sandboxes, or CUDA inside the sandbox (the guest GPU is Vulkan).
+
+[How Ailoy compares with the Claude Agent SDK, the OpenAI Agents SDK, OpenHands and Deep Agents](https://ailoy.co/docs/compare/).
 
 ## Requirements
 
-No system dependencies are required, but your agent's model needs a way to run: by default its provider's CLI (Claude Code, Codex or Gemini CLI), or its API with a key.
+The Python and Node.js packages need no system dependencies. Building the Rust crate compiles BoringSSL, so the machine also needs [CMake](https://cmake.org/download/) and libclang ([bindgen's requirements](https://rust-lang.github.io/rust-bindgen/requirements.html) show how to install it on each OS).
+
+Your agent's model needs a way to run: by default its provider's CLI (Claude Code, Codex or Gemini CLI), or its API with a key.
 
 On Windows, the sandbox's microVM runs on the *Windows Hypervisor Platform*, which is off by default.
 Turn the optional feature on from an administrator PowerShell and restart, with virtualization enabled in the firmware:
@@ -115,8 +129,10 @@ asyncio.run(main())
 <summary><b>Node.js</b></summary>
 
 ```sh
-npm install @brekkylab/ailoy @brekkylab/virtx
+npm install @brekkylab/ailoy
 ```
+
+This also installs `@brekkylab/virtx`, the package you use to create sandboxes. If you use pnpm, add `@brekkylab/virtx` yourself, because pnpm only lets your code import packages you list.
 
 ```js
 const { writeFileSync } = require('node:fs')
@@ -160,6 +176,9 @@ main()
 [dependencies]
 ailoy = "0.3"
 virtx = "0.3"
+futures = "0.3"
+anyhow = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
 ```rust
