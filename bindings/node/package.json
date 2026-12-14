@@ -8,7 +8,7 @@
     "url": "git+https://github.com/brekkylab/ailoy.git",
     "directory": "bindings/node"
   },
-  "homepage": "https://github.com/brekkylab/ailoy#readme",
+  "homepage": "https://ailoy.co",
   "main": "index.js",
   "types": "index.d.ts",
   "files": [
@@ -34,7 +34,7 @@
     "test": "node --test '__test__/**/*.spec.mjs'"
   },
   "dependencies": {
-    "@brekkylab/virtx": "^0.2.1"
+    "@brekkylab/virtx": "^0.3.0"
   },
   "devDependencies": {
     "@napi-rs/cli": "^3.10.5"
