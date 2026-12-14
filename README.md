@@ -159,7 +159,7 @@ main()
 ```toml
 [dependencies]
 ailoy = "0.3"
-virtx = "0.2"
+virtx = "0.3"
 ```
 
 ```rust
