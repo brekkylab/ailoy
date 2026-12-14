@@ -53,7 +53,7 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-Your code owns the sandbox. The agent never starts, stops or removes it, and closing the agent leaves it running.
+Your code owns the sandbox. The agent never starts, stops or removes it, and closing the agent leaves it running. If `Client.spawn()` started the server, its sandboxes are also removed when your program exits.
 
 ## What each one does
 
@@ -61,7 +61,7 @@ Your code owns the sandbox. The agent never starts, stops or removes it, and clo
 | --- | --- | --- |
 | **Job** | The agent: the model, the loop, the tools and the history | The sandbox: images, VMs, volumes, networks, ports and GPUs |
 | **You call** | `AgentBuilder`, `agent.run(...)`, `set_lang_model_provider` | `Client`, `create_sandbox`, `Recipe`, `SandboxVolume` |
-| **Runs** | In your program | On a virtx server: your machine with `Client.spawn()`, or another machine or VirtX cloud with `Client.connect(...)` |
+| **Runs** | In your program | On a virtx server: your machine with `Client.spawn()`, or a server you run or [VirtX cloud](https://virtx.sh/pricing/) (in early access) with `Client.connect(...)` |
 | **Holds** | Your model login or API key, and the conversation | The files and programs the agent works with |
 | **Docs** | These pages | [virtx.sh/docs](https://virtx.sh/docs/) |
 
@@ -81,16 +81,14 @@ The model is neither one's. Ailoy sends it messages through a CLI login, an API 
 | Running sandboxes on a server your team shares | virtx: [Running your own server](https://virtx.sh/docs/tutorials/self-hosting/) |
 | A `VirtxError` | virtx: [Errors](https://virtx.sh/docs/sdk/errors/) |
 
-## Versions
+## Which virtx version
 
-Each Ailoy release is built on one virtx version, and a sandbox made with another one doesn't work with it.
+Each Ailoy release is built on one virtx version, so use the two together:
 
-| Ailoy | virtx |
-| --- | --- |
-| 0.3.4 | 0.3 |
-| 0.3.3 | 0.2 |
+- **Python and Node.js:** installing Ailoy brings the right virtx, so you don't install it yourself. With pnpm, list `@brekkylab/virtx` too, because pnpm only lets your code import packages you list.
+- **Rust:** add the `virtx` crate next to `ailoy`. If the build fails with `mismatched types` at `.sandbox(...)`, set `virtx` to the version that `cargo tree -p ailoy --depth 1` lists.
 
-In Python and Node.js, installing Ailoy brings the right virtx, so you don't install it yourself. Naming `@brekkylab/virtx` in `npm install` takes its newest version, which may not be the one Ailoy is built on. With pnpm, and in Rust, you list virtx yourself: use the version from this table. [Installation](/docs/guides/installation/) has the commands.
+[Installation](/docs/guides/installation/) has the commands.
 
 ## Next steps
 
