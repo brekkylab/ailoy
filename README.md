@@ -48,9 +48,9 @@ It supports <img src="https://cdn.simpleicons.org/python" width="16"/> Python, <
 ## Why Ailoy
 
 - **A model-agnostic alternative to the Claude Agent SDK and the OpenAI Agents SDK.** The agent loop, shell and file tools, MCP, skills and memory are there, and the model is one string: `anthropic/claude-haiku-5-5`, `openai/gpt-6-luna`, `google/gemini-3.1-pro`, `deepseek-ai/deepseek-chat`, or a model on your own server.
-- **The sandbox is built in and runs on your machine.** Each agent's commands and files live in its own microVM ([virtx](https://github.com/brekkylab/virtx)), with no Docker, no daemon and no sandbox account. The VM can use the host GPU through Vulkan.
+- **The sandbox is built in and runs on your machine.** Each agent's commands and files live in its own microVM ([virtx](https://github.com/brekkylab/virtx)), with no Docker, no daemon to set up and no sandbox account. The VM can use the host GPU through Vulkan.
 - **One API in Python, Node.js and Rust.** The same builder and run loop in all three, from one Rust core.
-- **Runs on the CLI login you already have.** Claude, GPT and Gemini go through Claude Code, Codex or Gemini CLI by default, so an agent you run yourself on a Claude or ChatGPT plan needs no API key. Gemini CLI now needs a Gemini Code Assist license, so most Gemini users set `GEMINI_API_KEY` instead. For a product other people use, Anthropic's terms call for an API key, which Ailoy also takes.
+- **Runs on the CLI login you already have.** Claude and GPT go through your logged-in Claude Code or Codex by default, so an agent you run yourself on a Claude or ChatGPT plan needs no API key. Gemini goes through Gemini CLI, which now takes Gemini Code Assist licenses only; with a Gemini API key, switch `google` to the `api` backend as [Requirements](#requirements) shows. For a product other people use, Anthropic's terms call for an API key, which Ailoy also takes.
 - **Where something else fits better:** if you need hosted, autoscaled sandboxes, or CUDA inside the sandbox (the guest GPU is Vulkan).
 
 [How Ailoy compares with the Claude Agent SDK, the OpenAI Agents SDK, OpenHands and Deep Agents](https://ailoy.co/docs/compare/).

@@ -3,7 +3,7 @@ title: "Ailoy compared with other agent SDKs"
 description: "How Ailoy differs from the Claude Agent SDK, the OpenAI Agents SDK, the OpenHands Software Agent SDK and LangChain Deep Agents, and when to pick each."
 ---
 
-Ailoy is an open-source, model-agnostic agent SDK for Python, Node.js and Rust, with the sandbox built in: every agent can get its own Linux microVM on your machine, with no Docker, no daemon and no sandbox account. Pick it when you want the agent loop of the Claude Agent SDK or the OpenAI Agents SDK, but with any model and a VM boundary around the agent's code that runs locally.
+Ailoy is an open-source, model-agnostic agent SDK for Python, Node.js and Rust, with the sandbox built in: every agent can get its own Linux microVM on your machine, with no Docker, no daemon to set up and no sandbox account. Pick it when you want the agent loop of the Claude Agent SDK or the OpenAI Agents SDK, but with any model and a VM boundary around the agent's code that runs locally.
 
 The Ailoy team wrote this page. The facts about the other SDKs come from their own docs, linked below, as read on December 14, 2026. Tell us on [GitHub](https://github.com/brekkylab/ailoy/issues) if one has changed.
 
@@ -13,16 +13,16 @@ The Ailoy team wrote this page. The facts about the other SDKs come from their o
 | --- | --- | --- | --- | --- | --- |
 | Languages | Python, Node.js, Rust | Python, TypeScript | Python, TypeScript | Python, TypeScript, REST | Python, JavaScript |
 | Models | Any: Claude, GPT, Gemini, DeepSeek, Kimi, GLM, Qwen, EXAONE, through Bedrock, OpenRouter or your own OpenAI-compatible server too | Claude | OpenAI's, and others through a model provider or third-party adapters (LiteLLM, Any-LLM) | Set by an `LLM` object | Any LangChain chat model |
-| Where the agent's commands run | Its own Linux microVM (virtx), on your machine or on a virtx server you run | The machine the SDK runs on, with an opt-in Bash sandbox for shell commands | A sandbox client you choose: Unix-local, Docker, or a hosted provider | A workspace you choose: a local process, a Docker container, or a remote agent server | A backend you choose: no shell by default, a local shell, or a sandbox from a provider (LangSmith, Daytona, E2B, Modal, Runloop, Vercel and others) |
+| Where the agent's commands run | Its own Linux microVM (virtx), on your machine, on a virtx server you run, or on [VirtX cloud](https://virtx.sh/pricing/) (early access) | The machine the SDK runs on, with an opt-in Bash sandbox for shell commands | A sandbox client you choose: Unix-local, Docker, or a hosted provider | A workspace you choose: a local process, a Docker container, or a remote agent server | A backend you choose: no shell by default, a local shell, or a sandbox from a provider (LangSmith, Daytona, E2B, Modal, OpenShell, Runloop, Vercel and others) |
 | Isolation in the local setup | A VM with its own kernel | None until you turn on the Bash sandbox, which Anthropic says "isn't a security boundary" | None on Linux with Unix-local, which "adds no OS-level confinement" | None with `LocalWorkspace` (a subprocess on the host) | None with the local shell backend |
-| GPU inside the sandbox | Yes, the host GPU through Vulkan | Not part of the SDK | Depends on the hosted provider | Depends on the container or server | Depends on the provider |
+| GPU inside the sandbox | Yes, the host GPU through Vulkan; not on VirtX cloud yet | Not part of the SDK | Depends on the hosted provider | Depends on the container or server | Depends on the provider |
 | Runs on a subscription login | Claude and GPT through your Claude Code or Codex login, and Gemini through Gemini CLI with a Code Assist license, for an agent you run yourself | Your Claude plan, for your own use; third-party products need API keys | No, an API key (`OPENAI_API_KEY` by default) | ChatGPT Plus or Pro, for OpenAI's Codex models | No, each model provider's key |
 | License | Apache-2.0 | Use governed by Anthropic's Commercial Terms of Service | MIT | MIT | MIT |
 
 ## When to pick something else
 
 - **You only use Claude and want Claude Code's exact tools, hooks and permissions.** The [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview) is Claude Code as a library.
-- **You want hosted, autoscaled sandboxes for many users.** The [OpenAI Agents SDK sandbox clients](https://openai.github.io/openai-agents-python/sandbox/clients/) and [Deep Agents sandbox backends](https://docs.langchain.com/oss/python/deepagents/sandboxes) plug into hosted providers. Ailoy's sandboxes run where your code runs, or on a virtx server you run.
+- **You want hosted, autoscaled sandboxes for many users.** The [OpenAI Agents SDK sandbox clients](https://openai.github.io/openai-agents-python/sandbox/clients/) and [Deep Agents sandbox backends](https://docs.langchain.com/oss/python/deepagents/sandboxes) plug into hosted providers. Ailoy's sandboxes run on your machine or on a virtx server you run; its hosted option, VirtX cloud, is in early access.
 - **You need CUDA inside the sandbox.** Ailoy's guest GPU is Vulkan, so PyTorch and vLLM can't use it there.
 - **You are building a coding agent for software repositories and want a ready-made one.** The [OpenHands Software Agent SDK](https://docs.openhands.dev/sdk/arch/workspace) is built for that.
 
