@@ -146,9 +146,9 @@ Files in a sandbox come from three places, and each lasts a different amount of 
 
 | Location | What to put there | How long it lasts | virtx docs |
 | --- | --- | --- | --- |
-| The image | Programs and packages | Until you remove the image. Every sandbox created from it starts with these files. | [Images](https://virtx.sh/docs/guides/images/) |
-| A volume | Inputs, skills, and results you want back | Until you remove the volume. Several sandboxes can mount it, and your code can read and write it while they run. | [Mounting volumes](https://virtx.sh/docs/guides/mounting-volumes/) |
-| The sandbox's own disk | Everything else the agent writes, such as packages it installs | Until you remove the sandbox | [Removing a sandbox](https://virtx.sh/docs/guides/setting-sandboxes/#remove-a-sandbox) |
+| The image | Programs and packages | Until you remove the image. Every sandbox created from it starts with these files. | [Working with images](https://virtx.sh/docs/tutorials/images/) |
+| A volume | Inputs, skills, and results you want back | Until you remove the volume. Several sandboxes can mount it, and your code can read and write it while they run. | [Mounting volumes](https://virtx.sh/docs/tutorials/mounting-volumes/) |
+| The sandbox's own disk | Everything else the agent writes, such as packages it installs | Until you remove the sandbox | [Removing a sandbox](https://virtx.sh/docs/tutorials/setting-sandboxes/#remove-a-sandbox) |
 
 As a rule:
 
@@ -166,7 +166,7 @@ virtx build -t plot:latest .    # from ./Dockerfile
 virtx images                    # the images on the server
 ```
 
-Then create sandboxes from `plot:latest`. See virtx's [Images](https://virtx.sh/docs/guides/images/) for the full command.
+Then create sandboxes from `plot:latest`. See virtx's [Working with images](https://virtx.sh/docs/tutorials/images/) for the full command.
 
 ## Pass files in and get results out
 
@@ -174,7 +174,7 @@ Then create sandboxes from `plot:latest`. See virtx's [Images](https://virtx.sh/
 2. In the instruction, tell the agent where to read inputs and where to save results.
 3. After the turn, read the results from the volume or from the sandbox, as the example above does with `read_file`.
 
-See virtx's [Reading and writing files](https://virtx.sh/docs/guides/reading-writing-files/) for the calls.
+See virtx's [Reading and writing files](https://virtx.sh/docs/tutorials/reading-writing-files/) for the calls.
 
 ## Continue the work later
 
@@ -192,18 +192,18 @@ A sandbox's own files are deleted when the sandbox is removed. Keep anything a l
 
 | Option | Use it for | virtx docs |
 | --- | --- | --- |
-| `volumes` | Folders where the agent reads your files and saves its results. | [Mounting volumes](https://virtx.sh/docs/guides/mounting-volumes/) |
-| `network` | Whether commands in the sandbox can reach the internet. On by default. `web_search` and `web_fetch` run in your program, so they work either way. | [Networks and ports](https://virtx.sh/docs/guides/networks-ports/) |
-| `ports` | Reaching a server the agent starts in the sandbox. | [Networks and ports](https://virtx.sh/docs/guides/networks-ports/) |
-| `vcpus`, `memory_mib`, `disk_gib` | CPU, memory and disk for heavy commands and for files outside volumes. | [Setting up sandboxes](https://virtx.sh/docs/guides/setting-sandboxes/) |
-| `gpu`, `gpu_memory_mib` | A GPU through Vulkan, for work such as deep learning. | [Using GPUs](https://virtx.sh/docs/guides/using-gpus/) |
-| `abins` (`.abin(name)` in Rust) | virtx's built-in programs at `/abin`, such as `index`, `docread` and `display`. Each one that has a `SKILL.md` becomes one of the agent's [skills](/docs/guides/skills/#skills-from-built-in-programs). | [Setting up sandboxes](https://virtx.sh/docs/guides/setting-sandboxes/) |
+| `volumes` | Folders where the agent reads your files and saves its results. | [Mounting volumes](https://virtx.sh/docs/tutorials/mounting-volumes/) |
+| `network` | Whether commands in the sandbox can reach the internet. On by default. `web_search` and `web_fetch` run in your program, so they work either way. | [Networks and ports](https://virtx.sh/docs/tutorials/networks-ports/) |
+| `ports` | Reaching a server the agent starts in the sandbox. | [Networks and ports](https://virtx.sh/docs/tutorials/networks-ports/) |
+| `vcpus`, `memory_mib`, `disk_gib` | CPU, memory and disk for heavy commands and for files outside volumes. | [Setting up sandboxes](https://virtx.sh/docs/tutorials/setting-sandboxes/) |
+| `gpu`, `gpu_memory_mib` | A GPU through Vulkan, for work such as deep learning. | [Using GPUs](https://virtx.sh/docs/tutorials/using-gpus/) |
+| `abins` (`.abin(name)` in Rust) | virtx's built-in programs at `/abin`, such as `index`, `docread` and `display`. Each one that has a `SKILL.md` becomes one of the agent's [skills](/docs/guides/skills/#skills-from-built-in-programs). | [Using built-in programs](https://virtx.sh/docs/tutorials/built-in-programs/) |
 
 Node.js uses camelCase (`memoryMib`, `diskGib`, `gpuMemoryMib`). Rust sets them on `SandboxCreateArgs`. To run the server on another machine, see virtx's [Hello world](https://virtx.sh/docs/hello-world/).
 
 ## Troubleshooting
 
-virtx errors have a `source` (`server`, `job`, `transport` or `client`) and, when they come from the server, an HTTP `status`. Use those to tell errors apart, not the message text ([Errors](https://virtx.sh/docs/reference/api/#errors)).
+virtx errors have a `source` (`server`, `job`, `transport` or `client`) and, when they come from the server, an HTTP `status`. Use those to tell errors apart, not the message text ([Errors](https://virtx.sh/docs/sdk/errors/)).
 
 | Error | Cause and fix |
 | --- | --- |

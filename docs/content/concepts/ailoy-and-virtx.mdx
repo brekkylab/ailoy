@@ -1,0 +1,99 @@
+---
+title: Ailoy and virtx
+description: "Where Ailoy ends and virtx starts: what each one does, which package a call comes from, and which docs to read."
+---
+
+Ailoy runs the agent. [virtx](https://virtx.sh/docs/) runs the computer the agent works in. They are two open-source projects that meet in one call, `.sandbox(sandbox)`: your code makes a sandbox with virtx and hands it to an Ailoy agent.
+
+You can use either one without the other. An Ailoy agent needs no sandbox to answer questions, call your functions, search the web or use a browser. A virtx sandbox runs any command you send it, with no agent or model involved.
+
+## Which one do I need?
+
+| I want to... | Use |
+| --- | --- |
+| Build an agent that chats, calls my functions or uses MCP servers | Ailoy |
+| Build an agent that runs commands, writes code or keeps files | Ailoy, with a virtx sandbox |
+| Run untrusted code or a command in a VM from my own program, with no agent | virtx |
+| Give a sandbox to an agent built with another framework | virtx |
+
+## The line between them
+
+The comments show which package each call belongs to:
+
+```python
+import asyncio
+
+from ailoy import AgentBuilder
+from virtx import Client
+
+
+async def main() -> None:
+    # virtx: start a server on this machine, and boot a VM from an image
+    client = Client.spawn()
+    await client.pull_image("python:3.12-slim-trixie").complete()
+    sandbox = await client.create_sandbox("python:3.12-slim-trixie")
+
+    # Ailoy: build an agent and give it that VM
+    agent = await (
+        AgentBuilder("anthropic/claude-haiku-5-5")
+        .sandbox(sandbox)
+        .build()
+    )
+
+    # Ailoy: run a turn. The agent's shell and file tools run in the VM
+    async for output in agent.run("Which Python version is installed?"):
+        for part in output["message"]["contents"]:
+            if part["type"] == "text":
+                print(part["text"])
+
+    # virtx: the VM is yours, so your code removes it
+    await sandbox.remove()
+
+
+asyncio.run(main())
+```
+
+Your code owns the sandbox. The agent never starts, stops or removes it, and closing the agent leaves it running.
+
+## What each one does
+
+| | Ailoy | virtx |
+| --- | --- | --- |
+| **Job** | The agent: the model, the loop, the tools and the history | The sandbox: images, VMs, volumes, networks, ports and GPUs |
+| **You call** | `AgentBuilder`, `agent.run(...)`, `set_lang_model_provider` | `Client`, `create_sandbox`, `Recipe`, `SandboxVolume` |
+| **Runs** | In your program | On a virtx server: your machine with `Client.spawn()`, or another machine or VirtX cloud with `Client.connect(...)` |
+| **Holds** | Your model login or API key, and the conversation | The files and programs the agent works with |
+| **Docs** | These pages | [virtx.sh/docs](https://virtx.sh/docs/) |
+
+The model is neither one's. Ailoy sends it messages through a CLI login, an API key or a server you run ([Model providers](/docs/guides/model-providers/)).
+
+## Where a setting or a problem belongs
+
+| It is about | Look in |
+| --- | --- |
+| The model, an instruction, a tool, a skill, memory or a reply | Ailoy: [Define an agent](/docs/guides/agents/) and [Run an agent](/docs/guides/running/) |
+| What the agent can do in its sandbox, and how files get in and out | Ailoy: [Give an agent a sandbox](/docs/guides/sandbox/) |
+| Pulling or building an image | virtx: [Working with images](https://virtx.sh/docs/tutorials/images/) |
+| CPUs, memory, disk and names | virtx: [Setting up sandboxes](https://virtx.sh/docs/tutorials/setting-sandboxes/) |
+| Network access and ports | virtx: [Networks and ports](https://virtx.sh/docs/tutorials/networks-ports/) |
+| Files that outlive a sandbox | virtx: [Mounting volumes](https://virtx.sh/docs/tutorials/mounting-volumes/) |
+| A GPU in the sandbox | virtx: [Using GPUs](https://virtx.sh/docs/tutorials/using-gpus/) |
+| Running sandboxes on a server your team shares | virtx: [Running your own server](https://virtx.sh/docs/tutorials/self-hosting/) |
+| A `VirtxError` | virtx: [Errors](https://virtx.sh/docs/sdk/errors/) |
+
+## Versions
+
+Each Ailoy release is built on one virtx version, and a sandbox made with another one doesn't work with it.
+
+| Ailoy | virtx |
+| --- | --- |
+| 0.3.4 | 0.3 |
+| 0.3.3 | 0.2 |
+
+In Python and Node.js, installing Ailoy brings the right virtx, so you don't install it yourself. Naming `@brekkylab/virtx` in `npm install` takes its newest version, which may not be the one Ailoy is built on. With pnpm, and in Rust, you list virtx yourself: use the version from this table. [Installation](/docs/guides/installation/) has the commands.
+
+## Next steps
+
+- [Give an agent a sandbox](/docs/guides/sandbox/): the full example in Python, Node.js and Rust.
+- [How an agent works](/docs/concepts/): what happens in a turn, and where each part runs.
+- [virtx's Hello world](https://virtx.sh/docs/hello-world/): a sandbox with no agent.
