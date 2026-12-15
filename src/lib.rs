@@ -1,8 +1,9 @@
 //! Ailoy is an open-source, model-agnostic agent SDK with the sandbox built in. Name a model
 //! (Claude, GPT, Gemini, DeepSeek, Kimi, GLM, Qwen, EXAONE, or one on your own server), give the
-//! agent tools, and Ailoy runs the agent loop. Give it a [virtx](https://docs.rs/virtx) sandbox
-//! and its shell and file tools run in a Linux microVM of its own, with the host GPU through
-//! Vulkan. The same SDK is on PyPI as `ailoy-py` and on npm as `@brekkylab/ailoy`.
+//! agent tools, and Ailoy runs the agent loop. Give it a
+//! [virtx](https://docs.rs/virtx/latest/virtx/) sandbox and its shell and file tools run in a Linux
+//! microVM of its own, which on your own machine can use the host GPU through Vulkan. The same SDK
+//! is on PyPI as `ailoy-py` and on npm as `@brekkylab/ailoy`.
 //!
 //! Start with [`agent::AgentBuilder`]. See the
 //! [Rust quickstart in the README](https://github.com/brekkylab/ailoy#quickstart),
