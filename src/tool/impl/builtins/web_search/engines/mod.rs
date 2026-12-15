@@ -113,6 +113,14 @@ mod tests {
         }
     }
 
+    /// The JSON schema lists the enum's variants in order, including one that `ALL` leaves out.
+    #[test]
+    fn all_holds_every_variant() {
+        let schema = serde_json::to_value(schemars::schema_for!(Kind)).unwrap();
+        let names: Vec<_> = Kind::ALL.iter().map(Kind::name).collect();
+        assert_eq!(schema["enum"], serde_json::json!(names));
+    }
+
     #[test]
     fn canonical_names_are_unique() {
         let mut names = HashSet::new();
