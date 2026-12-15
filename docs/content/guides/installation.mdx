@@ -69,6 +69,8 @@ cargo add ailoy virtx futures anyhow tokio --features tokio/macros,tokio/rt-mult
 
 `virtx` is the crate you use to create sandboxes. Add it next to `ailoy`, because Cargo only lets your code use crates you list. The code on these pages also uses `tokio`, `futures` and `anyhow`.
 
+Building the `ailoy` crate compiles BoringSSL, so the machine also needs [CMake](https://cmake.org/download/) and libclang. [bindgen's requirements](https://rust-lang.github.io/rust-bindgen/requirements.html) show how to install libclang on each OS.
+
 </TabItem>
 </Tabs>
 
@@ -84,7 +86,7 @@ Claude, GPT and Gemini models run through their official CLIs by default. If you
 
 | Model | CLI | Log in | Check the login |
 | --- | --- | --- | --- |
-| Claude | [Claude Code](https://docs.anthropic.com/en/docs/claude-code) | `claude auth login` | `claude auth status` |
+| Claude | [Claude Code](https://code.claude.com/docs/en/overview) | `claude auth login` | `claude auth status` |
 | GPT | [Codex](https://github.com/openai/codex) | `codex login` | `codex login status` |
 | Gemini | [Gemini CLI](https://github.com/google-gemini/gemini-cli) | Run `gemini` and sign in | |
 
@@ -142,7 +144,9 @@ You're set up. [Run the quick start](/docs/guides/quick-start/) to build your fi
 | Error | Cause | Fix |
 | --- | --- | --- |
 | `boot_failed` when you create a sandbox | This machine can't start a VM. | **Linux:** run `sudo usermod -aG kvm $USER`, then log out and back in. **Windows:** turn on the [Hypervisor Platform](#turn-on-the-windows-hypervisor-platform). **Any OS:** turn on virtualization (Intel VT-x or AMD-V) in the firmware. To see the hypervisor's own messages, set `KRUN_LOG=debug`. |
-| `no virtx-stdio release … for macos-x86_64` | Sandboxes run on Apple silicon only, not on Intel Macs. | Run the sandbox server on another machine and connect to it. See virtx's [Hello world](https://virtx.sh/docs/hello-world/). |
-| `fetching …/virtx/releases/…` on the first `Client.spawn()` | The server download failed. | Check your network or proxy. You can also set `VIRTX_DIST_URL` to a mirror, or download the server yourself and set `VIRTX_STDIO` to its path ([Environment variables](https://virtx.sh/docs/reference/api/#environment-variables)). |
+| `no virtx-stdio release … for macos-x86_64` | Sandboxes run on Apple silicon only, not on Intel Macs. | Run the sandbox server on another machine and connect to it. See virtx's [Quick start](https://virtx.sh/docs/hello-world/). |
+| `fetching …/virtx/releases/…` on the first `Client.spawn()` | The server download failed. | Check your network or proxy. You can also set `VIRTX_DIST_URL` to a mirror, or download the server yourself and set `VIRTX_STDIO` to its path ([Environment variables](https://virtx.sh/docs/sdk/environment-variables/)). |
 | `… does not match its SHA256SUMS` | The download was changed on the way, often by a proxy. | Try again, or set `VIRTX_STDIO` as above. |
+| Rust: `failed to run custom build command for btls-sys`, with `Unable to find libclang` or a CMake error | Building `ailoy` compiles BoringSSL, which needs CMake and libclang. | Install [CMake](https://cmake.org/download/) and libclang ([bindgen's requirements](https://rust-lang.github.io/rust-bindgen/requirements.html)), then build again. |
+| Rust: `mismatched types`, expected `ailoy::console::Sandbox`, found `virtx::Sandbox`, at `.sandbox(...)` | `Cargo.toml` has a `virtx` version other than the one `ailoy` is built on. | Set `virtx` in `Cargo.toml` to the version that `cargo tree -p ailoy --depth 1` lists. |
 | "Not logged in", or another CLI or API error on the first turn | The model isn't set up. | Log in to the CLI (Option A) or set the API key (Option B). See also [Model providers troubleshooting](/docs/guides/model-providers/#troubleshooting). |
