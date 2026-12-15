@@ -1055,6 +1055,40 @@ mod tests {
     }
 
     #[test]
+    fn conversation_replays_signed_thinking_that_has_no_text() {
+        let messages = [
+            Message::new(Role::User).with_contents([Part::text("q")]),
+            Message::new(Role::Assistant)
+                .with_signatured_thinking("", "sig")
+                .with_contents([Part::text("a")]),
+        ];
+        assert_eq!(
+            json(conversation(&messages, true).unwrap()),
+            serde_json::json!([
+                {"role": "user", "content": [{"text": "q"}]},
+                {"role": "assistant", "content": [
+                    {"reasoningContent": {"reasoningText": {"text": "", "signature": "sig"}}},
+                    {"text": "a"}
+                ]}
+            ])
+        );
+    }
+
+    #[test]
+    fn a_tool_result_that_is_no_object_goes_as_text() {
+        for (value, text) in [
+            (to_value!("sunny"), "sunny"),
+            (to_value!([1, 2]), "[1,2]"),
+            (to_value!(21), "21"),
+        ] {
+            assert_eq!(
+                json(tool_result_block(&Part::value(value)).unwrap()),
+                serde_json::json!({"text": text})
+            );
+        }
+    }
+
+    #[test]
     fn image_block_names_the_format_and_rejects_urls() {
         for (mime_type, format) in [("image/jpg", "jpeg"), ("image/png", "png")] {
             let image = PartImage::Embedded {
