@@ -28,9 +28,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Agents that drive a language model through tool-augmented turns, in a virtx sandbox."
+description = "Open-source, model-agnostic agent SDK with the sandbox built in: every agent gets its own Linux microVM."
+documentation = "https://docs.rs/ailoy"
 readme = "README.md"
-keywords = ["agent", "llm", "ai", "tool-use", "sandbox"]
+keywords = ["agent-sdk", "ai-agents", "llm", "sandbox", "microvm"]
 categories = ["development-tools"]
 # What a dependent builds: the library. The bindings are packages of their own, and the
 # examples need files and keys beside them that a dependent has no use for. Only `.rs`

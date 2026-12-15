@@ -4,13 +4,15 @@
     "items": [
       { "label": "Welcome to Ailoy", "link": "/" },
       { "slug": "guides/installation" },
-      { "slug": "guides/quick-start" }
+      { "slug": "guides/quick-start" },
+      { "slug": "compare" }
     ]
   },
   {
     "label": "Core concepts",
     "items": [
       { "slug": "concepts" },
+      { "slug": "concepts/ailoy-and-virtx" },
       { "slug": "guides/message-format" }
     ]
   },

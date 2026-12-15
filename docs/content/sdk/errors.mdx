@@ -15,7 +15,7 @@ Ailoy raises two kinds of error: errors from Ailoy itself (a model that isn't se
 
 An invalid argument, such as calling `build()` twice on the same builder or passing a function that isn't callable as a tool, raises `ValueError` in Python and an `Error` with `code` set to `"INVALID_ARG"` in Node.js. These are mistakes in your code, so fix the call; retrying won't help.
 
-In Node.js, calls on the virtx package itself, such as `createSandbox`, throw virtx's own `VirtxError`, with `source` and `status`. See [virtx's errors reference](https://virtx.sh/docs/reference/api/#errors).
+In Node.js, calls on the virtx package itself, such as `createSandbox`, throw virtx's own `VirtxError`, with `source` and `status`. See [virtx's errors reference](https://virtx.sh/docs/sdk/errors/).
 
 <Tabs syncKey="lang">
 <TabItem label="Python" icon="seti:python">
