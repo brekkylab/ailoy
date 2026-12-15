@@ -12,6 +12,7 @@
     "label": "Core concepts",
     "items": [
       { "slug": "concepts" },
+      { "slug": "concepts/ailoy-and-virtx" },
       { "slug": "guides/message-format" }
     ]
   },
