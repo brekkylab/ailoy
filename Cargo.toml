@@ -9,15 +9,16 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.3.3"
+version = "0.3.4"
 edition = "2024"
 rust-version = "1.95.0"
 license = "Apache-2.0"
 repository = "https://github.com/brekkylab/ailoy"
+homepage = "https://ailoy.co"
 
 [workspace.dependencies]
 # The client. Its library is `ailoy`'s `embedded` feature, or the one a binding opens.
-virtx = { version = "0.2.1", default-features = false }
+virtx = { version = "0.3.0", default-features = false }
 
 [package]
 name = "ailoy"
@@ -26,6 +27,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 description = "Agents that drive a language model through tool-augmented turns, in a virtx sandbox."
 readme = "README.md"
 keywords = ["agent", "llm", "ai", "tool-use", "sandbox"]
@@ -61,7 +63,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 virtx = { workspace = true }
 dedent = "0.1.1"
 derive_builder = "0.20.2"
-fancy-regex = "0.20"
+fancy-regex = "0.21"
 futures = "0.3"
 hex = "0.4"
 html-to-markdown-rs = { version = "3.4", features = ["metadata"] }
@@ -76,7 +78,7 @@ reqwest = { version = "0.13", features = ["form", "json", "stream"] }
 # MCP client only: no server/macros defaults, and just the two transports
 # `MCPTransport` names (stdio child process, streamable HTTP).
 rmcp = { version = "3", default-features = false, features = ["client", "reqwest", "transport-child-process", "transport-streamable-http-client", "transport-streamable-http-client-reqwest"] }
-scraper = "0.27"
+scraper = "0.29"
 schemars = { version = "1", features = ["preserve_order", "url2"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_bytes = "0.11"

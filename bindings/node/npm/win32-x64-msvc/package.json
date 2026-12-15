@@ -1,6 +1,6 @@
 {
   "name": "@brekkylab/ailoy-win32-x64-msvc",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "cpu": [
     "x64"
   ],
@@ -9,7 +9,7 @@
     "ailoy.win32-x64-msvc.node"
   ],
   "description": "Agents that drive a language model through tool-augmented turns, in a virtx sandbox.",
-  "homepage": "https://github.com/brekkylab/ailoy#readme",
+  "homepage": "https://ailoy.co",
   "license": "Apache-2.0",
   "engines": {
     "node": ">= 22"

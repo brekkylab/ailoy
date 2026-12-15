@@ -1,3 +1,6 @@
+> [!WARNING]
+> Ailoy and Brekkylab have NOT launched any token. The "AILOY" token on Base (`0xaEA9FABB4E940FE0790C83A073A547788222Ecab`) is not affiliated with us and uses our name and links without permission. We will never ask you to buy a token. Please be careful.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/brekkylab/ailoy/main/docs/public/img/ailoy-logo-signature-white.svg">
@@ -156,7 +159,7 @@ main()
 ```toml
 [dependencies]
 ailoy = "0.3"
-virtx = "0.2"
+virtx = "0.3"
 ```
 
 ```rust
