@@ -333,4 +333,14 @@ mod tests {
     fn unregister_mcp_on_an_unknown_prefix_removes_nothing() {
         assert_eq!(unregister_mcp("provider_test_no_such_server"), 0);
     }
+
+    #[test]
+    fn unregister_mcp_leaves_a_function_provider_whose_name_has_the_prefix() {
+        let name = "provider_test_server__tool";
+        set_tool_provider(name, answering("kept"));
+
+        assert_eq!(unregister_mcp("provider_test_server"), 0);
+        assert!(create_tool(&desc(name)).is_ok());
+        remove_tool_provider(name);
+    }
 }
