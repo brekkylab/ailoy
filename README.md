@@ -1,3 +1,6 @@
+> [!WARNING]
+> Ailoy and Brekkylab have NOT launched any token. The "AILOY" token on Base (`0xaEA9FABB4E940FE0790C83A073A547788222Ecab`) is not affiliated with us and uses our name and links without permission. We will never ask you to buy a token. Please be careful.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/brekkylab/ailoy/main/docs/public/img/ailoy-logo-signature-white.svg">
@@ -22,16 +25,16 @@
 
 <br>
 
-Ailoy is an open-source SDK for building AI agents right in your own code. Every agent gets a Linux VM of its own as its sandbox, so it can install software, write and run code and keep files without touching your machine. The sandbox is part of how you build the agent, not a separate service you wire in.
+Ailoy is an open-source, model-agnostic agent SDK for Python, Node.js and Rust, with the sandbox built in. Every agent gets a Linux microVM of its own, so it can install software, write and run code, use the GPU and keep files without touching your machine. The sandbox is part of how you build the agent, not a separate service you wire in.
 
 <table align="center">
   <tr>
-    <td align="center"><img src="docs/images/ailoy-cad.gif" alt="CAD modeling"><br><sub>CAD modeling</sub></td>
-    <td align="center"><img src="docs/images/ailoy-sam3-video.gif" alt="Image editing"><br><sub>Image editing</sub></td>
+    <td align="center"><img src="https://raw.githubusercontent.com/brekkylab/ailoy/main/docs/images/ailoy-cad.gif" alt="CAD modeling"><br><sub>CAD modeling</sub></td>
+    <td align="center"><img src="https://raw.githubusercontent.com/brekkylab/ailoy/main/docs/images/ailoy-sam3-video.gif" alt="Image editing"><br><sub>Image editing</sub></td>
   </tr>
   <tr>
-    <td align="center"><img src="docs/images/ailoy-openttd.gif" alt="Gameplay"><br><sub>Gameplay</sub></td>
-    <td align="center"><img src="docs/images/ailoy-laya.gif" alt="Laya(JEV)"><br><sub>Laya(JEV)</sub></td>
+    <td align="center"><img src="https://raw.githubusercontent.com/brekkylab/ailoy/main/docs/images/ailoy-openttd.gif" alt="Gameplay"><br><sub>Gameplay</sub></td>
+    <td align="center"><img src="https://raw.githubusercontent.com/brekkylab/ailoy/main/docs/images/ailoy-laya.gif" alt="Laya(JEV)"><br><sub>Laya(JEV)</sub></td>
   </tr>
 </table>
 
@@ -39,10 +42,26 @@ It supports <img src="https://cdn.simpleicons.org/python" width="16"/> Python, <
 
 > [!WARNING]
 > Ailoy is under active development, and its API may change between versions.
+>
+> Ailoy 0.3 is a different library from Ailoy 0.2: code that uses `ailoy-node` or `ailoy-web`, or runs models inside Ailoy itself, is for 0.2 (see the [changelog](https://ailoy.co/docs/changelog/)).
+
+## Why Ailoy
+
+- **A model-agnostic alternative to the Claude Agent SDK and the OpenAI Agents SDK.** The agent loop, shell and file tools, MCP, skills and memory are there, and [the model is one string](https://ailoy.co/features/models/): `anthropic/claude-haiku-5-5`, `openai/gpt-6-luna`, `google/gemini-3.1-pro`, `deepseek-ai/deepseek-chat`, or a model on your own server.
+- **The sandbox is built in and runs on your machine.** Each agent's commands and files live in [its own microVM](https://ailoy.co/features/agent-machine/), run by [virtx](https://github.com/brekkylab/virtx), with no Docker, no daemon to set up and no sandbox account. The VM can use [the host GPU](https://ailoy.co/features/gpu/) through Vulkan.
+- **One API in Python, Node.js and Rust.** The same builder and run loop in all three, from one Rust core.
+- **Runs on the CLI login you already have.** Claude and GPT go through your logged-in Claude Code or Codex by default, so an agent you run yourself on a Claude or ChatGPT plan needs no API key. Gemini goes through Gemini CLI, whose Google sign-in now works only with a Gemini Code Assist license; with a Gemini API key, switch `google` to the `api` backend as [Quickstart](#quickstart) shows. For a product other people use, Anthropic's terms call for an API key, which Ailoy also takes.
+- **Where something else fits better:** if you need hosted, autoscaled sandboxes, or CUDA inside the sandbox (the guest GPU is Vulkan).
+
+[How Ailoy compares with the Claude Agent SDK, the OpenAI Agents SDK, OpenHands and Deep Agents](https://ailoy.co/docs/compare/).
+
+[What the Ailoy agent SDK does](https://ailoy.co/agent-sdk/).
 
 ## Requirements
 
-No system dependencies are required, but your agent's model needs a way to run: by default its provider's CLI (Claude Code, Codex or Gemini CLI), or its API with a key.
+The Python and Node.js packages need no system dependencies. Building the Rust crate compiles BoringSSL, so the machine also needs [CMake](https://cmake.org/download/) and libclang ([bindgen's requirements](https://rust-lang.github.io/rust-bindgen/requirements.html) show how to install it on each OS).
+
+Your agent's model needs a way to run: by default its provider's CLI (Claude Code, Codex or Gemini CLI), or its API with a key.
 
 On Windows, the sandbox's microVM runs on the *Windows Hypervisor Platform*, which is off by default.
 Turn the optional feature on from an administrator PowerShell and restart, with virtualization enabled in the firmware:
@@ -52,6 +71,8 @@ Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform
 ```
 
 ## Quickstart
+
+The full walkthrough is in the [quick start](https://ailoy.co/docs/guides/quick-start/), and [Give an agent a sandbox](https://ailoy.co/docs/guides/sandbox/) covers the VM's image, volumes and resources.
 
 By default, Claude, GPT and Gemini run through their CLIs, so install and log in to the one for your model: [Claude Code](https://docs.anthropic.com/en/docs/claude-code) (`claude`), [Codex](https://github.com/openai/codex) (`codex`) or [Gemini CLI](https://github.com/google-gemini/gemini-cli) (`gemini`).
 
@@ -112,8 +133,10 @@ asyncio.run(main())
 <summary><b>Node.js</b></summary>
 
 ```sh
-npm install @brekkylab/ailoy @brekkylab/virtx
+npm install @brekkylab/ailoy
 ```
+
+This also installs `@brekkylab/virtx`, the package you use to create sandboxes. If you use pnpm, add `@brekkylab/virtx` yourself, because pnpm only lets your code import packages you list.
 
 ```js
 const { writeFileSync } = require('node:fs')
@@ -156,7 +179,10 @@ main()
 ```toml
 [dependencies]
 ailoy = "0.3"
-virtx = "0.2"
+virtx = "0.3"
+futures = "0.3"
+anyhow = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
 ```rust
@@ -218,16 +244,16 @@ The examples live in [ailoy-examples](https://github.com/brekkylab/ailoy-example
 
 > You'll need a GPU (any GPU that supports Vulkan, or Metal on Macs) for the examples that run ML models.
 
-| Example | Description |
-| --- | --- |
-| [cad](https://github.com/brekkylab/ailoy-examples/tree/main/cad) | Writes CadQuery, renders the model from four sides, looks at the renders and iterates |
-| [offshore_leaks](https://github.com/brekkylab/ailoy-examples/tree/main/offshore_leaks) | Analyses the ICIJ Offshore Leaks database with SQL and Python that the agent writes itself |
-| [retail_bench](https://github.com/brekkylab/ailoy-examples/tree/main/retail_bench) | Runs a supermarket simulator, one day per turn |
-| [gameplay](https://github.com/brekkylab/ailoy-examples/tree/main/gameplay) | Plays OpenTTD (Transport Tycoon Deluxe) while you watch over VNC |
-| [sam3](https://github.com/brekkylab/ailoy-examples/tree/main/sam3) | Segments images and videos with SAM3 on the guest GPU (ncnn + Vulkan) |
-| [tts](https://github.com/brekkylab/ailoy-examples/tree/main/tts) | Speaks text in a voice described in words, using Qwen3-TTS |
-| [laya](https://github.com/brekkylab/ailoy-examples/tree/main/laya) | Answers typed decision questions with a local model on the GPU |
-| [browser-use](https://github.com/brekkylab/ailoy-examples/tree/main/browser-use) | Waits for what you ask of it, in a window of your own browser |
+| Example | Description | Use case |
+| --- | --- | --- |
+| [cad](https://github.com/brekkylab/ailoy-examples/tree/main/cad) | Writes CadQuery, renders the model from four sides, looks at the renders and iterates | [CAD designer](https://ailoy.co/use-cases/cad/) |
+| [offshore_leaks](https://github.com/brekkylab/ailoy-examples/tree/main/offshore_leaks) | Analyses the ICIJ Offshore Leaks database with SQL and Python that the agent writes itself | [Data detective](https://ailoy.co/use-cases/offshore-leaks/) |
+| [retail_bench](https://github.com/brekkylab/ailoy-examples/tree/main/retail_bench) | Runs a supermarket simulator, one day per turn | [Store manager](https://ailoy.co/use-cases/retail-bench/) |
+| [gameplay](https://github.com/brekkylab/ailoy-examples/tree/main/gameplay) | Plays OpenTTD (Transport Tycoon Deluxe) while you watch over VNC | [Game player](https://ailoy.co/use-cases/gameplay/) |
+| [sam3](https://github.com/brekkylab/ailoy-examples/tree/main/sam3) | Segments images and videos with SAM3 on the guest GPU (ncnn + Vulkan) | [Video segmenter](https://ailoy.co/use-cases/sam3/) |
+| [tts](https://github.com/brekkylab/ailoy-examples/tree/main/tts) | Speaks text in a voice described in words, using Qwen3-TTS | [Voice actor](https://ailoy.co/use-cases/tts/) |
+| [laya](https://github.com/brekkylab/ailoy-examples/tree/main/laya) | Answers typed decision questions with a local model on the GPU | [Decision helper](https://ailoy.co/use-cases/laya/) |
+| [browser-use](https://github.com/brekkylab/ailoy-examples/tree/main/browser-use) | Waits for what you ask of it, in a window of your own browser | |
 
 Small examples that each show one thing stay here in [`examples/`](./examples). The first, [hello](./examples/hello), is one turn with no tools and no sandbox:
 

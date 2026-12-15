@@ -7,6 +7,39 @@ tableOfContents:
 
 What changed in each release of Ailoy, newest first. Each release's full notes and the PRs behind them are on [GitHub releases](https://github.com/brekkylab/ailoy/releases).
 
+## v0.3.4
+
+*December 14, 2026*
+
+:::caution[Breaking changes]
+- **The sandbox comes from virtx 0.3.** Ailoy takes virtx 0.3.0 from crates.io, PyPI and npm, so move your own virtx dependency to 0.3 as well. A Rust program that still lists virtx 0.2 fails with `mismatched types` at `.sandbox(...)`; see [Installation](/docs/guides/installation/). (#722)
+- **Claude Code and Codex run on the CLI's login**, not on `ANTHROPIC_API_KEY` or `OPENAI_BASE_URL` in the environment. Set the org to `api` to run on a key. With no provider set, `anthropic` and `openai` take `cli` when the CLI is logged in, `api` when only a key is set, and `cli` when neither is. (#689)
+- **Rust: message and part deltas fail with `DeltaError`** in place of `anyhow::Error`. `?` into an `anyhow::Result` still compiles. (#624)
+:::
+
+### New features
+
+- **String prompts in Rust.** `Agent::run` and `Agent::run_stream` take a string as well as a `Message`. (#642)
+- **Fallible Rust tools.** `tool_func!` takes callbacks that return `Result<Value, E>`. (#643)
+- **Custom Rust models can implement `infer` alone**; `infer_stream` has a default that streams the whole reply as one delta. (#644)
+
+### Behaviour changes
+
+- **A failed tool returns `error: <reason>`** with the call's ID, in Rust, Python and Node. (#643)
+- **Node argument errors are `INVALID_ARG`**, as the [errors page](/docs/sdk/errors/) says. (#631, #657)
+
+### Fixes
+
+- A stream chunk with `"error": null` is read in the Kimi, DeepSeek, GLM, OpenRouter, Qwen and OpenAI-compatible backends. (#667, #682, #683, #684, #685, #686)
+- Mixed LF and CRLF line endings no longer merge two stream events. (#663, #668)
+- Kimi reports cache reads and writes. (#662)
+- A relative `CODEX_HOME` or `GEMINI_CLI_HOME` resolves from your program's working directory. (#696)
+
+### Docs
+
+- Installation names CMake and libclang for the Rust crate, with troubleshooting for BoringSSL builds and mismatched virtx sandbox types. (#727)
+- Where the Codex and Gemini CLI backends look for `CODEX_HOME` and `GEMINI_CLI_HOME`. (#693)
+
 ## v0.3.3
 
 *November 26, 2026*
