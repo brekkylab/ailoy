@@ -86,3 +86,61 @@ impl WebSearchEngineKind {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::WebSearchEngineKind as Kind;
+
+    const ENGINES: [(Kind, &str); 9] = [
+        (Kind::Bing, "Bing"),
+        (Kind::Brave, "Brave"),
+        (Kind::DuckDuckGo, "DuckDuckGo"),
+        (Kind::Google, "Google"),
+        (Kind::Mojeek, "Mojeek"),
+        (Kind::Naver, "Naver"),
+        (Kind::Startpage, "Startpage"),
+        (Kind::Yahoo, "Yahoo"),
+        (Kind::Yandex, "Yandex"),
+    ];
+
+    #[test]
+    fn all_contains_each_engine_once() {
+        assert_eq!(Kind::ALL.len(), ENGINES.len());
+        for (kind, _) in ENGINES {
+            assert!(Kind::ALL.contains(&kind), "missing {kind:?}");
+        }
+    }
+
+    /// The JSON schema lists the enum's variants in order, including one that `ALL` leaves out.
+    #[test]
+    fn all_holds_every_variant() {
+        let schema = serde_json::to_value(schemars::schema_for!(Kind)).unwrap();
+        let names: Vec<_> = Kind::ALL.iter().map(Kind::name).collect();
+        assert_eq!(schema["enum"], serde_json::json!(names));
+    }
+
+    #[test]
+    fn canonical_names_are_unique() {
+        let mut names = HashSet::new();
+        for (kind, name) in ENGINES {
+            assert_eq!(kind.name(), name, "{kind:?}");
+            assert!(names.insert(kind.name()), "duplicate name {name}");
+        }
+    }
+
+    #[test]
+    fn json_round_trip_uses_canonical_names() {
+        for (kind, name) in ENGINES {
+            let json = serde_json::to_value(kind).unwrap();
+            assert_eq!(json, name, "{kind:?}");
+            assert_eq!(serde_json::from_value::<Kind>(json).unwrap(), kind);
+        }
+    }
+
+    #[test]
+    fn unknown_engine_is_rejected() {
+        assert!(serde_json::from_str::<Kind>(r#""Ask""#).is_err());
+    }
+}
