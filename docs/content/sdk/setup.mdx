@@ -71,7 +71,7 @@ Then copy the first agent from the [Quick start](/docs/guides/quick-start/#run-a
 
 Ailoy reads model credentials from environment variables, in every language. It reads them when `build()` builds the model, so set them before that.
 
-- **Claude, GPT and Gemini** run through their CLIs by default (Claude Code, Codex and Gemini CLI), on the CLI's own login. They need no key. Gemini CLI's Google sign-in needs a Gemini Code Assist Standard or Enterprise subscription, which Google no longer sells to new customers; without one, use a Gemini API key.
+- **Claude, GPT and Gemini** run through their CLIs by default (Claude Code, Codex and Gemini CLI), on the CLI's own login. They need no key. Gemini CLI's Google sign-in needs a Gemini Code Assist Standard or Enterprise subscription, and Google has sold no new ones since October 9, 2026; without one, use a Gemini API key.
 - **An API key** goes in the provider's variable, such as `ANTHROPIC_API_KEY`. For Claude, GPT and Gemini, also switch the org to `api` with [`set_lang_model_provider`](/docs/sdk/models/#set_lang_model_provider).
 
 ```sh
