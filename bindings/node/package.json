@@ -1,7 +1,8 @@
 {
   "name": "@brekkylab/ailoy",
   "version": "0.3.4",
-  "description": "Agents that drive a language model through tool-augmented turns, in a virtx sandbox.",
+  "description": "Open-source, model-agnostic agent SDK with the sandbox built in: every agent gets its own Linux microVM. Python, Node.js and Rust.",
+  "keywords": ["ai-agents", "agent-sdk", "llm", "sandbox", "microvm", "claude", "openai", "gemini", "mcp", "tool-calling"],
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
