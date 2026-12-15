@@ -935,6 +935,7 @@ mod tests {
         for (payload, expected) in [
             (r#"{"stopReason":"end_turn"}"#, FinishReason::Stop {}),
             (r#"{"stopReason":"stop_sequence"}"#, FinishReason::Stop {}),
+            (r#"{"stopReason":"tool_use"}"#, FinishReason::ToolCall {}),
             (r#"{"stopReason":"max_tokens"}"#, FinishReason::Length {}),
             (
                 r#"{"stopReason":"model_context_window_exceeded"}"#,
@@ -1047,7 +1048,7 @@ mod tests {
             ])
         );
         assert!(
-            !serde_json::Value::from(conversation(&messages, false).unwrap())
+            !json(conversation(&messages, false).unwrap())
                 .to_string()
                 .contains("reasoningContent")
         );
