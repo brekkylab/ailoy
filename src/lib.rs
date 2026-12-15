@@ -1,8 +1,12 @@
-//! Ailoy is an open-source SDK for building AI agents that work in their own Linux VM sandboxes.
+//! Ailoy is an open-source, model-agnostic agent SDK with the sandbox built in. Name a model
+//! (Claude, GPT, Gemini, DeepSeek, Kimi, GLM, Qwen, EXAONE, or one on your own server), give the
+//! agent tools, and Ailoy runs the agent loop. Give it a [virtx](https://docs.rs/virtx) sandbox
+//! and its shell and file tools run in a Linux microVM of its own, with the host GPU through
+//! Vulkan. The same SDK is on PyPI as `ailoy-py` and on npm as `@brekkylab/ailoy`.
 //!
 //! Start with [`agent::AgentBuilder`]. See the
-//! [Rust quickstart in the README](https://github.com/brekkylab/ailoy#quickstart)
-//! and the [guides](https://ailoy.co/docs/).
+//! [Rust quickstart in the README](https://github.com/brekkylab/ailoy#quickstart),
+//! [how an agent works](https://ailoy.co/docs/concepts/) and the [guides](https://ailoy.co/docs/).
 
 // Lets proc-macro expansions use the `ailoy::` prefix inside this crate.
 extern crate self as ailoy;
