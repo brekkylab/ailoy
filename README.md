@@ -274,7 +274,7 @@ Agent stacks are often put together from separate pieces: a library that runs th
 
 That lets you build agents that do more than call predefined tools. Inside its VM an agent can install and use software, write its own scripts and work in a general-purpose computing environment. The VM supports the GPU too, so an agent can run ML models, or even games, in there.
 
-The [docs](https://ailoy.co/docs/) cover the VM's image, volumes and resources, and the [virtx](https://github.com/brekkylab/virtx) README covers the VM layer itself.
+[Concepts](https://ailoy.co/docs/concepts/) explains how the agent, its model, its tools and its sandbox fit together. The [docs](https://ailoy.co/docs/) cover the VM's image, volumes and resources, and the [virtx](https://github.com/brekkylab/virtx) README covers the VM layer itself.
 
 ## Building from source
 
