@@ -14,7 +14,7 @@ Work the steps below in order. Step 3 is the one that gets skipped: an agent giv
 | Language | Install | The sandbox comes from |
 |---|---|---|
 | Python | `pip install ailoy-py` | `from virtx import Client, Recipe, SandboxVolume` |
-| Node.js | `npm install @brekkylab/ailoy` (it brings the `@brekkylab/virtx` version it needs; with pnpm, add that version yourself) | `require('@brekkylab/virtx')` |
+| Node.js | `npm install @brekkylab/ailoy`, which also installs `@brekkylab/virtx` (with pnpm: `pnpm add @brekkylab/ailoy @brekkylab/virtx@0.3`) | `require('@brekkylab/virtx')` |
 | Rust | `ailoy = "0.3"`, `virtx = "0.3"` in `Cargo.toml` | `virtx::{Client, SandboxCreateArgs}` |
 
 The sandbox is [virtx](https://github.com/brekkylab/virtx)'s: Ailoy takes a `Sandbox` made with virtx's own package and adds no sandbox API of its own. A sandbox runs on virtx's server, which `Client.spawn()` (`Client::spawn_virtx` in Rust) starts, fetching it into virtx's cache the first time. The sandboxes a spawned server holds go when its client is closed or the program ends.
@@ -41,7 +41,7 @@ ailoy.set_lang_model_provider("anthropic", "api")   # every anthropic/ model bui
 
 Node is `setLangModelProvider('anthropic', 'api')`; Rust is `ailoy::model::set_lang_model_provider("anthropic", Backend::Api)`. A server per org, instead of the one in the environment, is the backend with its URL, and `models` when the server calls a model something else: `ailoy.set_lang_model_provider("meta-llama", {"backend": "self-hosted", "base_url": "http://localhost:11434/v1", "models": {"Llama-3.3-70B-Instruct": "llama3.3:70b"}})` runs `meta-llama/Llama-3.3-70B-Instruct` on Ollama.
 
-Keys are read from the environment when the model is built, so set them before that; a missing one fails at `build()` with `ANTHROPIC_API_KEY is not set`. A CLI that is not installed fails only at the first turn, with `failed to start the claude CLI`. Pick the CLI when the user is running it on their own machine with a subscription, and a key when it runs unattended (CI, servers) where nobody can log in. [`docs/content/guides/model-providers.mdx`](../../docs/content/guides/model-providers.mdx) has which org runs on which backend.
+Keys are read from the environment when the model is built, so set them before that; a missing one fails at `build()` with `ANTHROPIC_API_KEY is not set`. A CLI that is not installed fails only at the first turn, with `failed to start the claude CLI`. Pick the CLI when the user is running it on their own machine with a Claude or ChatGPT plan, or a Gemini Code Assist license, and a key when it runs unattended (CI, servers) where nobody can log in. [`docs/content/guides/model-providers.mdx`](../../docs/content/guides/model-providers.mdx) has which org runs on which backend.
 
 ## 3. Give it a computer
 

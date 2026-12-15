@@ -74,7 +74,7 @@ Building the `ailoy` crate compiles BoringSSL, so the machine also needs [CMake]
 </TabItem>
 </Tabs>
 
-You don't install the sandbox server yourself. The first time your code calls `Client.spawn()` (`Client::spawn_virtx` in Rust), virtx downloads the server into its cache, along with the images your sandboxes use. The server is a download of about 500 MB with virtx 0.3. The cache is a `virtx` folder in `~/.cache` on Linux, `~/Library/Caches` on macOS and `%LOCALAPPDATA%` on Windows; set `VIRTX_HOME` to keep it somewhere else.
+You don't install the sandbox server yourself. The first time your code calls `Client.spawn()` (`Client::spawn_virtx` in Rust), virtx downloads the server into its cache. With virtx 0.3, the download is about 540 MB. The cache also holds the images you pull or build and the volumes you create. It is a `virtx` folder in `$XDG_CACHE_HOME` (`~/.cache` if unset) on Linux, `~/Library/Caches` on macOS and `%LOCALAPPDATA%` on Windows; set `VIRTX_HOME` to keep it somewhere else.
 
 ## Set up a model
 

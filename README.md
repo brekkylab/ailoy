@@ -74,7 +74,7 @@ Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform
 
 The full walkthrough is in the [quick start](https://ailoy.co/docs/guides/quick-start/), and [Give an agent a sandbox](https://ailoy.co/docs/guides/sandbox/) covers the VM's image, volumes and resources.
 
-By default, Claude, GPT and Gemini run through their CLIs, so install and log in to the one for your model: [Claude Code](https://code.claude.com/docs/en/overview) (`claude`), [Codex](https://github.com/openai/codex) (`codex`) or [Gemini CLI](https://github.com/google-gemini/gemini-cli) (`gemini`).
+By default, Claude, GPT and Gemini run through their CLIs, so install and log in to the one for your model: [Claude Code](https://code.claude.com/docs/en/overview) (`claude`), [Codex](https://github.com/openai/codex) (`codex`) or [Gemini CLI](https://github.com/google-gemini/gemini-cli) (`gemini`, whose Google sign-in needs a Gemini Code Assist license).
 
 To call the provider's API instead, set its key and switch the org to the `api` backend before building the agent, e.g. `ailoy.set_lang_model_provider("anthropic", "api")` in Python (`setLangModelProvider` in Node.js, `ailoy::model::set_lang_model_provider` in Rust):
 
