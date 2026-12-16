@@ -1,7 +1,5 @@
 # AGENTS.md
 
-Ailoy is a library for building AI agents that each own a virtual machine (a [virtx](https://github.com/brekkylab/virtx) sandbox) to work in; a language model drives the agent through tool-augmented turns. The Rust crates carry the behaviour; the Python and Node packages are bindings over them and expose the same API in their own idiom. Read this before changing anything.
-
 ## Guidelines
 
 - When changing the structure of the code, follow the design intent in [ARCHITECTURE.md](ARCHITECTURE.md).
