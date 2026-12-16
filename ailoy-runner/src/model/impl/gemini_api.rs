@@ -118,8 +118,9 @@ impl GeminiApiModel {
             let thinking = if self.model.starts_with("gemini-2") {
                 let budget: i64 = match effort {
                     ThinkingEffort::Low => 2048,
+                    ThinkingEffort::Medium => 8192,
                     ThinkingEffort::High => 24576,
-                    // `Medium`, and an effort this version does not know.
+                    // An effort this version does not know is taken as `Medium`.
                     _ => 8192,
                 };
                 to_value!({"thinkingBudget": budget, "includeThoughts": true})

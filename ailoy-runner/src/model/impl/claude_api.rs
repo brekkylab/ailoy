@@ -33,8 +33,9 @@ const MAX_TOKENS: u64 = 128000;
 fn budget_tokens(effort: &ThinkingEffort) -> u64 {
     match effort {
         ThinkingEffort::Low => 2048,
+        ThinkingEffort::Medium => 8192,
         ThinkingEffort::High => 24576,
-        // `Medium`, and an effort this version does not know.
+        // An effort this version does not know is taken as `Medium`.
         _ => 8192,
     }
 }

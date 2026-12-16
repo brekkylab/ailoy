@@ -137,8 +137,9 @@ impl BedrockApiModel {
                 let thinking = if takes_thinking_budget(&self.model) {
                     let budget: i64 = match effort {
                         ThinkingEffort::Low => 2048,
+                        ThinkingEffort::Medium => 8192,
                         ThinkingEffort::High => 24576,
-                        // `Medium`, and an effort this version does not know.
+                        // An effort this version does not know is taken as `Medium`.
                         _ => 8192,
                     };
                     to_value!({"thinking": {"type": "enabled", "budget_tokens": budget}})
