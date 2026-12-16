@@ -8,8 +8,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// What a member of a project may do there: an `Owner` all a `Member` may, and more, so it
-/// orders above it. A role this version does not know orders below both, so it lets its member
-/// do nothing.
+/// orders above it. A role this version does not know orders below both and beside any other
+/// such role, so it lets its member do nothing.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -25,23 +25,17 @@ pub enum Role {
     Other(String),
 }
 
-impl Ord for Role {
-    fn cmp(&self, other: &Self) -> Ordering {
-        if self == other {
-            Ordering::Equal
-        } else if let (Self::Other(a), Self::Other(b)) = (self, other) {
-            a.cmp(b)
-        } else if matches!(self, Self::Other(_)) || *other == Self::Owner {
-            Ordering::Less
-        } else {
-            Ordering::Greater
-        }
-    }
-}
-
 impl PartialOrd for Role {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
+        if self == other {
+            Some(Ordering::Equal)
+        } else if matches!((self, other), (Self::Other(_), Self::Other(_))) {
+            None
+        } else if matches!(self, Self::Other(_)) || *other == Self::Owner {
+            Some(Ordering::Less)
+        } else {
+            Some(Ordering::Greater)
+        }
     }
 }
 
@@ -134,7 +128,9 @@ mod tests {
         assert_eq!(serde_json::to_value(&role).unwrap(), "viewer");
         assert!(role < Role::Member && role < Role::Owner);
         assert!(Role::Member > role && Role::Owner > role);
-        assert!(role < Role::Other("writer".into()));
+        let writer = Role::Other("writer".into());
+        assert_eq!(role.partial_cmp(&writer), None);
+        assert_eq!(writer.partial_cmp(&role), None);
     }
 
     #[test]
