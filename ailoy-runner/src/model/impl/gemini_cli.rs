@@ -25,7 +25,11 @@
 //! `tool_use` event, the hook then stops the run, and the final `result`
 //! event closes the reply with the calls and the usage of the reply's request.
 
-use std::{path::Path, process::Stdio};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+    process::Stdio,
+};
 
 use anyhow::Context as _;
 use futures::{
@@ -156,16 +160,19 @@ impl GeminiCliModel {
 
     /// Writes the files for one call into `project` (its project directory)
     /// and `workdir`, and builds the command, without starting it.
+    /// `gemini_home` is the value of `GEMINI_CLI_HOME`.
     fn command(
         &self,
         plan: &Plan,
         options: &LangModelOptions,
         project: &Path,
         workdir: &Path,
+        gemini_home: Option<OsString>,
     ) -> anyhow::Result<Command> {
+        let gemini_home = super::codex_cli::env_dir(gemini_home)?;
         let settings_dir = project.join(".gemini");
         std::fs::create_dir(&settings_dir)?;
-        let settings = self.settings(options)?;
+        let settings = self.settings(options, gemini_home.as_deref())?;
         std::fs::write(
             settings_dir.join("settings.json"),
             serde_json::to_string(&settings)?,
@@ -176,6 +183,10 @@ impl GeminiCliModel {
         std::fs::write(&tools_json, serde_json::to_string(&plan.tools)?)?;
 
         let mut command = Command::new(&self.program);
+        // Gemini runs in `project`, so would read a relative value from there.
+        if let Some(home) = &gemini_home {
+            command.env("GEMINI_CLI_HOME", home);
+        }
         command.args([
             "--output-format",
             "stream-json",
@@ -218,7 +229,11 @@ impl GeminiCliModel {
 impl GeminiCliModel {
     /// The project settings for one call. Merged after the user's, they
     /// override them, except that lists of hooks and excluded tools add up.
-    fn settings(&self, options: &LangModelOptions) -> anyhow::Result<serde_json::Value> {
+    fn settings(
+        &self,
+        options: &LangModelOptions,
+        gemini_home: Option<&Path>,
+    ) -> anyhow::Result<serde_json::Value> {
         let mut settings = serde_json::json!({
             "tools": {
                 "exclude": BUILTIN_TOOLS,
@@ -242,7 +257,7 @@ impl GeminiCliModel {
                 // On even if the user's settings turn hooks off, or the hook would not run.
                 "enabled": true,
                 // The user's hooks could change the requests or let a tool run.
-                "disabled": user_hook_names()?,
+                "disabled": user_hook_names(gemini_home)?,
             },
             "hooks": {
                 "BeforeTool": [{
@@ -315,10 +330,10 @@ fn project_dir() -> anyhow::Result<tempfile::TempDir> {
 /// overridden otherwise.
 ///
 /// The CLI names a hook by its `name`, or by its command.
-fn user_hook_names() -> anyhow::Result<Vec<String>> {
-    let home = match std::env::var_os("GEMINI_CLI_HOME") {
-        Some(home) if !home.is_empty() => std::path::PathBuf::from(home),
-        _ => dirs::home_dir().context("no home directory for this user")?,
+fn user_hook_names(gemini_home: Option<&Path>) -> anyhow::Result<Vec<String>> {
+    let home = match gemini_home {
+        Some(home) => PathBuf::from(home),
+        None => dirs::home_dir().context("no home directory for this user")?,
     };
     let path = home.join(".gemini").join("settings.json");
     let text = match std::fs::read_to_string(&path) {
@@ -423,7 +438,13 @@ impl InferLangModel for GeminiCliModel {
             let project = project_dir()?;
             let workdir = tempfile::tempdir()?;
             let mut child = this
-                .command(&plan, &options, project.path(), workdir.path())?
+                .command(
+                    &plan,
+                    &options,
+                    project.path(),
+                    workdir.path(),
+                    std::env::var_os("GEMINI_CLI_HOME"),
+                )?
                 .spawn()
                 .context("failed to start the gemini CLI")?;
             let mut stdin = child.stdin.take().expect("stdin is piped");
@@ -822,6 +843,63 @@ mod tests {
         );
     }
 
+    /// The command of a call with a `GEMINI_CLI_HOME` of `gemini_home`, and
+    /// the call's project directory.
+    fn command_with_home(gemini_home: Option<OsString>) -> (Command, tempfile::TempDir) {
+        let messages = [Message::new(Role::User).with_contents([Part::text("hi")])];
+        let plan = Plan::new(&messages, &[]).unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let workdir = tempfile::tempdir().unwrap();
+        let command = GeminiCliModel::new()
+            .command(
+                &plan,
+                &LangModelOptions::default(),
+                project.path(),
+                workdir.path(),
+                gemini_home,
+            )
+            .unwrap();
+        (command, project)
+    }
+
+    /// What `command` sets `GEMINI_CLI_HOME` to, if it sets it.
+    fn home_env(command: &Command) -> Option<Option<&std::ffi::OsStr>> {
+        command
+            .as_std()
+            .get_envs()
+            .find(|(name, _)| *name == "GEMINI_CLI_HOME")
+            .map(|(_, value)| value)
+    }
+
+    #[test]
+    fn the_cli_gets_gemini_cli_home_as_an_absolute_path() {
+        let (command, _project) = command_with_home(Some("rel".into()));
+        let absolute = std::env::current_dir().unwrap().join("rel");
+        assert_eq!(home_env(&command), Some(Some(absolute.as_os_str())));
+        for unset in [None, Some("".into())] {
+            let (command, _project) = command_with_home(unset);
+            assert_eq!(home_env(&command), None);
+        }
+    }
+
+    #[test]
+    fn the_hooks_under_gemini_cli_home_are_disabled() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join(".gemini")).unwrap();
+        std::fs::write(
+            home.path().join(".gemini/settings.json"),
+            r#"{"hooks": {"BeforeTool": [{"hooks": [{"name": "users-own"}]}]}}"#,
+        )
+        .unwrap();
+        let (_command, project) = command_with_home(Some(home.path().into()));
+        let settings = std::fs::read_to_string(project.path().join(".gemini/settings.json"));
+        let settings: serde_json::Value = serde_json::from_str(&settings.unwrap()).unwrap();
+        assert_eq!(
+            settings["hooksConfig"]["disabled"],
+            serde_json::json!(["users-own"])
+        );
+    }
+
     #[test]
     fn lone_user_message_needs_no_session() {
         let messages = [
@@ -978,7 +1056,7 @@ mod tests {
     #[test]
     fn settings_skip_the_next_speaker_check() {
         let settings = GeminiCliModel::new()
-            .settings(&LangModelOptions::default())
+            .settings(&LangModelOptions::default(), None)
             .unwrap();
         assert_eq!(settings["model"]["skipNextSpeakerCheck"], true);
     }

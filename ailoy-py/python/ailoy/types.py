@@ -162,6 +162,14 @@ class SandboxSpec(TypedDict):
     abins: NotRequired[list[str]]
 
 
+class Memory(TypedDict):
+    """A folder on this host whose ``MEMORY.md`` the agent keeps notes on the user in, and how
+    many characters the file may hold (3,000 by default)."""
+
+    dir: str
+    limit: NotRequired[int]
+
+
 class AgentSpec(TypedDict):
     model: str
     instruction: NotRequired[str]
@@ -170,8 +178,7 @@ class AgentSpec(TypedDict):
     skills: NotRequired[list[str]]
     sandbox: NotRequired[SandboxSpec]
     truncation: NotRequired[TruncationPolicy]
-
-
+    memory: NotRequired[Memory]
 
 
 Backend = Literal["cli", "api", "bedrock", "openrouter", "self-hosted"]
@@ -200,6 +207,7 @@ __all__ = [
     "ImagePart",
     "LangModelOptions",
     "LangModelServer",
+    "Memory",
     "Message",
     "MessageDelta",
     "MessageDeltaOutput",

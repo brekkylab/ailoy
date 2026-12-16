@@ -11,6 +11,7 @@ use futures::{
     stream::{self, BoxStream},
 };
 
+use super::next_event;
 use crate::{
     datatype::Value,
     message::{
@@ -242,37 +243,13 @@ async fn send(api_key: &str, body: &serde_json::Value) -> anyhow::Result<reqwest
     unreachable!("retry loop returns or bails on every path")
 }
 
-/// Cuts the next complete SSE event out of `buf` and returns its joined `data:` lines;
-/// `None` until a blank line ends one. Comments (keep-alives) and events without data come
-/// back empty.
-fn next_event(buf: &mut Vec<u8>) -> Option<String> {
-    let (pos, len) = buf
-        .windows(2)
-        .position(|w| w == b"\n\n")
-        .map(|p| (p, 2))
-        .or_else(|| {
-            buf.windows(4)
-                .position(|w| w == b"\r\n\r\n")
-                .map(|p| (p, 4))
-        })?;
-    let raw: Vec<u8> = buf.drain(..pos + len).collect();
-    Some(
-        String::from_utf8_lossy(&raw)
-            .lines()
-            .filter_map(|line| line.strip_prefix("data:"))
-            .map(|data| data.strip_prefix(' ').unwrap_or(data))
-            .collect::<Vec<_>>()
-            .join("\n"),
-    )
-}
-
 /// Parses one stream chunk into a delta; chunks that carry nothing give `None`.
 fn parse_chunk(data: &str) -> anyhow::Result<Option<MessageDeltaOutput>> {
     if data.is_empty() || data == "[DONE]" {
         return Ok(None);
     }
     let val: serde_json::Value = serde_json::from_str(data)?;
-    if let Some(error) = val.get("error") {
+    if let Some(error) = val.get("error").filter(|e| !e.is_null()) {
         bail!(
             "GLM stream error: {}",
             error["message"].as_str().unwrap_or("(no message)")
@@ -446,5 +423,273 @@ fn value_text(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
         other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_chunk_ignores_null_error() {
+        let out = parse_chunk(r#"{"error":null,"choices":[{"delta":{"content":"hi"}}]}"#)
+            .unwrap()
+            .expect("chunk with null error and content should parse");
+        assert_eq!(out.delta.role, Some(Role::Assistant));
+        assert_eq!(
+            out.delta.contents,
+            vec![PartDelta::Text { text: "hi".into() }]
+        );
+
+        assert!(
+            parse_chunk(r#"{"error":null,"choices":[{"delta":{}}]}"#)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn parse_chunk_fails_on_error_object() {
+        let err = parse_chunk(r#"{"error":{"message":"boom"}}"#).unwrap_err();
+        assert_eq!(err.to_string(), "GLM stream error: boom");
+
+        let err = parse_chunk(r#"{"error":{}}"#).unwrap_err();
+        assert_eq!(err.to_string(), "GLM stream error: (no message)");
+    }
+
+    fn accumulate(chunks: &[&str]) -> anyhow::Result<MessageOutput> {
+        let mut acc = MessageDeltaOutput::new();
+        for chunk in chunks {
+            if let Some(out) = parse_chunk(chunk)? {
+                acc = acc.accumulate(out)?;
+            }
+        }
+        acc.finish()
+    }
+
+    #[test]
+    fn parse_chunk_skips_empty_and_done() {
+        assert!(parse_chunk("").unwrap().is_none());
+        assert!(parse_chunk("[DONE]").unwrap().is_none());
+        assert!(
+            parse_chunk(r#"{"choices":[{"delta":{"content":"","reasoning_content":""}}]}"#)
+                .unwrap()
+                .is_none()
+        );
+        assert!(parse_chunk("{invalid json").is_err());
+    }
+
+    #[test]
+    fn parse_chunk_accumulates_text_thinking_and_tool_call_over_chunks() {
+        let out = accumulate(&[
+            r#"{"choices":[{"delta":{"role":"assistant","reasoning_content":"The user "}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_content":"wants weather."}}]}"#,
+            r#"{"choices":[{"delta":{"content":"Let me "}}]}"#,
+            r#"{"choices":[{"delta":{"content":"check."}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"get_weather","arguments":""}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"city\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"Seoul\"}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":4}}"#,
+            "[DONE]",
+        ])
+        .unwrap();
+
+        assert_eq!(out.finish_reason, FinishReason::ToolCall {});
+        assert_eq!(
+            out.message.thinking.as_deref(),
+            Some("The user wants weather.")
+        );
+        assert_eq!(out.message.contents, vec![Part::text("Let me check.")]);
+        assert_eq!(
+            out.message.tool_calls,
+            Some(vec![Part::function(
+                "call_1",
+                "get_weather",
+                to_value!({"city": "Seoul"}),
+            )])
+        );
+        assert_eq!(
+            out.usage,
+            Some(TokenUsage {
+                input_tokens: 10,
+                output_tokens: 4,
+                cache_creation_input_tokens: None,
+                cache_read_input_tokens: None,
+            })
+        );
+    }
+
+    #[test]
+    fn parse_chunk_continues_a_call_after_an_empty_id() {
+        let out = accumulate(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"f","arguments":"{\"a\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"","function":{"arguments":"\"b\"}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+        ])
+        .unwrap();
+        assert_eq!(
+            out.message.tool_calls,
+            Some(vec![Part::function("call_1", "f", to_value!({"a": "b"}))])
+        );
+    }
+
+    #[test]
+    fn parse_chunk_maps_finish_reasons() {
+        let cases = [
+            ("stop", FinishReason::Stop {}),
+            ("tool_calls", FinishReason::ToolCall {}),
+            ("length", FinishReason::Length {}),
+            ("model_context_window_exceeded", FinishReason::Length {}),
+            (
+                "sensitive",
+                FinishReason::Refusal {
+                    reason: "the content was flagged as sensitive".into(),
+                },
+            ),
+            (
+                "network_error",
+                FinishReason::Refusal {
+                    reason: "reason: network_error".into(),
+                },
+            ),
+        ];
+
+        for (raw, expected) in cases {
+            let chunk = format!(r#"{{"choices":[{{"delta":{{}},"finish_reason":"{raw}"}}]}}"#);
+            let out = parse_chunk(&chunk)
+                .unwrap()
+                .expect("finish_reason chunk should produce output");
+            assert_eq!(out.finish_reason, Some(expected), "finish_reason {raw}");
+        }
+    }
+
+    #[test]
+    fn parse_chunk_parses_usage_with_cached_tokens() {
+        let out = parse_chunk(
+            r#"{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":25,"prompt_tokens_details":{"cached_tokens":60}}}"#,
+        )
+        .unwrap()
+        .expect("usage chunk should produce output");
+        assert_eq!(
+            out.usage,
+            Some(TokenUsage {
+                input_tokens: 100,
+                output_tokens: 25,
+                cache_creation_input_tokens: None,
+                cache_read_input_tokens: Some(60),
+            })
+        );
+
+        assert!(
+            parse_chunk(r#"{"choices":[],"usage":null}"#)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn chat_messages_serializes_conversation_in_order() {
+        let messages = [
+            Message::new(Role::System).with_contents([Part::text("be brief")]),
+            Message::new(Role::User).with_contents([Part::text("weather in Seoul?")]),
+            Message::new(Role::Assistant)
+                .with_thinking("check weather tool")
+                .with_contents([Part::text("Checking...")])
+                .with_tool_calls([Part::function(
+                    "call_1",
+                    "get_weather",
+                    to_value!({"city": "Seoul"}),
+                )]),
+            Message::new(Role::Tool)
+                .with_id("call_1")
+                .with_contents([Part::value(to_value!({"temp_c": 22}))]),
+        ];
+
+        assert_eq!(
+            chat_messages(&messages).unwrap(),
+            vec![
+                to_value!({
+                    "role": "user",
+                    "content": [{"type": "text", "text": "weather in Seoul?"}],
+                }),
+                to_value!({
+                    "role": "assistant",
+                    "content": "Checking...",
+                    "reasoning_content": "check weather tool",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "arguments": "{\"city\":\"Seoul\"}",
+                        },
+                    }],
+                }),
+                to_value!({
+                    "role": "tool",
+                    "tool_call_id": "call_1",
+                    "content": "{\"temp_c\":22}",
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn chat_messages_sends_user_values_as_text_and_images_as_urls() {
+        let messages = [Message::new(Role::User).with_contents([
+            Part::value(to_value!({"k": 1})),
+            Part::image_embedded("image/png", crate::datatype::Bytes::from(b"abc".to_vec()))
+                .unwrap(),
+            Part::image_url("https://example.com/pic.png".into()).unwrap(),
+        ])];
+        assert_eq!(
+            chat_messages(&messages).unwrap(),
+            vec![to_value!({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "{\"k\":1}"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,YWJj"}},
+                    {"type": "image_url", "image_url": {"url": "https://example.com/pic.png"}},
+                ],
+            })]
+        );
+    }
+
+    #[test]
+    fn chat_messages_omits_empty_reasoning_content() {
+        let messages = [Message::new(Role::Assistant)
+            .with_thinking("")
+            .with_contents([Part::text("Hi")])];
+        assert_eq!(
+            chat_messages(&messages).unwrap(),
+            vec![to_value!({"role": "assistant", "content": "Hi"})]
+        );
+    }
+
+    #[test]
+    fn chat_messages_writes_tool_result_parts_as_text() {
+        let messages = [Message::new(Role::Tool).with_id("call_1").with_contents([
+            Part::text("result: "),
+            Part::value(to_value!("plain")),
+            Part::text(" "),
+            Part::image_embedded("image/png", crate::datatype::Bytes::from(vec![1, 2, 3])).unwrap(),
+            Part::text(" "),
+            Part::image_url("https://example.com/pic.png".into()).unwrap(),
+        ])];
+        assert_eq!(
+            chat_messages(&messages).unwrap(),
+            vec![to_value!({
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": "result: plain [image: image/png] [image at https://example.com/pic.png]",
+            })]
+        );
+    }
+
+    #[test]
+    fn chat_messages_rejects_tool_message_without_id() {
+        let messages = [Message::new(Role::Tool).with_contents([Part::text("result")])];
+        let err = chat_messages(&messages).unwrap_err().to_string();
+        assert_eq!(err, "a tool message has no id to match its call");
     }
 }

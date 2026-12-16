@@ -1,28 +1,38 @@
 ---
-title: "Running an agent"
-description: "Run a turn whole or streamed, stop it, carry a conversation over many turns, and what happens when a turn fails."
+title: "Run an agent"
+description: "Read a turn's messages, stream the reply, stop a turn, continue a conversation, and handle errors."
 ---
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
 
-A turn starts with your query and ends when the model answers without asking for a tool. In between, the model may ask for tools any number of times, and their results go back to it. [How an agent works](/docs/concepts/#a-turn) walks through it.
+A turn starts with your query and ends when the model answers without asking for a tool. In between, the model can call tools any number of times. [How an agent works](/docs/concepts/#what-happens-in-a-turn) explains each step.
 
-## run and run_stream
+There are two ways to run a turn:
 
-`agent.run(query)` yields one `MessageOutput` for each message of the turn as it completes: the assistant's tool calls, each tool result, and the final answer. The query is a string or a [message](/docs/guides/message-format/#sending-a-message); in Rust, a `&Message`.
+| Method | Returns | Use it when |
+| --- | --- | --- |
+| `agent.run(query)` | Each message, once it's complete | You act on whole messages |
+| `agent.run_stream(query)` (`runStream` in Node.js) | Pieces of each message as the model writes them | You show the reply to a person as it's written |
+
+The query is a string or a [message](/docs/guides/message-format/#send-an-image-or-other-content); in Rust, a `&Message`.
+
+## Read the messages of a turn
+
+`agent.run` returns one `MessageOutput` for each message in the turn: the model's tool calls, each tool result, and the final answer.
 
 | Field | Description |
 | --- | --- |
-| `message` | The complete message. |
+| `message` | The complete [message](/docs/guides/message-format/). |
 | `finish_reason` | Why the model stopped: `stop`, `length`, `tool_call` or `refusal` (with a `reason`). |
 | `usage` | Input and output token counts, when the provider reports them. |
 
-`agent.run_stream(query)` (`runStream` in Node.js) yields `MessageDeltaOutput`s instead:
+The [quick start](/docs/guides/quick-start/#run-an-agent) shows a full loop that prints the text of each message.
 
-- Each `delta` holds a piece of a message, such as a few tokens of text or thinking, and each tool result comes as one delta.
-- Concatenated, the deltas between two `finish_reason`s make up the message `run` would yield. In Rust, the `Delta` trait's `accumulate` and `finish` do this for you.
+## Stream the reply
 
-Use `run` when you act on whole messages, and `run_stream` to show the model's words as it writes them.
+`agent.run_stream` returns `MessageDeltaOutput`s. Each `delta` holds a small piece of a message, such as a few tokens of text. A tool result arrives as one delta. The deltas between two `finish_reason`s add up to the message that `run` would return. In Rust, the `Delta` trait's `accumulate` and `finish` combine them for you.
+
+This prints the reply as the model writes it:
 
 <Tabs syncKey="lang">
 
@@ -35,7 +45,6 @@ async for output in agent.run_stream("Explain what a microVM is."):
             print(part["text"], end="", flush=True)
 ```
 
-
 </TabItem>
 <TabItem label="Node.js" icon="seti:javascript">
 
@@ -46,7 +55,6 @@ for await (const { delta } of agent.runStream('Explain what a microVM is.')) {
   }
 }
 ```
-
 
 </TabItem>
 <TabItem label="Rust" icon="seti:rust">
@@ -63,11 +71,10 @@ while let Some(output) = stream.next().await {
 }
 ```
 
-
 </TabItem>
 </Tabs>
 
-## Iterating a turn
+## Stop a turn early
 
 Nothing runs until the turn is iterated: `agent.run(...)` returns a value to loop over, and the turn starts with its first step. In Rust the stream has to be pinned to be looped over, as with `std::pin::pin!` above.
 
@@ -75,7 +82,7 @@ Nothing runs until the turn is iterated: `agent.run(...)` returns a value to loo
 - An agent runs one turn at a time: a `run` while a turn is still running is refused with `busy`.
 - As the next turn begins, each tool call the model made that has no result yet gets a result saying so, which keeps the conversation in a form the model's API accepts.
 
-## Many turns
+## Continue a conversation
 
 Every query, assistant message and tool result is added to the agent's history, so the next `run` continues where the last one left off. Read it with `agent.history()`. The history is updated as a turn ends, so read while a turn runs it is the history as that turn began.
 
@@ -89,14 +96,12 @@ To continue a conversation in a new agent, as after your program restarts, pass 
 agent = await Agent.from_spec({"model": "anthropic/claude-haiku-5-5"}, history=saved_messages)
 ```
 
-
 </TabItem>
 <TabItem label="Node.js" icon="seti:javascript">
 
 ```js
 const agent = await Agent.fromSpec({ model: 'anthropic/claude-haiku-5-5' }, { history: savedMessages })
 ```
-
 
 </TabItem>
 <TabItem label="Rust" icon="seti:rust">
@@ -106,34 +111,38 @@ let spec = AgentSpec::new("anthropic/claude-haiku-5-5");
 let agent = Agent::from_spec(spec, saved_messages).await?;
 ```
 
-
 </TabItem>
 </Tabs>
 
-Messages are plain JSON, so you can store them wherever you like and load them back unchanged. An agent that worked in a sandbox also needs its files to carry on: [Picking up later](/docs/guides/sandbox/#picking-up-later).
+Messages are plain JSON, so you can store them anywhere and load them back as they are. If the agent worked in a sandbox, it also needs the same sandbox to continue: see [Continue the work later](/docs/guides/sandbox/#continue-the-work-later).
 
 When you are done with an agent, `close()` lets go of it and its history, and removes its sandbox; save the history before. In Python, `async with agent:` closes it at the end of the block. In Rust nothing is let go of when the agent is dropped, so call `close().await` yourself.
 
-## When a turn fails
+## Handle errors
 
-A turn ends with an error rather than a message in these cases, and the agent stays usable:
+A turn ends with an error, instead of a message, in these cases. The agent stays usable afterwards.
 
-- **The agent's model can't be built as the turn begins**, as when a key is not set. The turn is refused before anything is added to the history.
+| What happened | What Ailoy does |
+| --- | --- |
+| The agent's model can't be built as the turn begins, for example because a key is not set | Refuses the turn before anything is added to the history. |
+| The model fails before its first message, for example because its API is down or a key is wrong | Removes your query from the history, so you can run the same query again. |
+| The model hits its output limit | Returns the cut-off reply and keeps it in the history, then raises an error. Your next query can ask for the rest. |
+| The model's API rejects an image in a tool result | Replaces the image with a note and sends the request again, once per batch of tool results. A second rejection ends the turn. |
 
-- **The model fails before its first message of the turn**, as when its API is down or a key is wrong. The query is taken back out of the history, so the same query can be run again.
-- **The model's output limit cuts its reply short.** The cut reply is yielded and stays in the history, then the turn ends with an error, so the next query can ask for the rest.
-- **The model's API refuses an image in a tool result.** The image is replaced by a note saying so and the request is sent again, once for each batch of tool results; a second refusal ends the turn.
+A failing tool doesn't end the turn. An unknown tool, a missing sandbox, an exception in your function or a failed command becomes that call's result, and the model can try something else.
 
-A tool that fails does not end the turn: an unknown tool, a missing sandbox, an exception in your function or a failed command becomes that call's result, and the model can try something else.
+The error types:
 
-- In Python, an error from the agent is `AiloyError`, a failure to make its sandbox included. A call on virtx's own package raises its `VirtxError`, with the server's `status`.
-- In Node.js, an error from the agent has `code` `AILOY_ERROR`, a failure to make its sandbox included. A call on virtx's own package, such as `createSandbox`, throws its `VirtxError` instead, with `source` and `status`.
+- **Python:** an error from the agent is `AiloyError`, a failure to make its sandbox included. A call on virtx's own package raises its `VirtxError`, with the server's `status`.
+- **Node.js:** errors from the agent have `code` set to `AILOY_ERROR`, a failure to make its sandbox included. Calls on the virtx package itself, such as `createSandbox`, throw virtx's `VirtxError`, with `source` and `status`.
 
-## Usage
+See [Errors](/docs/sdk/errors/) in the SDK reference.
 
-Each `MessageOutput` from the model carries `usage`, its input and output token counts, when the provider reports them. A long run's input grows with every tool result; [Truncation](/docs/guides/truncation/) keeps it under a limit.
+## Track token usage
 
-## Next
+Each model message's `MessageOutput` carries `usage` with input and output token counts, when the provider reports them. `input_tokens` counts all input, cached or not. A long run's input grows with every tool result; [Truncation](/docs/guides/truncation/) keeps it under a limit.
 
-- [Truncation](/docs/guides/truncation/): keep a long run under the model's context limit.
-- [Message format](/docs/guides/message-format/): the messages `run` yields.
+## Next steps
+
+- [Truncation](/docs/guides/truncation/): keep long runs within the model's context window.
+- [Messages](/docs/guides/message-format/): the format of the messages `run` returns.

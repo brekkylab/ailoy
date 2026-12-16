@@ -3,7 +3,7 @@
 //! A [`Message`] crosses both ways as the JSON ailoy writes, `{"role": "assistant", ...}`,
 //! except that bytes (an embedded image) are `bytes` rather than base64.
 
-use ailoy::message::{Message, Part, Role};
+use ailoy::message::Message;
 use pyo3::{exceptions::PyValueError, prelude::*};
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -25,9 +25,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Query {
 
     fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
         if let Ok(text) = obj.extract::<String>() {
-            return Ok(Query(
-                Message::new(Role::User).with_contents([Part::text(text)]),
-            ));
+            return Ok(Query(Message::from(text)));
         }
         Ok(Query(from_py(&obj, "a message")?))
     }

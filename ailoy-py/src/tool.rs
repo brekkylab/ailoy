@@ -21,7 +21,7 @@ use pyo3_async_runtimes::{TaskLocals, into_future_with_locals, tokio::get_curren
 
 use crate::convert::{from_py, to_py};
 
-/// A raise becomes the result `"error: ValueError: ..."` instead of ending the turn, so the
+/// A raise becomes the text result `error: ValueError: ...` instead of ending the turn, so the
 /// model can try differently. An awaitable it returns is awaited on `locals`' event loop, the
 /// one running where it was registered.
 pub fn tool_func(func: Py<PyAny>, locals: Option<TaskLocals>) -> ToolFunc {
@@ -29,13 +29,13 @@ pub fn tool_func(func: Py<PyAny>, locals: Option<TaskLocals>) -> ToolFunc {
     ToolFunc::new(move |args, id| {
         let (func, locals) = (func.clone(), locals.clone());
         futures::stream::once(async move {
-            let value = call(func, args, locals)
-                .await
-                .unwrap_or_else(|e| Value::string(format!("error: {e}")));
+            // A value on success, the text `error: <reason>` on a raise.
+            let part = match call(func, args, locals).await {
+                Ok(value) => Part::value(value),
+                Err(e) => Part::text(format!("error: {e}")),
+            };
             MessageOutput {
-                message: Message::new(Role::Tool)
-                    .with_contents([Part::value(value)])
-                    .with_id(id),
+                message: Message::new(Role::Tool).with_contents([part]).with_id(id),
                 finish_reason: FinishReason::Stop {},
                 usage: None,
             }

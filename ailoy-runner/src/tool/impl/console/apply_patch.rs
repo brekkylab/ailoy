@@ -453,11 +453,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_apply_patch_missing_envelope() {
-        let msg = call(
-            &test_sandbox().await,
-            to_value!({ "input": "*** Add File: foo\n+x" }),
-        )
-        .await;
+        let sandbox = test_sandbox().await;
+        let msg = call(&sandbox, to_value!({ "input": "*** Add File: foo\n+x" })).await;
         let phase = msg.contents[0]
             .as_value()
             .unwrap()

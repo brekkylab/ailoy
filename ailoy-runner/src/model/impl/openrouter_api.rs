@@ -15,7 +15,7 @@ use futures::{
     stream::{self, BoxStream},
 };
 
-use super::gpt_api::strict_schema;
+use super::{gpt_api::strict_schema, next_event};
 use crate::{
     datatype::Value,
     message::{
@@ -257,30 +257,6 @@ async fn send(api_key: &str, body: &serde_json::Value) -> anyhow::Result<reqwest
     unreachable!("retry loop returns or bails on every path")
 }
 
-/// Cuts the next complete SSE event out of `buf` and returns its joined `data:` lines;
-/// `None` until a blank line ends one. Comments (OpenRouter's keep-alives) and events
-/// without data come back empty.
-fn next_event(buf: &mut Vec<u8>) -> Option<String> {
-    let (pos, len) = buf
-        .windows(2)
-        .position(|w| w == b"\n\n")
-        .map(|p| (p, 2))
-        .or_else(|| {
-            buf.windows(4)
-                .position(|w| w == b"\r\n\r\n")
-                .map(|p| (p, 4))
-        })?;
-    let raw: Vec<u8> = buf.drain(..pos + len).collect();
-    Some(
-        String::from_utf8_lossy(&raw)
-            .lines()
-            .filter_map(|line| line.strip_prefix("data:"))
-            .map(|data| data.strip_prefix(' ').unwrap_or(data))
-            .collect::<Vec<_>>()
-            .join("\n"),
-    )
-}
-
 /// Parses one stream chunk into a delta, gathering its `reasoning_details` into `details`;
 /// chunks that carry nothing else give `None`.
 fn parse_chunk(
@@ -291,7 +267,7 @@ fn parse_chunk(
         return Ok(None);
     }
     let val: serde_json::Value = serde_json::from_str(data)?;
-    if let Some(error) = val.get("error") {
+    if let Some(error) = val.get("error").filter(|e| !e.is_null()) {
         bail!(
             "OpenRouter stream error: {}",
             error["message"].as_str().unwrap_or("(no message)")
@@ -494,6 +470,40 @@ fn content_part(part: &Part) -> anyhow::Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::datatype::Bytes;
+
+    #[test]
+    fn parse_chunk_ignores_null_error() {
+        let out = parse_chunk(
+            r#"{"error":null,"choices":[{"delta":{"content":"hi"}}]}"#,
+            &mut Vec::new(),
+        )
+        .unwrap()
+        .expect("chunk with null error and content should parse");
+        assert_eq!(out.delta.role, Some(Role::Assistant));
+        assert_eq!(
+            out.delta.contents,
+            vec![PartDelta::Text { text: "hi".into() }]
+        );
+
+        assert!(
+            parse_chunk(
+                r#"{"error":null,"choices":[{"delta":{}}]}"#,
+                &mut Vec::new()
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn parse_chunk_fails_on_error_object() {
+        let err = parse_chunk(r#"{"error":{"message":"boom"}}"#, &mut Vec::new()).unwrap_err();
+        assert_eq!(err.to_string(), "OpenRouter stream error: boom");
+
+        let err = parse_chunk(r#"{"error":{}}"#, &mut Vec::new()).unwrap_err();
+        assert_eq!(err.to_string(), "OpenRouter stream error: (no message)");
+    }
 
     #[test]
     fn chunks_accumulate_into_text_calls_and_usage() {
@@ -549,5 +559,90 @@ mod tests {
             .with_signatured_thinking("", r#"[{"type":"reasoning.encrypted","data":"x"}]"#);
         let out: serde_json::Value = chat_messages(&[msg]).unwrap().into();
         assert_eq!(out[0]["reasoning_details"][0]["data"], "x");
+    }
+
+    fn json(value: Value) -> serde_json::Value {
+        value.into()
+    }
+
+    #[test]
+    fn chat_messages_writes_each_role_of_a_tool_loop() {
+        let messages = [
+            Message::new(Role::System)
+                .with_contents([Part::text("be brief"), Part::text("answer in English")]),
+            Message::new(Role::User).with_contents([
+                Part::text("What is in this picture?"),
+                Part::image_url("https://example.com/sky.png".into()).unwrap(),
+            ]),
+            Message::new(Role::Assistant)
+                .with_contents([Part::text("Let me check the weather.")])
+                .with_tool_calls([Part::function(
+                    "call_1",
+                    "get_weather",
+                    to_value!({"city": "Seoul"}),
+                )]),
+            Message::new(Role::Tool)
+                .with_id("call_1")
+                .with_contents([Part::value("sunny"), Part::value(to_value!({"temp_c": 21}))]),
+        ];
+        assert_eq!(
+            json(chat_messages(&messages).unwrap()),
+            serde_json::json!([
+                {"role": "system", "content": "be brief\n\nanswer in English"},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "What is in this picture?"},
+                    {"type": "image_url", "image_url": {"url": "https://example.com/sky.png"}}
+                ]},
+                {"role": "assistant", "content": "Let me check the weather.", "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": "{\"city\":\"Seoul\"}"}
+                }]},
+                {"role": "tool", "tool_call_id": "call_1", "content": [
+                    {"type": "text", "text": "sunny"},
+                    {"type": "text", "text": "{\"temp_c\":21}"}
+                ]}
+            ])
+        );
+    }
+
+    #[test]
+    fn an_assistant_turn_without_calls_has_no_tool_calls_key() {
+        let messages = [Message::new(Role::Assistant).with_contents([Part::text("hello")])];
+        assert_eq!(
+            json(chat_messages(&messages).unwrap()),
+            serde_json::json!([{"role": "assistant", "content": "hello"}])
+        );
+    }
+
+    #[test]
+    fn content_part_sends_an_embedded_image_as_a_data_url() {
+        let part = Part::image_embedded("image/png", Bytes::from(vec![1, 2, 3])).unwrap();
+        assert_eq!(
+            json(content_part(&part).unwrap()),
+            serde_json::json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AQID"}})
+        );
+    }
+
+    #[test]
+    fn chat_messages_fails_on_a_tool_message_without_an_id() {
+        let messages = [Message::new(Role::Tool).with_contents([Part::text("sunny")])];
+        assert_eq!(
+            chat_messages(&messages).unwrap_err().to_string(),
+            "a tool message has no id to match its call"
+        );
+    }
+
+    #[test]
+    fn chat_messages_fails_on_a_function_part_in_a_user_message() {
+        let messages = [Message::new(Role::User).with_contents([Part::function(
+            "call_1",
+            "get_weather",
+            to_value!({"city": "Seoul"}),
+        )])];
+        assert_eq!(
+            chat_messages(&messages).unwrap_err().to_string(),
+            "a function call cannot be message content"
+        );
     }
 }

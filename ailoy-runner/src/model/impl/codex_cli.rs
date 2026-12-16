@@ -26,6 +26,7 @@
 //! turn, and its usage report waits for them.
 
 use std::{
+    ffi::OsString,
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -102,8 +103,9 @@ const OWN_TOOL_ITEMS: &[&str] = &[
 
 /// Runs GPT through the `codex` CLI's app server instead of calling the API directly.
 ///
-/// The CLI's login (ChatGPT account or API key) is used as is, but nothing
-/// else of the user's Codex setup: the CLI runs with a Codex home of ailoy's
+/// The CLI runs on its login (`codex login`: a ChatGPT account or an API key), with
+/// `OPENAI_BASE_URL` left out of its environment, and on nothing else of the
+/// user's Codex setup: the CLI runs with a Codex home of ailoy's
 /// own (under the user's cache directory, e.g. `~/.cache/ailoy/codex-home`)
 /// that holds only a link to the login in `$CODEX_HOME/auth.json`
 /// (`~/.codex/auth.json` by default). So the user's `config.toml`, with its
@@ -156,6 +158,11 @@ impl CodexCliModel {
         self
     }
 
+    /// Whether the CLI is logged in: the user's `auth.json` exists.
+    pub fn logged_in(&self) -> bool {
+        user_login().is_ok_and(|path| path.exists())
+    }
+
     /// The model catalog for direct tool calls, read from the CLI on first use.
     async fn catalog(&self) -> anyhow::Result<&str> {
         let catalog = self
@@ -199,6 +206,8 @@ impl CodexCliModel {
         }
         command
             .env("CODEX_HOME", home)
+            // Codex would send the login's requests there instead of to OpenAI.
+            .env_remove("OPENAI_BASE_URL")
             // An empty directory, so no AGENTS.md or project config is picked up.
             .current_dir(workdir)
             .stdin(Stdio::piped())
@@ -222,13 +231,32 @@ fn codex_home() -> anyhow::Result<PathBuf> {
 
 /// The user's own login: `auth.json` under `$CODEX_HOME`, `~/.codex` by default.
 fn user_login() -> anyhow::Result<PathBuf> {
-    let home = match std::env::var_os("CODEX_HOME") {
-        Some(home) if !home.is_empty() => PathBuf::from(home),
-        _ => dirs::home_dir()
+    login_under(std::env::var_os("CODEX_HOME"))
+}
+
+/// [`user_login`] for a `CODEX_HOME` of `codex_home`.
+fn login_under(codex_home: Option<OsString>) -> anyhow::Result<PathBuf> {
+    let home = match env_dir(codex_home)? {
+        Some(home) => home,
+        None => dirs::home_dir()
             .context("no home directory for this user")?
             .join(".codex"),
     };
     Ok(home.join("auth.json"))
+}
+
+/// The directory a CLI's home variable names, or `None` when it is unset or
+/// empty. A relative value is resolved from the working directory: the login
+/// link would resolve it from Codex's private home, and Gemini from its
+/// project directory.
+pub(super) fn env_dir(value: Option<OsString>) -> anyhow::Result<Option<PathBuf>> {
+    value
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            std::path::absolute(&value)
+                .with_context(|| format!("failed to resolve {}", value.display()))
+        })
+        .transpose()
 }
 
 /// Makes `auth.json` in `home` a link to the user's login, run before and
@@ -863,6 +891,44 @@ mod tests {
                 .with_id("c1")
                 .with_contents([Part::text("sunny")]),
         ]
+    }
+
+    #[test]
+    fn the_cli_runs_without_the_environments_base_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = CodexCliModel::new()
+            .command(dir.path(), dir.path(), &dir.path().join("catalog.json"))
+            .unwrap();
+        assert!(
+            command
+                .as_std()
+                .get_envs()
+                .any(|(name, value)| name == "OPENAI_BASE_URL" && value.is_none())
+        );
+    }
+
+    #[test]
+    fn a_relative_home_variable_is_resolved_from_the_working_directory() {
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(env_dir(Some("rel".into())).unwrap(), Some(cwd.join("rel")));
+        let absolute = cwd.join("abs");
+        assert_eq!(
+            env_dir(Some(absolute.clone().into())).unwrap(),
+            Some(absolute)
+        );
+        assert_eq!(env_dir(Some("".into())).unwrap(), None);
+        assert_eq!(env_dir(None).unwrap(), None);
+    }
+
+    #[test]
+    fn the_login_is_under_codex_home_or_the_default() {
+        assert_eq!(
+            login_under(Some("rel".into())).unwrap(),
+            std::env::current_dir().unwrap().join("rel/auth.json")
+        );
+        let default = dirs::home_dir().unwrap().join(".codex/auth.json");
+        assert_eq!(login_under(Some("".into())).unwrap(), default);
+        assert_eq!(login_under(None).unwrap(), default);
     }
 
     #[test]

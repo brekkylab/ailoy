@@ -5,36 +5,43 @@ description: "The built-in tools, functions of your own, and the tools of MCP se
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
 
-An agent calls the tools its spec names in `tools`: the built-in ones on this page, functions of your own, and the tools of an [MCP server](/docs/guides/using-mcp/) or of the [browser](/docs/guides/using-browser/).
+Tools are functions the model can call. An agent calls the tools its spec names in `tools`, and those its `sandbox` and `memory` bring:
 
-## Built-in tools
+| Tools | How to add them | Where they run |
+| --- | --- | --- |
+| [Shell and file tools](#shell-and-file-tools) | A `sandbox` in the spec | In the sandbox |
+| [Web search and fetch](#web-search-and-fetch) | `web_search`, `web_fetch` in `tools` | In your program |
+| [Your own functions](#add-your-own-function) | `register_tool(...)`, then its name in `tools` | In your program |
+| [MCP server tools](/docs/guides/using-mcp/) | `register_mcp_stdio(...)`, then their names in `tools` | Where the MCP server runs |
+| [Browser tools](/docs/guides/using-browser/) | The `browser` abin in the spec's `sandbox` | In the sandbox |
+| [The memory tool](/docs/guides/memory/) | `memory` in the spec | In your program |
 
-### A shell and files
+## Shell and file tools
 
-An agent whose spec has a `sandbox` (`sandbox(args)` in Rust) works in a sandbox Ailoy makes for it, and gets a shell and tools to read and change files in it, with nothing else to call. Which tools come with the shell depends on the model's org:
+An agent whose spec has a `sandbox` (`sandbox(args)` in Rust) works in a sandbox Ailoy makes for it, and gets a shell and tools to read and change files in it, with nothing else to call. Which tools come with the shell depends on the model's org, so each model gets tools in the shape it was trained on:
 
 | Org | Tools |
 | --- | --- |
 | `openai` | `shell`, `apply_patch`, `imgread` |
 | `google` | `shell`, `read_file`, `write`, `edit`, `imgread` |
 | `deepseek-ai`, `moonshotai`, `zai-org`, `Qwen`, `LGAI-EXAONE` | `shell`, `read`, `write`, `edit` |
-| Any other, `anthropic` included | `shell`, `read`, `write`, `edit`, `imgread` |
+| Any other, including `anthropic` | `shell`, `read`, `write`, `edit`, `imgread` |
 
 | Tool | What it does |
 | --- | --- |
 | `shell` | Runs a command, with an optional timeout in seconds. |
-| `read` | Reads up to 2,000 numbered lines of a text file, or `limit` lines from line `offset`. |
+| `read` | Reads up to 2,000 numbered lines of a text file, or `limit` lines starting at line `offset`. |
 | `read_file` | Reads up to 2,000 lines of a text file, or the lines from `start_line` to `end_line`. |
-| `write` | Writes a text file, replacing one already at that path. |
-| `edit` | Replaces an exact string that occurs once in a text file, or, with `replace_all`, every occurrence of it. |
-| `apply_patch` | Adds, deletes, updates and moves files, from a patch in the format Codex uses. |
-| `imgread` | Reads a PNG, JPEG, GIF or WebP image of up to 5 MB and gives it to the model as an image. |
+| `write` | Writes a text file, replacing any file already at that path. |
+| `edit` | Replaces an exact string that occurs once in a text file, or every occurrence with `replace_all`. |
+| `apply_patch` | Adds, deletes, updates and moves files using a patch in Codex's format. |
+| `imgread` | Reads a PNG, JPEG, GIF or WebP image up to 5 MB and shows it to the model. |
 
-`imgread` is left out for `deepseek-ai`, `moonshotai`, `zai-org`, `Qwen` and `LGAI-EXAONE` because their backends pass a tool result to the model as text, so the model would get a label in place of the image.
+`imgread` isn't given to `deepseek-ai`, `moonshotai`, `zai-org`, `Qwen` and `LGAI-EXAONE` models, because their backends pass tool results as text, so the model would see a label instead of the image.
 
-The seven tools in the table come with a `sandbox`, without being named in `tools`, and run in the agent's sandbox, as in [Giving an agent a sandbox](/docs/guides/sandbox/); an agent without one does not get them. The sandbox is made with the agent and removed when the agent is closed. In between, virtx stops an idle sandbox's VM and boots it again over what it wrote when it is next needed, so a later call finds the files as the last one left them.
+The seven tools in the table come with a `sandbox`, without being named in `tools`, and run in the agent's sandbox, as in [Give an agent a sandbox](/docs/guides/sandbox/); an agent without one does not get them. The sandbox is made with the agent and removed when the agent is closed. In between, virtx stops an idle sandbox's VM and boots it again over what it wrote when it is next needed, so a later call finds the files as the last one left them.
 
-### The web
+## Web search and fetch
 
 `web_search` and `web_fetch` are named in the spec's `tools` (in Rust, `web_search_tool()` and `web_fetch_tool()` add them); they do not come with the sandbox. The two tools run in your program's process, not in the sandbox, so they work without one.
 
@@ -48,7 +55,7 @@ The seven tools in the table come with a `sandbox`, without being named in `tool
   | `exa` | The Exa API. | `EXA_API_KEY` |
   | `naver` | Naver's web document search API. | `NAVER_CLIENT_ID`, `NAVER_CLIENT_SECRET` |
 
-  Search engines turn away requests that look automated, from a server's address most of all, so `web` suits a program on your own computer; on a server, use an API. A provider whose key is missing makes the agent's turn fail. For a search of your own, register a function under the name `web_search` as in [Your own functions](#your-own-functions).
+  Search engines turn away requests that look automated, from a server's address most of all, so `web` suits a program on your own computer; on a server, use an API. A provider whose key is missing makes the agent's turn fail. For a search of your own, register a function under the name `web_search` as in [Add your own function](#add-your-own-function).
 - `web_fetch` fetches one URL. An HTML page comes back as its visible text (the default), as Markdown, or as the HTML itself; any other body, such as JSON, comes back as it is. A long body comes in pieces, and the model asks for the next one with `offset`; only the body's first 2 MiB are read. It makes at most one request a second to a host, and only to addresses on the public internet: loopback, the local network and cloud metadata addresses are refused.
 
 <Tabs syncKey="lang">
@@ -62,7 +69,6 @@ agent = await Agent.from_spec(
 )
 ```
 
-
 </TabItem>
 <TabItem label="Node.js" icon="seti:javascript">
 
@@ -73,7 +79,6 @@ const agent = await Agent.fromSpec({
   tools: ['web_search', 'web_fetch'],
 })
 ```
-
 
 </TabItem>
 <TabItem label="Rust" icon="seti:rust">
@@ -92,15 +97,18 @@ let spec = AgentSpec::new("anthropic/claude-haiku-5-5")
 let agent = Agent::from_spec(spec, Vec::new()).await?;
 ```
 
-
 </TabItem>
 </Tabs>
 
-## Your own functions
+## Add your own function
 
-A function of your program becomes a tool once it is registered with a **tool description**: the name the model calls it by, what it does, and a JSON schema for its arguments. Registering answers the tool's name, which the spec lists in `tools`. In Rust you build the description with `ToolDescBuilder` and register it with the function as a pair on the `tools` of `default_provider()`, which answers the names to give `tools(...)`.
+To turn a function into a tool:
 
-This gives the agent `order_status`, which looks an order up by its id:
+1. **Describe it.** Write a tool description with the name the model calls it by, what it does, and a JSON schema for its arguments.
+2. **Register it.** Register the description together with the function. In Python and Node.js, `register_tool` answers the tool's name. In Rust, build the description with `ToolDescBuilder` and register it with the function as a pair on the `tools` of `default_provider()`, which answers the names of what it provides.
+3. **Give it to the agent** by listing the name in the spec's `tools` (`tools(names)` in Rust).
+
+This example gives the agent an `order_status` tool that looks up an order by its id:
 
 <Tabs syncKey="lang">
 
@@ -147,7 +155,6 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-
 </TabItem>
 <TabItem label="Node.js" icon="seti:javascript">
 
@@ -189,7 +196,6 @@ async function main() {
 main()
 ```
 
-
 </TabItem>
 <TabItem label="Rust" icon="seti:rust">
 
@@ -214,11 +220,11 @@ async fn main() -> anyhow::Result<()> {
             "required": ["order_id"]
         }))
         .build();
-    let func = tool_func!(|args: Value| -> Value {
+    let func = tool_func!(|args: Value| -> Result<Value, String> {
         match args.pointer("/order_id").and_then(Value::as_str) {
-            Some("A-1001") => to_value!({"status": "shipped", "eta": "2026-10-24"}),
-            Some(id) => Value::string(format!("error: no order {id}")),
-            None => Value::string("error: no order_id"),
+            Some("A-1001") => Ok(to_value!({"status": "shipped", "eta": "2026-10-24"})),
+            Some(id) => Err(format!("no order {id}")),
+            None => Err("no order_id".to_owned()),
         }
     });
     let names = default_provider().write().unwrap().tools.set((desc, func));
@@ -241,28 +247,42 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
-
 </TabItem>
 </Tabs>
 
-How the function is called:
+### How your function is called
 
-- **Python**: the arguments come as keyword arguments, named as in the schema, and the function may be `async`.
-- **Node.js**: they come as one object, and the function may return a promise.
-- **Rust** registers a description and a `ToolFunc` as a pair with `tools.set(...)` on `default_provider()`, which answers the names of what it provides. `tool_func!` builds one from a closure that takes the arguments as a `Value`; with `async` before the closure, its body can `.await`.
+| Language | Arguments | Async |
+| --- | --- | --- |
+| Python | Keyword arguments, named as in the schema | The function can be `async` |
+| Node.js | One object | The function can return a promise |
+| Rust | A `Value`, in a closure passed to `tool_func!` | Put `async` before the closure to use `.await` in its body |
 
-The function returns what a message can hold: null, a boolean, a number, a string, or a list or object of those. In Python and Node.js an exception, or a rejected promise, does not end the run: the model gets it as the result, such as `error: KeyError: 'no order B-9'` from the Python function above, and can try something else.
+Your function must return JSON-compatible data: null, a boolean, a number, a string, or a list or object of those.
 
-Tool calls the model makes in one step run at the same time, the seven built-in tools above among them: a sandbox runs many processes at once. A function of yours may be called again before its last call has returned.
+If a Python or Node.js function raises an exception (or its promise rejects), or a Rust closure returns `Err`, the run continues. The model receives the error as the result, as a text part, for example `error: KeyError: 'no order B-9'`, and can try something else.
+
+Tool calls the model makes in one step run at the same time, so your function may be called again before an earlier call has returned.
+
+### Run commands in the sandbox from your function
 
 A Python or Node.js function runs in your program, not in the sandbox. To run a command or read a file there, it gets the agent's sandbox from your virtx client by its id, `await client.get_sandbox(agent.sandbox_id)` (`client.getSandbox(agent.sandboxId)`), and calls it, such as `sandbox.exec(...)` or `sandbox.read_file(...)`. In Rust, a closure that also takes `sandbox: &Sandbox` gets the agent's sandbox, as the built-in tools do, and `ailoy::tool::{exec, read, write}` run a command and read and write a file in it.
 
+### Replace or remove a tool
+
 Tools are registered by name for the whole process, the built-in ones included. An agent makes the tools its spec names as each turn starts, so registering a name again, `shell` among them, replaces its description and function for every turn after that, an existing agent's included. `remove_tool_provider` (`removeToolProvider` in Node.js, `tools.remove(name)` on `default_provider()` in Rust) takes a name out.
 
-## How much of a result the model reads
+## How long tool results are handled
 
-The agent keeps at most 30,000 characters of each part of a tool result, for built-in tools and your own alike:
+The agent keeps at most 30,000 characters of each part of a tool result, for built-in tools and your own:
 
-- A longer part keeps its first and last 15,000 characters around a note of how many were cut, so a file read whole may reach the model with its middle missing.
-- A Python or Node.js function's result, a string included, becomes a value part. A value part is measured in characters of its JSON, and once that passes 30,000, the model gets the JSON text as a string with its middle cut.
-- `web_fetch` and `shell` size their results to fit: a long page comes in pieces that each reach the model whole, and `shell` cuts a long stdout or stderr itself, keeping its start and end around a note of how many characters it lost.
+- A longer part keeps its first and last 15,000 characters, with a note in between saying how many were cut. A large file read in one call can reach the model with its middle missing.
+- A Python or Node.js function's result, including a string, becomes a `value` part. Its size is measured in characters of JSON. Past 30,000, the model receives the JSON as text with the middle cut.
+- `web_fetch` and `shell` size their own results: a long page comes in pieces that each fit, and `shell` cuts long output itself, keeping the start and end.
+
+## Next steps
+
+- [Memory](/docs/guides/memory/): let the agent remember the user between sessions.
+- [Use MCP servers](/docs/guides/using-mcp/): add the tools of any MCP server.
+- [Tools reference](/docs/sdk/tools/): every registration function and its parameters.
+- [Data detective](https://ailoy.co/use-cases/offshore-leaks/): the shell and file tools at work, on SQL and Python the agent writes itself.

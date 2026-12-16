@@ -13,12 +13,13 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.3.2"
+version = "0.3.4"
 edition = "2024"
 rust-version = "1.95.0"
 license = "Apache-2.0"
 repository = "https://github.com/brekkylab/ailoy"
+homepage = "https://ailoy.co"
 
 [workspace.dependencies]
 # The client. Its library is `ailoy`'s `embedded` feature, or the one a binding opens.
-virtx = { git = "https://github.com/brekkylab/virtx", rev = "49e99c487349cc15039c59e5b27d9606f2f8d959", default-features = false }
+virtx = { version = "0.3.0", default-features = false }

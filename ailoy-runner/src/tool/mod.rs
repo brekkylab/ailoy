@@ -27,4 +27,4 @@ pub use ailoy_core::tool::{
 pub use r#impl::*;
 
 /// What a sandbox tool runs a command with, and reads and writes a file with.
-pub use crate::console::{ExecOutput, Sandbox, exec, read, resolve, write};
+pub use crate::console::{ExecOutput, Sandbox, SandboxJobEndReason, exec, read, resolve, write};

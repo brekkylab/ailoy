@@ -22,13 +22,14 @@ embedded = ["virtx/embedded"]
 
 [dependencies]
 # The spec, messages and tool descriptions, which this crate shows as its own.
-ailoy-core = { path = "../ailoy-core", version = "0.3.2" }
+ailoy-core = { path = "../ailoy-core", version = "0.3.3" }
 axum = { version = "0.8", default-features = false, features = ["json"] }
 http-over-x = { git = "https://github.com/ailoy-co/http-over-x", rev = "f21730b", default-features = false, features = ["server", "tls"] }
 anyhow = "1"
 async-stream = "0.3"
 async-trait = "0.1"
 base64 = "0.23"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 virtx = { workspace = true }
 dedent = "0.1.1"
 derive_builder = "0.20.2"
@@ -49,7 +50,7 @@ reqwest = { version = "0.13", features = ["form", "json", "stream"] }
 # `default-features = false` is required: rmcp 3.3.0's defaults pull `rmcp-macros = "3.3.0"`,
 # which is not published.
 rmcp = { version = "3", default-features = false, features = ["client", "reqwest", "transport-child-process", "transport-streamable-http-client", "transport-streamable-http-client-reqwest", "server", "transport-streamable-http-server"] }
-scraper = "0.27"
+scraper = "0.29"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 sha2 = "0.10"

@@ -9,12 +9,7 @@
 
 use std::sync::Arc;
 
-use ailoy::{
-    datatype::Value,
-    message::{FinishReason, Message, MessageOutput, Part, Role},
-    tool::ToolFunc,
-};
-use futures::StreamExt as _;
+use ailoy::{datatype::Value, tool::ToolFunc, tool_func};
 use napi::{
     Status,
     bindgen_prelude::{FromNapiValue, Promise},
@@ -60,25 +55,10 @@ impl<T: DeserializeOwned + Send + 'static> FromNapiValue for Returned<T> {
     }
 }
 
-/// A throw or rejection becomes the result `"error: ..."` instead of ending the turn, so the
-/// model can try differently.
 pub fn tool_func(func: Callback) -> ToolFunc {
     let func = Arc::new(func);
-    ToolFunc::new(move |args, id| {
-        let func = func.clone();
-        futures::stream::once(async move {
-            let value = call(&func, args)
-                .await
-                .unwrap_or_else(|e| Value::string(format!("error: {e}")));
-            MessageOutput {
-                message: Message::new(Role::Tool)
-                    .with_contents([Part::value(value)])
-                    .with_id(id),
-                finish_reason: FinishReason::Stop {},
-                usage: None,
-            }
-        })
-        .boxed()
+    tool_func!(async |args: Value| -> Result<Value, String> with [func = func.clone()] {
+        call(&func, args).await
     })
 }
 

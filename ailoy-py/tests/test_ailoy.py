@@ -290,8 +290,7 @@ async def test_a_tool_that_raises_answers_with_the_error():
     name = tool("broken", broken)
     agent = await Agent.from_spec({"model": MODEL, "tools": [name]})
     outputs = await run(agent, 'broken {"city": "Jeju"}')
-    value = outputs[1]["message"]["contents"][0]["value"]
-    assert value.startswith("error: RuntimeError: no data for Jeju")
+    assert outputs[1]["message"]["contents"] == [{"type": "text", "text": "error: RuntimeError: no data for Jeju"}]
 
 
 async def test_run_stream_yields_deltas():
@@ -385,8 +384,10 @@ async def test_a_custom_provider_serves_an_agent():
 
 
 def test_a_provider_reads_back_as_it_was_set():
-    assert ailoy.get_lang_model_provider("anthropic") == "cli"
-    assert ailoy.get_lang_model_provider("anthropic/claude-sonnet-5-5") == "cli"
+    # Decided by the CLI's login and the key, then kept.
+    default = ailoy.get_lang_model_provider("anthropic")
+    assert default in ("cli", "api")
+    assert ailoy.get_lang_model_provider("anthropic/claude-sonnet-5-5") == default
     ailoy.set_lang_model_provider("read-back", "bedrock")
     assert ailoy.get_lang_model_provider("read-back/some-model") == "bedrock"
     ailoy.set_lang_model_provider("read-back", lambda org, name: Echo(name))

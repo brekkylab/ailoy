@@ -30,11 +30,7 @@ use ailoy::{
     },
     tool::ToolDesc,
 };
-use futures::{
-    StreamExt as _,
-    future::BoxFuture,
-    stream::{self, BoxStream},
-};
+use futures::{StreamExt as _, future::BoxFuture, stream::BoxStream};
 use napi::{
     Env, JsValue, Status, ValueType,
     bindgen_prelude::{
@@ -49,7 +45,7 @@ use tokio::runtime::Handle;
 
 use crate::{
     agent::{Item, JsAgentRun, OnRuntime},
-    convert::{Json, from_js},
+    convert::{Json, from_js, string},
     error::{self, Result, invalid, promise, thrown},
     tool::{Returned, reason},
 };
@@ -95,8 +91,9 @@ impl JsLangModel {
     #[napi(ts_return_type = "Promise<LangModel>")]
     pub fn create<'env>(
         env: &'env Env,
-        desc: String,
+        #[napi(ts_arg_type = "string")] desc: Unknown<'_>,
     ) -> napi::Result<PromiseRaw<'env, JsLangModel>> {
+        let desc = string(desc, "model").map_err(|e| thrown(env, e))?;
         promise(env, async move {
             let model = create_lang_model(&desc).await.map_err(error::anyhow)?;
             Ok(JsLangModel {
@@ -219,8 +216,7 @@ impl InferLangModel for JsModel {
         options: &LangModelOptions,
     ) -> BoxStream<'static, anyhow::Result<MessageDeltaOutput>> {
         let Some(infer_stream) = self.infer_stream.clone() else {
-            let output = self.infer(messages, tools, options);
-            return stream::once(async move { output.await.map(MessageDeltaOutput::from) }).boxed();
+            return ailoy::model::stream_infer_output(self.infer(messages, tools, options));
         };
         let args = infer_args_of(messages, tools, options);
         async_stream::try_stream! {
@@ -343,12 +339,13 @@ fn custom(
 #[napi]
 pub fn set_lang_model_provider(
     env: &Env,
-    org: String,
+    #[napi(ts_arg_type = "string")] org: Unknown<'_>,
     #[napi(
         ts_arg_type = "Backend | LangModelServer | ((org: string, name: string | null) => LangModel | CustomLangModel)"
     )]
     provider: Unknown<'_>,
 ) -> Result<()> {
+    let org = string(org, "org")?;
     match provider.get_type().map_err(|e| invalid(e.reason))? {
         ValueType::String => {
             set_lang_model_provider_rs(org, from_js::<Backend>(env, provider, "a backend")?)
@@ -375,12 +372,18 @@ pub fn set_lang_model_provider(
 /// (`'self-hosted'` for a server of your own), `'custom'` for a factory, or
 /// `null` when its org has no provider.
 #[napi(ts_return_type = "Backend | 'custom' | null")]
-pub fn get_lang_model_provider(desc: String) -> Option<String> {
-    get_lang_model_provider_rs(&desc).map(|set| set.name())
+pub fn get_lang_model_provider(
+    #[napi(ts_arg_type = "string")] desc: Unknown<'_>,
+) -> Result<Option<String>> {
+    let desc = string(desc, "model")?;
+    Ok(get_lang_model_provider_rs(&desc).map(|set| set.name()))
 }
 
 /// Stop building the models of `org`. Answers whether it had a provider.
 #[napi]
-pub fn remove_lang_model_provider(org: String) -> bool {
-    remove_lang_model_provider_rs(&org)
+pub fn remove_lang_model_provider(
+    #[napi(ts_arg_type = "string")] org: Unknown<'_>,
+) -> Result<bool> {
+    let org = string(org, "org")?;
+    Ok(remove_lang_model_provider_rs(&org))
 }

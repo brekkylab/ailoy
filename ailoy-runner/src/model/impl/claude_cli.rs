@@ -42,11 +42,23 @@ const STRUCTURED_OUTPUT: &str = "StructuredOutput";
 const SERVER: &str = "ailoy";
 /// What the CLI puts before the name of each of [`SERVER`]'s tools.
 const TOOL_PREFIX: &str = "mcp__ailoy__";
+/// Credentials and endpoints Claude Code would use over its login, removed from its
+/// environment.
+const NON_LOGIN_ENV: [&str; 6] = [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+];
 
 /// Runs Claude through the `claude` CLI instead of calling the API directly.
 ///
-/// The CLI's login (subscription or API key) is used as is. System messages
-/// replace Claude Code's own system prompt; without any, the prompt is empty.
+/// The CLI runs on its login (`claude auth login`): the keys, tokens, base URL and cloud
+/// providers it would take from the environment over the login are left out of its
+/// environment (see [`NON_LOGIN_ENV`]). System messages replace Claude Code's own system
+/// prompt; without any, the prompt is empty.
 ///
 /// Limits of going through the CLI:
 /// - Tools reach the model as an MCP server's, named `mcp__ailoy__<name>`. The API takes
@@ -94,6 +106,24 @@ impl ClaudeCliModel {
     pub fn with_program(mut self, program: impl Into<String>) -> Self {
         self.program = program.into();
         self
+    }
+
+    /// Whether the CLI is logged in, as `claude auth status` reports it; `false` when the
+    /// CLI cannot be run.
+    pub fn logged_in(&self) -> bool {
+        let mut command = std::process::Command::new(&self.program);
+        command
+            .args(["auth", "status"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        for name in NON_LOGIN_ENV {
+            command.env_remove(name);
+        }
+        let Ok(output) = command.output() else {
+            return false;
+        };
+        serde_json::from_slice::<serde_json::Value>(&output.stdout)
+            .is_ok_and(|status| status["loggedIn"] == true)
     }
 
     /// Builds the command for one call, without starting it.
@@ -167,6 +197,9 @@ impl ClaudeCliModel {
             Some(path) => command.arg("--system-prompt-file").arg(path.as_os_str()),
             None => command.args(["--system-prompt", ""]),
         };
+        for name in NON_LOGIN_ENV {
+            command.env_remove(name);
+        }
         command
             // Memories the CLI saved for the working directory would reach the model.
             .env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")
@@ -1111,5 +1144,47 @@ mod tests {
                 .unwrap()
                 .starts_with("\n</tool_result>")
         );
+    }
+
+    #[test]
+    fn the_cli_runs_without_the_environments_credentials() {
+        let messages = [Message::new(Role::User).with_contents([Part::text("hi")])];
+        let invocation = ClaudeCliModel::new()
+            .invocation(&messages, &[], &LangModelOptions::default())
+            .unwrap();
+        let removed: Vec<_> = invocation
+            .command
+            .as_std()
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(name, _)| name.to_str().unwrap())
+            .collect();
+        for name in NON_LOGIN_ENV {
+            assert!(removed.contains(&name), "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn logged_in_reads_the_auth_status() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cli = |name: &str, script: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ClaudeCliModel::new().with_program(path.to_str().unwrap())
+        };
+        let model = cli(
+            "in",
+            r#"echo '{"loggedIn": true, "authMethod": "claude.ai"}'"#,
+        );
+        assert!(model.logged_in());
+        let model = cli("out", r#"echo '{"loggedIn": false}'; exit 1"#);
+        assert!(!model.logged_in());
+        let model =
+            ClaudeCliModel::new().with_program(dir.path().join("missing").to_str().unwrap());
+        assert!(!model.logged_in());
     }
 }

@@ -118,7 +118,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_write_validation_errors() {
-        let msg = call(&test_sandbox().await, to_value!({ "content": "x" })).await;
+        let sandbox = test_sandbox().await;
+        let msg = call(&sandbox, to_value!({ "content": "x" })).await;
         let phase = msg.contents[0]
             .as_value()
             .unwrap()

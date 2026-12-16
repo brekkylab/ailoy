@@ -252,8 +252,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_edit_old_equals_new_rejected() {
+        let sandbox = test_sandbox().await;
         let msg = call(
-            &test_sandbox().await,
+            &sandbox,
             to_value!({
                 "path": "/tmp/anything",
                 "old_string": "same",

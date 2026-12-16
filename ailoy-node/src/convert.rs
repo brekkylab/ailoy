@@ -3,10 +3,10 @@
 //! A [`Message`] crosses both ways as the JSON ailoy writes, `{ role: 'assistant', ... }`,
 //! except that bytes (an embedded image) are a `Buffer` rather than base64.
 
-use ailoy::message::{Message, Part, Role};
+use ailoy::message::Message;
 use napi::{
     Env, JsValue, ValueType,
-    bindgen_prelude::{FromNapiValue, ToNapiValue, Unknown},
+    bindgen_prelude::{FromNapiValue, Object, ToNapiValue, Unknown},
     sys,
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -39,11 +39,45 @@ pub fn from_js<T: DeserializeOwned>(env: &Env, value: Unknown<'_>, what: &str) -
         .map_err(|e| invalid(format!("not {what}: {}", e.reason)))
 }
 
+/// A string argument, `INVALID_ARG` when it is not one.
+///
+/// Arguments are taken as JavaScript values and checked here, since napi's own conversion of a
+/// `String` rejects with its own code (`StringExpected`), not `INVALID_ARG`.
+pub fn string(value: Unknown<'_>, what: &str) -> Result<String> {
+    if value.get_type().map_err(|e| invalid(e.reason))? != ValueType::String {
+        return Err(invalid(format!("{what} must be a string")));
+    }
+    unsafe { value.cast::<String>() }.map_err(|e| invalid(format!("{what}: {}", e.reason)))
+}
+
+/// A list of strings: empty when `undefined` or `null`, `INVALID_ARG` for anything else but an
+/// array of strings.
+pub fn strings(value: Option<Unknown<'_>>, what: &str) -> Result<Vec<String>> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    match value.get_type().map_err(|e| invalid(e.reason))? {
+        ValueType::Undefined | ValueType::Null => Ok(Vec::new()),
+        _ if !is_array(&value)? => Err(invalid(format!("{what} must be an array of strings"))),
+        _ => unsafe { value.cast::<Vec<String>>() }
+            .map_err(|e| invalid(format!("{what}: {}", e.reason))),
+    }
+}
+
+/// Whether `value` is an array; `false` for anything but an object.
+fn is_array(value: &Unknown<'_>) -> Result<bool> {
+    if value.get_type().map_err(|e| invalid(e.reason))? != ValueType::Object {
+        return Ok(false);
+    }
+    let object: Object = unsafe { value.cast() }.map_err(|e| invalid(e.reason))?;
+    object.is_array().map_err(|e| invalid(e.reason))
+}
+
 /// A query as a caller may spell it: a message, or a string as the user's text.
 pub fn query(env: &Env, value: Unknown<'_>) -> Result<Message> {
     if value.get_type().map_err(|e| invalid(e.reason))? == ValueType::String {
         let text: String = from_js(env, value, "a string")?;
-        return Ok(Message::new(Role::User).with_contents([Part::text(text)]));
+        return Ok(Message::from(text));
     }
     from_js(env, value, "a message")
 }

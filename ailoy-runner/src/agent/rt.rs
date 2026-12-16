@@ -13,7 +13,10 @@ use futures::{
 use tracing::{Instrument as _, Span, field::Empty};
 
 use super::{
-    AgentProvider, AgentSpec, AgentState, image::fit_images_off_runtime, skill::render_skills,
+    AgentProvider, AgentSpec, AgentState,
+    image::fit_images_off_runtime,
+    memory::{MemoryFile as _, memory_tool, render_memory},
+    skill::render_skills,
     state::truncate_history,
 };
 use crate::{
@@ -26,6 +29,13 @@ use crate::{
 /// The target of the events a turn reports its metrics by, as OpenTelemetry names them
 /// (`histogram.gen_ai.client.token.usage`), for a subscriber to send them to its meter alone.
 pub const METRICS_TARGET: &str = "ailoy::metrics";
+
+/// The result of a call that could not answer: `error: <reason>` as text, under the call's id.
+fn tool_error(id: String, reason: impl std::fmt::Display) -> Message {
+    Message::new(Role::Tool)
+        .with_contents([Part::text(format!("error: {reason}"))])
+        .with_id(id)
+}
 
 /// The org a desc names (`"anthropic"` of `"anthropic/claude-sonnet-5-5"`) and the name
 /// after it.
@@ -93,8 +103,11 @@ impl AgentRuntime {
     /// where it has the `browser` abin. A sandbox has to be given exactly when the spec uses
     /// one. Unless
     /// `state.history` already has a [`Role::System`] message, one built from
-    /// `spec.instruction`, [`AgentSpec::skills`] and the skills of the sandbox's abins is put
-    /// first.
+    /// `spec.instruction`, [`AgentSpec::skills`], the skills of the sandbox's abins and
+    /// [`AgentSpec::memory`] is put first.
+    ///
+    /// Errors if the folders on the way to the memory cannot be made, its file cannot be read,
+    /// or `spec.tools` names a `memory` tool beside it.
     ///
     /// Async because the model may be looked up and skills are read through the sandbox.
     pub async fn try_in(
@@ -109,6 +122,10 @@ impl AgentRuntime {
             .models
             .create(&spec.model, model_key)?;
         let model = model.await?;
+
+        if spec.memory.is_some() && spec.tools.iter().any(|name| name == "memory") {
+            bail!("the spec has a memory, and names a `memory` tool beside it");
+        }
 
         match (spec.sandbox.is_some(), &sandbox) {
             (true, None) => bail!("the spec uses a sandbox, and none is given"),
@@ -137,10 +154,21 @@ impl AgentRuntime {
             }
         }
 
+        // Made absolute first, so a later change of the current directory still finds it. Its
+        // tool is bound to this agent's folder rather than made by name.
+        let memory = spec.memory.as_ref().map(|m| m.prepared()).transpose()?;
+        if let Some(memory) = &memory {
+            let (desc, func) = memory_tool(memory);
+            tools.insert(desc.name.clone(), func);
+            tool_descs.push(desc);
+        }
+
         if !state.history.iter().any(|m| m.role == Role::System) {
             let org = split_desc(&spec.model).0;
             let skills = render_skills(&spec.skills, sandbox.as_ref(), org).await?;
-            let text = [spec.instruction.clone(), skills]
+            let memory = memory.as_ref().map(render_memory).transpose()?;
+            // Last, so what comes before it stays a cacheable prefix across sessions.
+            let text = [spec.instruction.clone(), skills, memory]
                 .into_iter()
                 .flatten()
                 .collect::<Vec<_>>()
@@ -216,7 +244,11 @@ impl AgentRuntime {
     /// of the history, so the agent can be run again. What the model's API refuses in a tool
     /// result goes back to the model as an error saying so, once per batch. A reply the
     /// model's output limit cut short is yielded and then ends the turn with an error.
-    pub fn run(&mut self, query: Message) -> BoxStream<'_, anyhow::Result<MessageOutput>> {
+    pub fn run(
+        &mut self,
+        query: impl Into<Message>,
+    ) -> BoxStream<'_, anyhow::Result<MessageOutput>> {
+        let query = query.into();
         Box::pin(async_stream::try_stream! {
             self.begin_turn(query).await;
             let mut committed = false;
@@ -291,8 +323,9 @@ impl AgentRuntime {
     /// end of a message.
     pub fn run_stream(
         &mut self,
-        query: Message,
+        query: impl Into<Message>,
     ) -> BoxStream<'_, anyhow::Result<MessageDeltaOutput>> {
+        let query = query.into();
         Box::pin(async_stream::try_stream! {
             self.begin_turn(query).await;
             let mut committed = false;
@@ -570,12 +603,6 @@ fn restore_results(history: &mut [Message], saved: Vec<Message>) {
     history[from..].clone_from_slice(&saved);
 }
 
-fn tool_error(id: String, text: impl Into<String>) -> Message {
-    Message::new(Role::Tool)
-        .with_contents([Part::text(text)])
-        .with_id(id)
-}
-
 /// Run one tool call to its result, the last message its stream yields.
 ///
 /// Whatever goes wrong (an unknown tool, a missing sandbox, a panic) becomes the result,
@@ -849,6 +876,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_a_string_query_is_a_user_message() {
+        let (model, spec) = scripted("test-agent-string-turns", [answer("one"), answer("two")]);
+        let mut agent = AgentRuntime::try_new(spec).await.unwrap();
+        agent
+            .run("borrowed")
+            .for_each(|result| async {
+                result.unwrap();
+            })
+            .await;
+        agent
+            .run_stream(String::from("owned"))
+            .for_each(|result| async {
+                result.unwrap();
+            })
+            .await;
+
+        let seen = model.seen.lock().unwrap();
+        for (request, expected) in seen.iter().zip(["borrowed", "owned"]) {
+            let message = request.last().unwrap();
+            assert_eq!(message.role, Role::User);
+            assert_eq!(message.contents.len(), 1);
+            assert_eq!(message.contents[0].as_text(), Some(expected));
+        }
+        assert_eq!(seen.len(), 2);
+    }
+
+    #[tokio::test]
     async fn test_run_calls_tools_until_the_model_answers() {
         let name = "test-agent-run";
         let (model, spec) = scripted(name, [calls(&[("c1", "echo")]), answer("done")]);
@@ -1017,8 +1071,12 @@ mod tests {
             .map(|m| (m.id.clone().unwrap(), m.clone()))
             .collect();
         assert_eq!(results.len(), 4);
-        assert!(text_of(&results["c2"]).contains("panicked"));
-        assert!(text_of(&results["c3"]).contains("no tool named"));
+        assert_eq!(text_of(&results["c2"]), "error: tool 'boom' panicked");
+        assert_eq!(
+            text_of(&results["c3"]),
+            "error: there is no tool named 'missing'"
+        );
+        assert!(text_of(&results["c4"]).starts_with("error: tool 'sandbox_only' failed: "));
         assert!(text_of(&results["c4"]).contains("needs a sandbox"));
         assert_eq!(text_of(agent.history().last().unwrap()), "done");
     }
@@ -1296,7 +1354,7 @@ mod tests {
         assert!(err.to_string().contains("uses a sandbox"), "{err}");
         let sandbox = crate::test_sandbox().await;
         let state = AgentState::new();
-        let err = AgentRuntime::try_with_state(spec, state, Some(sandbox))
+        let err = AgentRuntime::try_with_state(spec, state, Some(sandbox.clone()))
             .await
             .err()
             .unwrap();
@@ -1697,5 +1755,90 @@ mod tests {
         let cut = middle_truncate(&"a".repeat(10), 4);
         assert!(cut.starts_with("aa\n\n... [6 characters omitted]"), "{cut}");
         assert_eq!(middle_truncate("short", 10), "short");
+    }
+
+    /// A memory adds the `memory` tool and, last in the system message, its notes as they
+    /// were when the agent was made; its folders are made then, and the file by the first note.
+    #[tokio::test]
+    async fn test_a_memory_adds_its_tool_and_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("agent1/agent2");
+        let path = folder.join("MEMORY.md");
+        let (_, spec) = scripted(
+            "test-agent-memory-file",
+            [
+                Ok(MessageOutput {
+                    message: Message::new(Role::Assistant).with_tool_calls([Part::function(
+                        "c1",
+                        "memory",
+                        to_value!({"operations": [{"action": "add", "content": "Name is Minsu"}]}),
+                    )]),
+                    finish_reason: FinishReason::ToolCall {},
+                    usage: None,
+                }),
+                answer("Noted."),
+            ],
+        );
+        let mut agent =
+            AgentRuntime::try_with_state(spec.clone().memory(&*folder), AgentState::new(), None)
+                .await
+                .unwrap();
+        assert!(folder.is_dir() && !path.exists());
+        let system = text_of(&agent.history()[0]);
+        assert!(system.starts_with("Be brief.\n\n# Memory\n"), "{system}");
+        assert!(system.ends_with("[0/3000 chars]\n(empty)"), "{system}");
+        assert!(agent.tool_descs.iter().any(|d| d.name == "memory"));
+
+        let outputs: Vec<_> = agent.run(user("I'm Minsu")).collect().await;
+        assert!(outputs.iter().all(Result::is_ok));
+        let day = super::super::memory::today();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("[{day}] Name is Minsu\n")
+        );
+        assert!(
+            text_of(&agent.history()[0]).ends_with("(empty)"),
+            "unchanged this session"
+        );
+
+        let (_, spec) = scripted("test-agent-memory-file-next", []);
+        let agent = AgentRuntime::try_with_state(spec.memory(&*folder), AgentState::new(), None)
+            .await
+            .unwrap();
+        let system = text_of(&agent.history()[0]);
+        assert!(
+            system.ends_with(&format!("[26/3000 chars]\n[{day}] Name is Minsu")),
+            "{system}"
+        );
+    }
+
+    /// A memory whose folder cannot be made fails the agent.
+    #[tokio::test]
+    async fn test_a_memory_that_cannot_be_kept_fails_the_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("a-file");
+        std::fs::write(&blocked, "").unwrap();
+        let (_, spec) = scripted("test-agent-memory-file-blocked", []);
+        assert!(
+            AgentRuntime::try_with_state(spec.memory(&*blocked), AgentState::new(), None)
+                .await
+                .is_err()
+        );
+    }
+
+    /// A `memory` tool of the spec's own, beside a memory, fails the agent rather than one
+    /// replacing the other, before the memory's folder is made.
+    #[tokio::test]
+    async fn test_a_memory_beside_a_memory_tool_fails_the_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("agent1");
+        let (_, spec) = scripted("test-agent-memory-twice", []);
+        let spec = spec.tools(["memory"]).memory(&*folder);
+        let e = AgentRuntime::try_with_state(spec, AgentState::new(), None)
+            .await
+            .err()
+            .expect("refused");
+        assert!(e.to_string().contains("`memory` tool"), "{e}");
+        assert!(!folder.exists());
     }
 }

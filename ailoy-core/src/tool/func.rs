@@ -13,6 +13,12 @@ use crate::{
     message::{FinishReason, Message, MessageOutput, Part, Role},
 };
 
+pub(crate) fn tool_error(id: String, reason: impl std::fmt::Display) -> Message {
+    Message::new(Role::Tool)
+        .with_contents([Part::text(format!("error: {reason}"))])
+        .with_id(id)
+}
+
 /// A tool body that borrows the sandbox for as long as its stream runs.
 #[rustfmt::skip]
 type SandboxFn =
@@ -101,6 +107,15 @@ impl ToolFunc {
 pub mod __private {
     use super::*;
 
+    pub fn result_message<E: std::fmt::Display>(id: String, result: Result<Value, E>) -> Message {
+        match result {
+            Ok(value) => Message::new(Role::Tool)
+                .with_contents([Part::value(value)])
+                .with_id(id),
+            Err(error) => tool_error(id, error),
+        }
+    }
+
     pub fn value_to_stream(id: String, value: Value) -> BoxStream<'static, MessageOutput> {
         stream::once(std::future::ready(MessageOutput {
             message: Message::new(Role::Tool)
@@ -186,6 +201,14 @@ pub mod __private {
 /// tool_func!(|args: Value, id: String, sandbox: &Sandbox| -> Message { … })
 /// ```
 ///
+/// Fallible value tools return a value part on success or a text part containing
+/// `error: <reason>` on failure. The error must implement [`std::fmt::Display`].
+///
+/// ```ignore
+/// tool_func!(|args: Value| -> Result<Value, MyError> { … })
+/// tool_func!(async |args: Value| -> Result<Value, MyError> { … })
+/// ```
+///
 /// Async — closure body is `async`-awaitable:
 ///
 /// ```ignore
@@ -218,6 +241,28 @@ pub mod __private {
 /// ```
 #[macro_export]
 macro_rules! tool_func {
+    (|$args:ident : Value| -> Result<Value, $err:ty> $body:block) => {
+        {
+            let body = move |$args: $crate::datatype::Value| -> ::core::result::Result<$crate::datatype::Value, $err> { $body };
+            $crate::tool::ToolFunc::new(move |args, id| {
+                $crate::tool::__private::message_to_stream($crate::tool::__private::result_message(id, body(args)))
+            })
+        }
+    };
+    (async |$args:ident : Value| -> Result<Value, $err:ty> $body:block) => {
+        $crate::tool_func!(async |$args: Value| -> Result<Value, $err> with [] $body)
+    };
+    (async |$args:ident : Value| -> Result<Value, $err:ty>
+        with [$($cap:ident = $expr:expr),* $(,)?] $body:block) => {
+        $crate::tool::ToolFunc::new(move |$args, id| {
+            $(let $cap = $expr;)*
+            let fut = async move $body;
+            $crate::tool::__private::message_fut_to_stream(::std::boxed::Box::pin(async move {
+                let result: ::core::result::Result<$crate::datatype::Value, $err> = fut.await;
+                $crate::tool::__private::result_message(id, result)
+            }))
+        })
+    };
     // ─── sync, pure ───────────────────────────────────────────────────────
     (|$args:ident : Value| -> Value $body:block) => {
         $crate::tool::ToolFunc::new(
