@@ -2,6 +2,8 @@
 //! changing them takes: what everything a server keeps belongs to, named by each request in
 //! [`PROJECT_HEADER`](crate::agent::PROJECT_HEADER), and reached by whom it gives a [`Role`].
 
+use std::cmp::Ordering;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -23,27 +25,22 @@ pub enum Role {
     Other(String),
 }
 
-impl Role {
-    fn rank(&self) -> u8 {
-        match self {
-            Self::Other(_) => 0,
-            Self::Member => 1,
-            Self::Owner => 2,
-        }
-    }
-}
-
 impl Ord for Role {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        match (self, other) {
-            (Self::Other(a), Self::Other(b)) => a.cmp(b),
-            _ => self.rank().cmp(&other.rank()),
+    fn cmp(&self, other: &Self) -> Ordering {
+        if self == other {
+            Ordering::Equal
+        } else if let (Self::Other(a), Self::Other(b)) = (self, other) {
+            a.cmp(b)
+        } else if matches!(self, Self::Other(_)) || *other == Self::Owner {
+            Ordering::Less
+        } else {
+            Ordering::Greater
         }
     }
 }
 
 impl PartialOrd for Role {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
@@ -135,7 +132,9 @@ mod tests {
         let role: Role = serde_json::from_value(serde_json::json!("viewer")).unwrap();
         assert_eq!(role, Role::Other("viewer".into()));
         assert_eq!(serde_json::to_value(&role).unwrap(), "viewer");
-        assert!(role < Role::Member);
+        assert!(role < Role::Member && role < Role::Owner);
+        assert!(Role::Member > role && Role::Owner > role);
+        assert!(role < Role::Other("writer".into()));
     }
 
     #[test]
