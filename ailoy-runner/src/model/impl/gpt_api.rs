@@ -112,7 +112,7 @@ impl GptApiModel {
 
         // Unset keeps the model's default; a model that cannot reason rejects it.
         if let Some(effort) = &options.thinking_effort {
-            let effort = effort.as_str();
+            let effort = effort.as_ref();
             // The reasoning comes back only as a summary, and only when one is asked for.
             obj.insert(
                 "reasoning".into(),

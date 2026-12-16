@@ -414,7 +414,7 @@ impl InferLangModel for CodexCliModel {
         let mut turn = serde_json::json!({"input": []});
         // Unset keeps the model's default effort.
         if let Some(effort) = &options.thinking_effort {
-            turn["effort"] = effort.as_str().into();
+            turn["effort"] = effort.as_ref().into();
         }
         if let Some(schema) = &options.output_schema {
             // Codex sends it in strict mode, which needs every object closed and fully required.

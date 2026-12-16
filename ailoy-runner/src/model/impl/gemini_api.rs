@@ -124,7 +124,7 @@ impl GeminiApiModel {
                 };
                 to_value!({"thinkingBudget": budget, "includeThoughts": true})
             } else {
-                let level = effort.as_str();
+                let level = effort.as_ref();
                 to_value!({"thinkingLevel": level, "includeThoughts": true})
             };
             config_obj.insert("thinkingConfig".into(), thinking);

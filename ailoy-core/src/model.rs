@@ -3,9 +3,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::datatype::Value;
 
-/// How much a model thinks before it answers.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// How much a model thinks before it answers. As a string, its name in a spec.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, strum::AsRefStr, strum::Display,
+)]
 #[serde(rename_all = "lowercase")]
+#[strum(serialize_all = "lowercase")]
 #[non_exhaustive]
 pub enum ThinkingEffort {
     Low,
@@ -14,19 +17,8 @@ pub enum ThinkingEffort {
     /// One this version does not know, as a server answered it. A server refuses a spec with
     /// one.
     #[serde(untagged)]
+    #[strum(transparent)]
     Other(String),
-}
-
-impl ThinkingEffort {
-    /// Its name, as a spec has it.
-    pub fn as_str(&self) -> &str {
-        match self {
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-            Self::Other(name) => name,
-        }
-    }
 }
 
 /// Settings every model can apply, whichever way it is run.
@@ -95,11 +87,14 @@ mod tests {
     fn test_an_effort_this_version_does_not_know_is_kept_as_it_was_sent() {
         let effort: ThinkingEffort = serde_json::from_value(json!("ultra")).unwrap();
         assert_eq!(effort, ThinkingEffort::Other("ultra".into()));
-        assert_eq!(effort.as_str(), "ultra");
+        assert_eq!(effort.as_ref(), "ultra");
+        assert_eq!(effort.to_string(), "ultra");
         assert_eq!(serde_json::to_value(&effort).unwrap(), "ultra");
 
         let known: ThinkingEffort = serde_json::from_value(json!("high")).unwrap();
         assert_eq!(known, ThinkingEffort::High);
+        assert_eq!(known.as_ref(), "high");
+        assert_eq!(known.to_string(), "high");
         assert!(serde_json::from_value::<ThinkingEffort>(json!(3)).is_err());
     }
 }

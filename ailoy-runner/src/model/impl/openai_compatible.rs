@@ -119,7 +119,7 @@ impl OpenAiCompatibleModel {
         }
         // Unset keeps the model's default.
         if let Some(effort) = &options.thinking_effort {
-            let effort = effort.as_str();
+            let effort = effort.as_ref();
             obj.insert("reasoning_effort".into(), effort.into());
             obj.insert(
                 "chat_template_kwargs".into(),

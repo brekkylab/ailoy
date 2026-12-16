@@ -145,7 +145,7 @@ impl BedrockApiModel {
                 } else {
                     to_value!({
                         "thinking": {"type": "adaptive", "display": "summarized"},
-                        "output_config": {"effort": effort.as_str()},
+                        "output_config": {"effort": effort.as_ref()},
                     })
                 };
                 // No `maxTokens`: Converse's default is the model's own cap.
@@ -153,7 +153,7 @@ impl BedrockApiModel {
             } else if self.is_vendor("openai") {
                 obj.insert(
                     "additionalModelRequestFields".into(),
-                    to_value!({"reasoning_effort": effort.as_str()}),
+                    to_value!({"reasoning_effort": effort.as_ref()}),
                 );
             } else {
                 log::warn!(

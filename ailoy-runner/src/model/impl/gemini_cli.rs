@@ -300,7 +300,7 @@ impl GeminiCliModel {
                 };
                 serde_json::json!({"thinkingBudget": budget})
             } else {
-                serde_json::json!({"thinkingLevel": effort.as_str().to_uppercase()})
+                serde_json::json!({"thinkingLevel": effort.as_ref().to_uppercase()})
             };
             config.insert("thinkingConfig".to_owned(), thinking);
         }

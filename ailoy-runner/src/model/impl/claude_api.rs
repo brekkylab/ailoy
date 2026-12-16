@@ -131,7 +131,7 @@ impl ClaudeApiModel {
                 output_config
                     .as_object_mut()
                     .unwrap()
-                    .insert("effort".into(), effort.as_str().into());
+                    .insert("effort".into(), effort.as_ref().into());
             }
         }
 

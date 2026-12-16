@@ -107,7 +107,7 @@ impl OpenRouterApiModel {
         // Unset keeps the model's default. OpenRouter maps the effort to each model's own
         // control, a level or a token budget.
         if let Some(effort) = &options.thinking_effort {
-            let effort = effort.as_str();
+            let effort = effort.as_ref();
             obj.insert("reasoning".into(), to_value!({"effort": effort}));
         }
 

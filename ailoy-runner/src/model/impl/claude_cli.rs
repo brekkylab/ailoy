@@ -181,7 +181,7 @@ impl ClaudeCliModel {
         }
         // Unset keeps the CLI's own default effort.
         if let Some(effort) = &options.thinking_effort {
-            let effort = effort.as_str();
+            let effort = effort.as_ref();
             command.args(["--effort", effort]);
         }
         if let Some(schema) = &options.output_schema {
