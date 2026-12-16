@@ -103,7 +103,7 @@ What changed in each release of Ailoy, newest first. Each release's full notes a
 ### Docs
 
 - The docs moved to [ailoy.co/docs](https://ailoy.co/docs/). (#559)
-- New guides: [Tools](/docs/guides/tools/), [Skills](/docs/guides/skills/) and [Context manager](/docs/guides/context-manager/), each with Python, Node.js and Rust examples. (#522)
+- New guides: [Tools](/docs/guides/tools/), [Skills](/docs/guides/skills/) and [Context manager](/docs/guides/truncation/), each with Python, Node.js and Rust examples. (#522)
 - The new Ailoy logo in the README, the docs and the favicon. (#558)
 
 ## v0.3.1
