@@ -1,6 +1,6 @@
 # Architecture
 
-The code is the source of truth. This document records what the code cannot say for itself, such as the intent behind the design. Where the two differ on what Ailoy does today, the code is right.
+The code is the source of truth. This document records what the code cannot say for itself, such as the intent behind the design.
 
 ## Code Structure
 
