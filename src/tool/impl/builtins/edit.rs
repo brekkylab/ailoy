@@ -10,7 +10,7 @@ pub fn get_edit_tool_desc() -> ToolDesc {
             "When matching text from read tool output, preserve indentation exactly as it appears after the line number prefix; never include the line number prefix itself in old_string or new_string. ",
             "The edit fails if old_string is not unique in the file; provide more surrounding context to disambiguate, or pass replace_all=true to change every occurrence. ",
             "Use replace_all to rename a symbol across the file. ",
-            "old_string and new_string must differ. ",
+            "old_string must not be empty and must differ from new_string; use write to create or replace a whole file. ",
             "Binary or non-UTF-8 files return an error.",
         ))
         .parameters(crate::to_value!({
@@ -59,6 +59,12 @@ pub fn get_edit_tool_func() -> ToolFunc {
                 "phase": "validation",
             });
         };
+        if old.is_empty() {
+            return crate::to_value!({
+                "error": "old_string must not be empty; use write to create or replace a whole file",
+                "phase": "validation",
+            });
+        }
         if old == new {
             return crate::to_value!({
                 "error": "old_string and new_string must differ",
@@ -248,6 +254,30 @@ mod tests {
             .and_then(|v| v.as_str())
             .unwrap();
         assert_eq!(phase, "no_match");
+    }
+
+    #[tokio::test]
+    async fn test_edit_empty_old_string_rejected() {
+        let sandbox = test_sandbox().await;
+        crate::console::write(&sandbox, PATH, "abc").await.unwrap();
+        let msg = call(
+            &sandbox,
+            to_value!({
+                "path": PATH,
+                "old_string": "",
+                "new_string": "X",
+                "replace_all": true,
+            }),
+        )
+        .await;
+        let phase = msg.contents[0]
+            .as_value()
+            .unwrap()
+            .pointer("/phase")
+            .and_then(|v| v.as_str())
+            .unwrap();
+        assert_eq!(phase, "validation");
+        assert_eq!(crate::console::read(&sandbox, PATH).await.unwrap(), b"abc");
     }
 
     #[tokio::test]
