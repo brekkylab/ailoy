@@ -29,12 +29,12 @@ Ailoy is an open-source, model-agnostic agent SDK for Python, Node.js and Rust, 
 
 <table align="center">
   <tr>
-    <td align="center"><img src="https://raw.githubusercontent.com/brekkylab/ailoy/main/docs/images/ailoy-cad.gif" alt="CAD modeling"><br><sub>CAD modeling</sub></td>
-    <td align="center"><img src="https://raw.githubusercontent.com/brekkylab/ailoy/main/docs/images/ailoy-sam3-video.gif" alt="Image editing"><br><sub>Image editing</sub></td>
+    <td align="center"><img src="https://raw.githubusercontent.com/brekkylab/ailoy/main/docs/images/ailoy-cad.gif" alt="CAD modeling"><br><sub><a href="https://ailoy.co/use-cases/cad/">CAD modeling</a></sub></td>
+    <td align="center"><img src="https://raw.githubusercontent.com/brekkylab/ailoy/main/docs/images/ailoy-sam3-video.gif" alt="Image editing"><br><sub><a href="https://ailoy.co/use-cases/sam3/">Image editing</a></sub></td>
   </tr>
   <tr>
-    <td align="center"><img src="https://raw.githubusercontent.com/brekkylab/ailoy/main/docs/images/ailoy-openttd.gif" alt="Gameplay"><br><sub>Gameplay</sub></td>
-    <td align="center"><img src="https://raw.githubusercontent.com/brekkylab/ailoy/main/docs/images/ailoy-laya.gif" alt="Laya(JEV)"><br><sub>Laya(JEV)</sub></td>
+    <td align="center"><img src="https://raw.githubusercontent.com/brekkylab/ailoy/main/docs/images/ailoy-openttd.gif" alt="Gameplay"><br><sub><a href="https://ailoy.co/use-cases/gameplay/">Gameplay</a></sub></td>
+    <td align="center"><img src="https://raw.githubusercontent.com/brekkylab/ailoy/main/docs/images/ailoy-laya.gif" alt="Laya(JEV)"><br><sub><a href="https://ailoy.co/use-cases/laya/">Laya(JEV)</a></sub></td>
   </tr>
 </table>
 
@@ -74,7 +74,7 @@ Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform
 
 The full walkthrough is in the [quick start](https://ailoy.co/docs/guides/quick-start/), and [Give an agent a sandbox](https://ailoy.co/docs/guides/sandbox/) covers the VM's image, volumes and resources.
 
-By default, Claude, GPT and Gemini run through their CLIs, so install and log in to the one for your model: [Claude Code](https://docs.anthropic.com/en/docs/claude-code) (`claude`), [Codex](https://github.com/openai/codex) (`codex`) or [Gemini CLI](https://github.com/google-gemini/gemini-cli) (`gemini`).
+By default, Claude, GPT and Gemini run through their CLIs, so install and log in to the one for your model: [Claude Code](https://code.claude.com/docs/en/overview) (`claude`), [Codex](https://github.com/openai/codex) (`codex`) or [Gemini CLI](https://github.com/google-gemini/gemini-cli) (`gemini`, whose Google sign-in needs a Gemini Code Assist license).
 
 To call the provider's API instead, set its key and switch the org to the `api` backend before building the agent, e.g. `ailoy.set_lang_model_provider("anthropic", "api")` in Python (`setLangModelProvider` in Node.js, `ailoy::model::set_lang_model_provider` in Rust):
 
@@ -231,7 +231,7 @@ async fn main() -> anyhow::Result<()> {
 </details>
 
 
-...Or skip the reading: point your coding agent (Claude Code, Codex, Cursor, ...) at this README and tell it what agent you want to build. This repo is its own plugin marketplace, so the [agent skill](skills/ailoy/SKILL.md) installs with no clone first:
+...Or skip the reading: point your coding agent (Claude Code, Codex, Cursor, ...) at this README and tell it what agent you want to build. This repo is its own plugin marketplace, so the [agent skill](https://github.com/brekkylab/ailoy/blob/main/skills/ailoy/SKILL.md) installs with no clone first:
 
 ```bash
 claude plugin marketplace add brekkylab/ailoy && claude plugin install ailoy@brekkylab
@@ -255,7 +255,7 @@ The examples live in [ailoy-examples](https://github.com/brekkylab/ailoy-example
 | [laya](https://github.com/brekkylab/ailoy-examples/tree/main/laya) | Answers typed decision questions with a local model on the GPU | [Decision helper](https://ailoy.co/use-cases/laya/) |
 | [browser-use](https://github.com/brekkylab/ailoy-examples/tree/main/browser-use) | Waits for what you ask of it, in a window of your own browser | |
 
-Small examples that each show one thing stay here in [`examples/`](./examples). The first, [hello](./examples/hello), is one turn with no tools and no sandbox:
+Small examples that each show one thing stay here in [`examples/`](https://github.com/brekkylab/ailoy/tree/main/examples). The first, [hello](https://github.com/brekkylab/ailoy/tree/main/examples/hello), is one turn with no tools and no sandbox:
 
 ```sh
 cargo run --example hello                           # Rust
@@ -274,7 +274,7 @@ Agent stacks are often put together from separate pieces: a library that runs th
 
 That lets you build agents that do more than call predefined tools. Inside its VM an agent can install and use software, write its own scripts and work in a general-purpose computing environment. The VM supports the GPU too, so an agent can run ML models, or even games, in there.
 
-The [docs](https://ailoy.co/docs/) cover the VM's image, volumes and resources, and the [virtx](https://github.com/brekkylab/virtx) README covers the VM layer itself.
+[Concepts](https://ailoy.co/docs/concepts/) explains how the agent, its model, its tools and its sandbox fit together. The [docs](https://ailoy.co/docs/) cover the VM's image, volumes and resources, and the [virtx](https://github.com/brekkylab/virtx) README covers the VM layer itself.
 
 ## Building from source
 
@@ -293,8 +293,8 @@ cd bindings/node && npm install && npm run build  # Node.js
 
 ## Contributing
 
-Bug reports, ideas and pull requests are welcome. [CONTRIBUTING.md](./CONTRIBUTING.md) covers setup, tests and how to open a PR. Questions and show-and-tell go on [Discord](https://discord.gg/27rx3EJy3P).
+Bug reports, ideas and pull requests are welcome. [CONTRIBUTING.md](https://github.com/brekkylab/ailoy/blob/main/CONTRIBUTING.md) covers setup, tests and how to open a PR. Questions and show-and-tell go on [Discord](https://discord.gg/27rx3EJy3P).
 
 ## License
 
-Apache-2.0. See [LICENSE.md](./LICENSE.md).
+Apache-2.0. See [LICENSE.md](https://github.com/brekkylab/ailoy/blob/main/LICENSE.md).

@@ -74,7 +74,7 @@ Building the `ailoy` crate compiles BoringSSL, so the machine also needs [CMake]
 </TabItem>
 </Tabs>
 
-You don't install the sandbox server yourself. The first time your code calls `Client.spawn()` (`Client::spawn_virtx` in Rust), virtx downloads the server into its cache.
+You don't install the sandbox server yourself. The first time your code calls `Client.spawn()` (`Client::spawn_virtx` in Rust), virtx downloads the server into its cache. With virtx 0.3, the download is about 540 MB. The cache also holds the images you pull or build and the volumes you create. It is a `virtx` folder in `$XDG_CACHE_HOME` (`~/.cache` if unset) on Linux, `~/Library/Caches` on macOS and `%LOCALAPPDATA%` on Windows; set `VIRTX_HOME` to keep it somewhere else.
 
 ## Set up a model
 
@@ -88,7 +88,9 @@ Claude, GPT and Gemini models run through their official CLIs by default. If you
 | --- | --- | --- | --- |
 | Claude | [Claude Code](https://code.claude.com/docs/en/overview) | `claude auth login` | `claude auth status` |
 | GPT | [Codex](https://github.com/openai/codex) | `codex login` | `codex login status` |
-| Gemini | [Gemini CLI](https://github.com/google-gemini/gemini-cli) | Run `gemini` and sign in | |
+| Gemini | [Gemini CLI](https://github.com/google-gemini/gemini-cli) | Run `gemini` and sign in (needs a Gemini Code Assist license) | |
+
+Gemini CLI's Google sign-in needs a Gemini Code Assist Standard or Enterprise subscription. Since June 18, 2026, [Google no longer serves Gemini CLI](https://developers.google.com/gemini-code-assist/docs/deprecations/code-assist-individuals) on personal accounts (Google AI Pro, Google AI Ultra and Gemini Code Assist for individuals), and since October 9, 2026, [Google sells no new Standard or Enterprise subscriptions](https://developers.google.com/gemini-code-assist/docs/deprecations). Without one, use a Gemini API key (Option B).
 
 The examples in these docs use `anthropic/claude-haiku-5-5`, so Claude Code is the CLI to install if you want to run them as written.
 
