@@ -1,5 +1,7 @@
 # Architecture
 
+The code is the source of truth. This document records what the code cannot say for itself, such as the intent behind the design. Where the two differ on what Ailoy does today, the code is right.
+
 ## Code Structure
 
 Ailoy consists of the following packages.
@@ -17,6 +19,8 @@ The Ailoy cloud service is not listed here. It runs differently, and its details
 To avoid duplication, all common code belongs in ailoy-core, except code common only to servers, which belongs in ailoy-runner.
 
 The client itself also lives in ailoy-core, which is built as a shared library. Each language binding loads this library and is a thin wrapper around it.
+
+A feature goes into the shared crates first, and the same change connects it to the Python and Node.js bindings. When a public API changes, the Quickstart in `README.md` and the examples change with it.
 
 ailoy-runner provides the request handlers, so every server behaves the same. What has to differ between the in-memory, TCP and cloud servers is a trait that each server implements.
 
