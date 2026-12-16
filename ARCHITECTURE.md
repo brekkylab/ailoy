@@ -1,6 +1,6 @@
 # Architecture
 
-The code is the source of truth. This document records what the code cannot say for itself, such as the intent behind the design.
+The code is the source of truth. This document explains what the code cannot express, such as design intent.
 
 ## Code Structure
 
