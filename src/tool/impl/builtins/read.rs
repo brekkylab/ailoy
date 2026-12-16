@@ -31,20 +31,23 @@ pub(super) async fn load_text(
         Ok(bytes) => bytes,
         Err(e) => return Err((format!("read {path}: {e}"), "io")),
     };
+    decode_text(&bytes).map_err(|e| (e, "validation"))
+}
 
-    check_text(&bytes).map_err(|e| (e, "validation"))?;
+/// `bytes` as text, or why they cannot be read as text. The size limit applies
+/// to the whole file, whatever range the call asks for, so the error points at
+/// `shell`, which every default tool set has beside `read` and `read_file`.
+fn decode_text(bytes: &[u8]) -> Result<String, String> {
+    check_text(bytes)?;
 
     if bytes.len() > MAX_FILE_BYTES {
-        return Err((
-            format!(
-                "file too large: {} bytes (limit: {}); read it in chunks",
-                bytes.len(),
-                MAX_FILE_BYTES
-            ),
-            "validation",
+        return Err(format!(
+            "file too large: {} bytes (limit: {}); use the shell tool (head, tail, sed -n) to read part of it",
+            bytes.len(),
+            MAX_FILE_BYTES
         ));
     }
-    let (cow, _, _) = encoding_rs::UTF_8.decode(&bytes);
+    let (cow, _, _) = encoding_rs::UTF_8.decode(bytes);
     Ok(cow.into_owned())
 }
 
@@ -158,6 +161,22 @@ mod tests {
     async fn call(sandbox: &Sandbox, args: Value) -> Message {
         let f = get_read_tool_func();
         f.call(args, "1", sandbox).next().await.unwrap().message
+    }
+
+    #[test]
+    fn test_file_over_the_limit_points_at_shell() {
+        let err = decode_text(&vec![b'a'; MAX_FILE_BYTES + 1]).unwrap_err();
+        assert_eq!(
+            err,
+            format!(
+                "file too large: {} bytes (limit: {MAX_FILE_BYTES}); use the shell tool (head, tail, sed -n) to read part of it",
+                MAX_FILE_BYTES + 1
+            )
+        );
+        assert_eq!(
+            decode_text(&vec![b'a'; MAX_FILE_BYTES]).unwrap().len(),
+            MAX_FILE_BYTES
+        );
     }
 
     #[tokio::test]
