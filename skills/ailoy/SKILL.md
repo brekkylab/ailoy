@@ -21,7 +21,7 @@ The sandbox is [virtx](https://github.com/brekkylab/virtx)'s: Ailoy takes a `San
 
 ## 2. Name the model, and decide how it runs
 
-A model is `<org>/<name>`: the maker's own name for it, the official API id for Claude, GPT and Gemini (`anthropic/claude-haiku-5-5`, `openai/gpt-5.6-luna`, `google/gemini-3.1-pro`) the Hugging Face repo id for open-weight models (`deepseek-ai/DeepSeek-V3.2`), and the API id for a model with no repo (`LGAI-EXAONE/k-exaone_v2.5`). The name stays the same whichever **backend** runs it; the org's backend decides that.
+A model is `<org>/<name>`: the maker's own name for it, the official API id for Claude, GPT and Gemini (`anthropic/claude-haiku-5-5`, `openai/gpt-6-luna`, `google/gemini-3.1-pro`) the Hugging Face repo id for open-weight models (`deepseek-ai/DeepSeek-V3.2`), and the API id for a model with no repo (`LGAI-EXAONE/k-exaone_v2.5`). The name stays the same whichever **backend** runs it; the org's backend decides that.
 
 | Backend | Runs the model through | Needs |
 |---|---|---|
