@@ -182,7 +182,7 @@ impl GeminiCliModel {
         let tools_json = workdir.join("tools.json");
         std::fs::write(&tools_json, serde_json::to_string(&plan.tools)?)?;
 
-        let mut command = Command::new(&self.program);
+        let mut command = Command::new(super::cli_program(&self.program)?);
         // Gemini runs in `project`, so would read a relative value from there.
         if let Some(home) = &gemini_home {
             command.env("GEMINI_CLI_HOME", home);
@@ -846,11 +846,19 @@ mod tests {
     /// The command of a call with a `GEMINI_CLI_HOME` of `gemini_home`, and
     /// the call's project directory.
     fn command_with_home(gemini_home: Option<OsString>) -> (Command, tempfile::TempDir) {
+        command_of(GeminiCliModel::new(), gemini_home)
+    }
+
+    /// The command `model` builds for a call, and the call's project directory.
+    fn command_of(
+        model: GeminiCliModel,
+        gemini_home: Option<OsString>,
+    ) -> (Command, tempfile::TempDir) {
         let messages = [Message::new(Role::User).with_contents([Part::text("hi")])];
         let plan = Plan::new(&messages, &[]).unwrap();
         let project = tempfile::tempdir().unwrap();
         let workdir = tempfile::tempdir().unwrap();
-        let command = GeminiCliModel::new()
+        let command = model
             .command(
                 &plan,
                 &LangModelOptions::default(),
@@ -869,6 +877,22 @@ mod tests {
             .get_envs()
             .find(|(name, _)| *name == "GEMINI_CLI_HOME")
             .map(|(_, value)| value)
+    }
+
+    /// The CLI runs in the call's project directory, so a program path is made absolute from
+    /// the host's; a bare name is left to the PATH.
+    #[test]
+    fn a_program_path_is_resolved_from_the_host_s_directory() {
+        let program = |model: GeminiCliModel| {
+            let (command, _project) = command_of(model, None);
+            command.as_std().get_program().to_owned()
+        };
+        let path = std::path::Path::new("bin").join("gemini");
+        assert_eq!(
+            program(GeminiCliModel::new().with_program(path.to_string_lossy())),
+            std::env::current_dir().unwrap().join(&path)
+        );
+        assert_eq!(program(GeminiCliModel::new()), "gemini");
     }
 
     #[test]

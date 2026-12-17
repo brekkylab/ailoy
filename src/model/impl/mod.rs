@@ -26,6 +26,18 @@ pub use openai_compatible::*;
 pub use openrouter_api::*;
 pub use qwen_api::*;
 
+/// The program a CLI backend starts, for a command that runs in a directory of its own. A path
+/// names the program from the host's working directory, so it is made absolute; a bare name is
+/// left to the PATH.
+fn cli_program(program: &str) -> std::io::Result<std::path::PathBuf> {
+    let path = std::path::Path::new(program);
+    if path.components().count() > 1 {
+        std::path::absolute(path)
+    } else {
+        Ok(path.to_owned())
+    }
+}
+
 /// Cuts the next complete SSE event out of `buf` and returns its joined `data:` lines;
 /// `None` until a blank line ends one. Comments (keep-alives) and events without data come
 /// back empty.
@@ -48,7 +60,28 @@ fn next_event(buf: &mut Vec<u8>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::next_event;
+    use super::{cli_program, next_event};
+
+    #[test]
+    fn a_cli_program_path_is_resolved_from_the_host_s_directory() {
+        let cwd = std::env::current_dir().unwrap();
+        let path = std::path::Path::new("bin").join("claude");
+        assert_eq!(
+            cli_program(path.to_str().unwrap()).unwrap(),
+            cwd.join(&path)
+        );
+        let dot = std::path::Path::new(".").join("claude");
+        assert_eq!(
+            cli_program(dot.to_str().unwrap()).unwrap(),
+            cwd.join("claude")
+        );
+        let absolute = cwd.join("abs").join("claude");
+        assert_eq!(cli_program(absolute.to_str().unwrap()).unwrap(), absolute);
+        assert_eq!(
+            cli_program("claude").unwrap(),
+            std::path::Path::new("claude")
+        );
+    }
 
     #[test]
     fn next_event_splits_crlf_event_followed_by_lf_event() {

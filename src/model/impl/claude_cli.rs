@@ -157,15 +157,7 @@ impl ClaudeCliModel {
             Some(file.into_temp_path())
         };
 
-        // A path names the program from the host's working directory, which the CLI does not
-        // run in; a bare name is looked up on the PATH.
-        let program = std::path::Path::new(&self.program);
-        let program = if program.components().count() > 1 {
-            std::path::absolute(program)?
-        } else {
-            program.to_owned()
-        };
-        let mut command = Command::new(program);
+        let mut command = Command::new(super::cli_program(&self.program)?);
         command.args([
             "-p",
             "--input-format",
