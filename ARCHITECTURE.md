@@ -131,7 +131,7 @@ The sandbox tools an agent gets depend on the org of its model.
 
 | Tool | Arguments | Description |
 |---|---|---|
-| `computer` | `args` | Controls GUI programs on a screen: moves the pointer, clicks, drags, scrolls, types, presses keys and takes screenshots, which are returned as images. |
+| `display` | `args` | Controls GUI programs on a screen: moves the pointer, clicks, drags, scrolls, types, presses keys and takes screenshots, which are returned as images. |
 
 | Skill | Description |
 |---|---|
