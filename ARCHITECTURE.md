@@ -119,11 +119,15 @@ The sandbox tools an agent gets depend on the org of its model.
 
 #### Browser
 
+Turning on this toolset adds `browser` to the sandbox's abins.
+
 | Skill | Description |
 |---|---|
 | `browser` | Describes the commands of `/abin/browser`, which opens pages, reads them, clicks, types and takes screenshots. |
 
 #### Computer-use
+
+Turning on this toolset adds `display` to the sandbox's abins.
 
 | Skill | Description |
 |---|---|
