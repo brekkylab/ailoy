@@ -47,7 +47,7 @@ impl std::fmt::Debug for OpenRouterApiModel {
 }
 
 impl OpenRouterApiModel {
-    /// Runs `model`, an OpenRouter model id (e.g. `"anthropic/claude-sonnet-4.5"`), with
+    /// Runs `model`, an OpenRouter model id (e.g. `"anthropic/claude-sonnet-5.5"`), with
     /// `api_key`.
     pub fn new(model: impl Into<String>, api_key: impl Into<String>) -> Self {
         Self {
@@ -470,6 +470,7 @@ fn content_part(part: &Part) -> anyhow::Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::datatype::Bytes;
 
     #[test]
     fn parse_chunk_ignores_null_error() {
@@ -558,5 +559,90 @@ mod tests {
             .with_signatured_thinking("", r#"[{"type":"reasoning.encrypted","data":"x"}]"#);
         let out: serde_json::Value = chat_messages(&[msg]).unwrap().into();
         assert_eq!(out[0]["reasoning_details"][0]["data"], "x");
+    }
+
+    fn json(value: Value) -> serde_json::Value {
+        value.into()
+    }
+
+    #[test]
+    fn chat_messages_writes_each_role_of_a_tool_loop() {
+        let messages = [
+            Message::new(Role::System)
+                .with_contents([Part::text("be brief"), Part::text("answer in English")]),
+            Message::new(Role::User).with_contents([
+                Part::text("What is in this picture?"),
+                Part::image_url("https://example.com/sky.png".into()).unwrap(),
+            ]),
+            Message::new(Role::Assistant)
+                .with_contents([Part::text("Let me check the weather.")])
+                .with_tool_calls([Part::function(
+                    "call_1",
+                    "get_weather",
+                    to_value!({"city": "Seoul"}),
+                )]),
+            Message::new(Role::Tool)
+                .with_id("call_1")
+                .with_contents([Part::value("sunny"), Part::value(to_value!({"temp_c": 21}))]),
+        ];
+        assert_eq!(
+            json(chat_messages(&messages).unwrap()),
+            serde_json::json!([
+                {"role": "system", "content": "be brief\n\nanswer in English"},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "What is in this picture?"},
+                    {"type": "image_url", "image_url": {"url": "https://example.com/sky.png"}}
+                ]},
+                {"role": "assistant", "content": "Let me check the weather.", "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": "{\"city\":\"Seoul\"}"}
+                }]},
+                {"role": "tool", "tool_call_id": "call_1", "content": [
+                    {"type": "text", "text": "sunny"},
+                    {"type": "text", "text": "{\"temp_c\":21}"}
+                ]}
+            ])
+        );
+    }
+
+    #[test]
+    fn an_assistant_turn_without_calls_has_no_tool_calls_key() {
+        let messages = [Message::new(Role::Assistant).with_contents([Part::text("hello")])];
+        assert_eq!(
+            json(chat_messages(&messages).unwrap()),
+            serde_json::json!([{"role": "assistant", "content": "hello"}])
+        );
+    }
+
+    #[test]
+    fn content_part_sends_an_embedded_image_as_a_data_url() {
+        let part = Part::image_embedded("image/png", Bytes::from(vec![1, 2, 3])).unwrap();
+        assert_eq!(
+            json(content_part(&part).unwrap()),
+            serde_json::json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AQID"}})
+        );
+    }
+
+    #[test]
+    fn chat_messages_fails_on_a_tool_message_without_an_id() {
+        let messages = [Message::new(Role::Tool).with_contents([Part::text("sunny")])];
+        assert_eq!(
+            chat_messages(&messages).unwrap_err().to_string(),
+            "a tool message has no id to match its call"
+        );
+    }
+
+    #[test]
+    fn chat_messages_fails_on_a_function_part_in_a_user_message() {
+        let messages = [Message::new(Role::User).with_contents([Part::function(
+            "call_1",
+            "get_weather",
+            to_value!({"city": "Seoul"}),
+        )])];
+        assert_eq!(
+            chat_messages(&messages).unwrap_err().to_string(),
+            "a function call cannot be message content"
+        );
     }
 }
