@@ -326,4 +326,71 @@ mod tests {
             .unwrap();
         assert_eq!(phase, "validation");
     }
+
+    #[tokio::test]
+    async fn test_edit_missing_parameter_validation_errors() {
+        let sandbox = test_sandbox().await;
+        crate::console::write(&sandbox, PATH, "abc").await.unwrap();
+        for args in [
+            to_value!({ "old_string": "a", "new_string": "b" }),
+            to_value!({ "path": PATH, "new_string": "b" }),
+            to_value!({ "path": PATH, "old_string": "a" }),
+        ] {
+            let msg = call(&sandbox, args).await;
+            let result = msg.contents[0].as_value().unwrap();
+            assert_eq!(
+                result.pointer("/phase").and_then(|v| v.as_str()),
+                Some("validation")
+            );
+            let error = result.pointer("/error").and_then(|v| v.as_str()).unwrap();
+            assert!(error.contains("missing required parameter"), "{error}");
+        }
+        assert_eq!(
+            crate::console::read(&sandbox, PATH).await.unwrap(),
+            b"abc"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_edit_non_utf8_file_validation_error() {
+        let sandbox = test_sandbox().await;
+        let bytes = vec![0xff, 0xfe, 0xfd];
+        crate::console::write(&sandbox, PATH, &bytes).await.unwrap();
+        let msg = call(
+            &sandbox,
+            to_value!({
+                "path": PATH,
+                "old_string": "a",
+                "new_string": "b",
+            }),
+        )
+        .await;
+        let result = msg.contents[0].as_value().unwrap();
+        assert_eq!(
+            result.pointer("/phase").and_then(|v| v.as_str()),
+            Some("validation")
+        );
+        let error = result.pointer("/error").and_then(|v| v.as_str()).unwrap();
+        assert!(error.contains("not valid UTF-8"), "{error}");
+        assert_eq!(crate::console::read(&sandbox, PATH).await.unwrap(), bytes);
+    }
+
+    #[tokio::test]
+    async fn test_edit_missing_file_io_error() {
+        let sandbox = test_sandbox().await;
+        let msg = call(
+            &sandbox,
+            to_value!({
+                "path": "/tmp/missing",
+                "old_string": "a",
+                "new_string": "b",
+            }),
+        )
+        .await;
+        let result = msg.contents[0].as_value().unwrap();
+        assert_eq!(
+            result.pointer("/phase").and_then(|v| v.as_str()),
+            Some("io")
+        );
+    }
 }
