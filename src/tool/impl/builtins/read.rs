@@ -36,7 +36,7 @@ pub(super) async fn load_text(
 
 /// `bytes` as text, or why they cannot be read as text. The size limit applies
 /// to the whole file, whatever range the call asks for, so the error points at
-/// `shell`, which every default tool set has beside `read` and `read_file`.
+/// `shell`, which every default tool set has beside `read` or `read_file`.
 fn decode_text(bytes: &[u8]) -> Result<String, String> {
     check_text(bytes)?;
 
@@ -177,6 +177,38 @@ mod tests {
             decode_text(&vec![b'a'; MAX_FILE_BYTES]).unwrap().len(),
             MAX_FILE_BYTES
         );
+    }
+
+    #[tokio::test]
+    async fn test_a_ranged_read_over_the_limit_points_at_shell() {
+        let sandbox = test_sandbox().await;
+        crate::console::write(&sandbox, PATH, "x\n".repeat(MAX_FILE_BYTES / 2 + 1))
+            .await
+            .unwrap();
+        let read = call(
+            &sandbox,
+            to_value!({ "path": PATH, "offset": 1, "limit": 1 }),
+        )
+        .await;
+        let read_file = super::super::get_read_file_tool_func()
+            .call(
+                to_value!({ "file_path": PATH, "start_line": 1, "end_line": 1 }),
+                "1",
+                &sandbox,
+            )
+            .next()
+            .await
+            .unwrap()
+            .message;
+        for msg in [read, read_file] {
+            let err = msg.contents[0]
+                .as_value()
+                .unwrap()
+                .pointer("/error")
+                .and_then(|v| v.as_str())
+                .unwrap();
+            assert!(err.contains("use the shell tool"), "got: {err}");
+        }
     }
 
     #[tokio::test]
