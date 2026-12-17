@@ -89,7 +89,7 @@ That is the backend's job. The two are separate because the same model can be ru
 
 ## Tools
 
-An agent gets the tools listed in `tools` of its spec. Sandbox tools are added when it has a sandbox, browser tools are added when that sandbox has the built-in `browser` program, and computer-use tools are added when it has the built-in `display` program.
+An agent gets the tools listed in `tools` of its spec. Sandbox tools are added when it has a sandbox.
 
 ### Toolsets
 
@@ -119,23 +119,15 @@ The sandbox tools an agent gets depend on the org of its model.
 
 #### Browser
 
-| Tool | Arguments | Description |
-|---|---|---|
-| `browser` | `args` | Controls a web browser: opens pages, reads them, clicks, types and takes screenshots. |
-
 | Skill | Description |
 |---|---|
-| `browser` | Describes the commands `args` can hold. Comes with the `browser` program and is listed in the system message |
+| `browser` | Describes the commands of `/abin/browser`, which opens pages, reads them, clicks, types and takes screenshots. Comes with the program and is listed in the system message |
 
 #### Computer-use
 
-| Tool | Arguments | Description |
-|---|---|---|
-| `display` | `args` | Controls GUI programs on a screen: moves the pointer, clicks, drags, scrolls, types, presses keys and takes screenshots, which are returned as images. |
-
 | Skill | Description |
 |---|---|
-| `display` | Describes the commands `args` can hold. Comes with the `display` program and is listed in the system message |
+| `display` | Describes the commands of `/abin/display`, which runs GUI programs on a screen in memory and takes screenshots. Comes with the program and is listed in the system message |
 
 #### Web
 
