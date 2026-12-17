@@ -47,7 +47,7 @@ impl std::fmt::Debug for OpenRouterApiModel {
 }
 
 impl OpenRouterApiModel {
-    /// Runs `model`, an OpenRouter model id (e.g. `"anthropic/claude-sonnet-4.5"`), with
+    /// Runs `model`, an OpenRouter model id (e.g. `"anthropic/claude-sonnet-5.5"`), with
     /// `api_key`.
     pub fn new(model: impl Into<String>, api_key: impl Into<String>) -> Self {
         Self {
