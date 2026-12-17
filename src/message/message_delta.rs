@@ -96,6 +96,45 @@ impl MessageDelta {
     }
 }
 
+impl MessageDelta {
+    /// Materialize into a [`Message`]. When `drop_invalid_tool_calls`, a tool call whose
+    /// streamed arguments never formed valid JSON is dropped instead of erroring — used when
+    /// the turn was cut short (a safety refusal, or a token/context limit), where an unfinished
+    /// tool call is expected rather than a real anomaly.
+    fn finish_inner(self, drop_invalid_tool_calls: bool) -> Result<Message, DeltaError> {
+        let Self {
+            role,
+            mut contents,
+            id,
+            thinking,
+            mut tool_calls,
+            signature,
+        } = self;
+
+        let role = role.ok_or(DeltaError::MissingRole)?;
+        let mut contents_new = Vec::with_capacity(contents.len());
+        for v in contents.drain(..) {
+            contents_new.push(v.finish()?);
+        }
+        let mut tool_calls_new = Vec::with_capacity(tool_calls.len());
+        for v in tool_calls.drain(..) {
+            match v.finish() {
+                Ok(call) => tool_calls_new.push(call),
+                Err(DeltaError::InvalidToolCallJson) if drop_invalid_tool_calls => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(Message {
+            role,
+            contents: contents_new,
+            id,
+            thinking,
+            tool_calls: Some(tool_calls_new),
+            signature,
+        })
+    }
+}
+
 impl Delta for MessageDelta {
     type Item = Message;
     type Err = DeltaError;
@@ -214,38 +253,7 @@ impl Delta for MessageDelta {
     }
 
     fn finish(self) -> Result<Self::Item, Self::Err> {
-        let Self {
-            role,
-            mut contents,
-            id,
-            thinking,
-            mut tool_calls,
-            signature,
-        } = self;
-
-        let role = role.ok_or(DeltaError::MissingRole)?;
-        let contents = {
-            let mut contents_new = Vec::with_capacity(contents.len());
-            for v in contents.drain(..) {
-                contents_new.push(v.finish()?);
-            }
-            contents_new
-        };
-        let tool_calls = {
-            let mut tool_calls_new = Vec::with_capacity(tool_calls.len());
-            for v in tool_calls.drain(..) {
-                tool_calls_new.push(v.finish()?);
-            }
-            Some(tool_calls_new)
-        };
-        Ok(Message {
-            role,
-            contents,
-            id,
-            thinking,
-            tool_calls,
-            signature,
-        })
+        self.finish_inner(false)
     }
 }
 
@@ -353,7 +361,19 @@ impl Delta for MessageDeltaOutput {
     }
 
     fn finish(self) -> anyhow::Result<Self::Item> {
-        let message = self.delta.finish()?;
+        // A turn cut short — a safety refusal, or a token/context limit — can leave a tool call
+        // whose streamed arguments never formed valid JSON. Drop it rather than failing the whole
+        // turn on the half-written arguments, so the finish reason reaches the caller.
+        let cut_short = matches!(
+            self.finish_reason,
+            Some(FinishReason::Refusal { .. }) | Some(FinishReason::Length {})
+        );
+        // A normal finish (Stop/ToolCall) whose tool arguments still don't parse is a genuine
+        // anomaly, not a cut-off — name the finish reason so it's clear which case this was.
+        let message = self
+            .delta
+            .finish_inner(cut_short)
+            .map_err(|e| anyhow::anyhow!("{e} (finish_reason={:?})", self.finish_reason))?;
         let mut finish_reason = self
             .finish_reason
             .ok_or_else(|| anyhow::anyhow!("finish_reason not specified"))?;
@@ -535,5 +555,60 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].finish_reason, FinishReason::Stop {});
         assert_eq!(messages[0].message.contents[0].as_text(), Some("partial"));
+    }
+
+    /// An assistant turn whose single tool call's streamed arguments never closed, ended with
+    /// the given finish reason.
+    fn unfinished_tool_call(finish: FinishReason) -> MessageDeltaOutput {
+        MessageDeltaOutput {
+            delta: MessageDelta::new()
+                .with_role(Role::Assistant)
+                .with_tool_calls([PartDelta::Function {
+                    id: Some("toolu_1".into()),
+                    function: PartDeltaFunction::WithStringArgs {
+                        name: "get_weather".into(),
+                        // Never closed — as when a refusal cuts generation off mid-arguments.
+                        arguments: "{\"city\": \"Seo".into(),
+                    },
+                }]),
+            finish_reason: Some(finish),
+            ..MessageDeltaOutput::new()
+        }
+    }
+
+    /// A turn cut short by a safety refusal can leave a tool call whose arguments never formed
+    /// valid JSON. `finish` drops the call and reports the refusal, rather than failing the turn.
+    #[test]
+    fn test_a_refusal_drops_an_unfinished_tool_call() {
+        let out = unfinished_tool_call(FinishReason::Refusal {
+            reason: "reason: refusal".into(),
+        })
+        .finish()
+        .expect("a refused, unfinished tool call must not error");
+        assert!(matches!(out.finish_reason, FinishReason::Refusal { .. }));
+        assert!(out.message.tool_calls.is_none_or(|c| c.is_empty()));
+    }
+
+    /// A token/context limit cutting the arguments off is treated the same way.
+    #[test]
+    fn test_a_length_limit_drops_an_unfinished_tool_call() {
+        let out = unfinished_tool_call(FinishReason::Length {})
+            .finish()
+            .expect("a cut-off, unfinished tool call must not error");
+        assert!(matches!(out.finish_reason, FinishReason::Length {}));
+        assert!(out.message.tool_calls.is_none_or(|c| c.is_empty()));
+    }
+
+    /// A turn that ended normally (a completed tool call) yet whose arguments do not parse is a
+    /// real anomaly, and still errors so corruption is not hidden.
+    #[test]
+    fn test_a_normal_finish_still_errors_on_invalid_tool_call() {
+        let err = unfinished_tool_call(FinishReason::ToolCall {})
+            .finish()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("invalid tool-call JSON"), "{err}");
+        // The finish reason is named so the anomaly reads as a normal finish, not a cut-off.
+        assert!(err.contains("ToolCall"), "{err}");
     }
 }
