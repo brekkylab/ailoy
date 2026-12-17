@@ -416,7 +416,7 @@ In Python and Node.js, the factory itself must return the model directly, not an
 | Error | Cause and fix |
 | --- | --- |
 | `failed to start the claude CLI` (or `codex`, `gemini`), on the first turn | The CLI isn't installed, or isn't on the `PATH` of your program. Install it ([Option A: log in to a CLI](/docs/guides/installation/#option-a-log-in-to-a-cli-no-api-key)), or switch the org to `api`. |
-| The CLI's own error on the first turn, such as Claude Code's "Not logged in" | Log in: `claude auth login`, `codex login`, or run `gemini` and sign in. Codex is read from its `auth.json` (in `$CODEX_HOME`, `~/.codex` by default), so a login kept in the system keyring (`cli_auth_credentials_store`) isn't found. A key in the environment doesn't count as a login for Claude Code or Codex: to run on the key, switch the org to `api`. |
+| The CLI's own error on the first turn, such as Claude Code's "Not logged in" | Log in: `claude auth login`, `codex login`, or run `gemini` and sign in (needs a Gemini Code Assist license; without one, switch `google` to `api`). Codex is read from its `auth.json` (in `$CODEX_HOME`, `~/.codex` by default), so a login kept in the system keyring (`cli_auth_credentials_store`) isn't found. A key in the environment doesn't count as a login for Claude Code or Codex: to run on the key, switch the org to `api`. |
 | `ANTHROPIC_API_KEY is not set` (or another `…_API_KEY`), at `build()` | Set the variable before building the agent; a blank one counts as unset. [Backends](#backends) lists each org's variable. |
 | `'<org>' has no CLI`, or `'<org>' has no API of its own` | Only `anthropic`, `openai` and `google` have a CLI, and `api` knows only the orgs in [Name a model](#name-a-model). Use `bedrock`, `openrouter` or `self-hosted` for any other. |
 | `no provider set for lang model org '<org>'` | The org has no default backend. Set one with `set_lang_model_provider` first. |
@@ -425,3 +425,8 @@ In Python and Node.js, the factory itself must return the model directly, not an
 | `SELF_HOSTED_BASE_URL is not set` | Set it, or give the server per org with `set_lang_model_provider` ([A server of your own](#use-your-own-model-server)). |
 | `chat completions request failed with status 404: …` | The `base_url` is missing its `/v1`. Ailoy adds `/chat/completions` to the URL as given. |
 | A connection error naming `<base_url>/chat/completions` on the first turn | The server isn't running, or the host or port is wrong. `build()` still succeeds and only logs `listing the models at <base_url>/models failed`. |
+
+## Next steps
+
+- [Define an agent](/docs/guides/agents/): everything else you can give an agent.
+- [Model providers at a glance](https://ailoy.co/features/models/): every backend on one page, with the code for each.

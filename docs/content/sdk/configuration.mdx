@@ -24,7 +24,7 @@ Used by the `api` backend. Set only the ones for the providers you use. See [Mod
 | `DASHSCOPE_API_KEY` | `Qwen` | Alibaba (Qwen) |
 | `EXAONE_API_KEY` | `LGAI-EXAONE` | LG AI Research (EXAONE) |
 
-Claude, GPT and Gemini don't need a key by default: they use the `cli` backend and your CLI login. Switch them to the API with [`set_lang_model_provider`](/docs/sdk/models/#set_lang_model_provider).
+Claude, GPT and Gemini don't need a key by default: they use the `cli` backend and your CLI login. Gemini CLI's Google sign-in needs a Gemini Code Assist license. Switch them to the API with [`set_lang_model_provider`](/docs/sdk/models/#set_lang_model_provider).
 
 ## Other backends
 
@@ -49,7 +49,7 @@ Ailoy reads both variables to find files. Codex runs with its own private home, 
 
 ## Sandbox server
 
-These are read by virtx when it starts the sandbox server. See virtx's [environment variables](https://virtx.sh/docs/reference/api/#environment-variables).
+These are read by virtx when it starts the sandbox server. See virtx's [environment variables](https://virtx.sh/docs/sdk/environment-variables/).
 
 | Variable | Description |
 | --- | --- |

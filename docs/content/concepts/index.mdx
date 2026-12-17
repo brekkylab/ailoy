@@ -37,14 +37,14 @@ Every message is returned to your code as it completes, and stays in the history
 
 ## The sandbox
 
-The sandbox is a Linux microVM created by [virtx](https://virtx.sh/docs/), an open-source runtime built alongside Ailoy. Your code creates the sandbox with the virtx package and passes it to the agent. The agent then gets a shell and file tools that run inside it, so it can install software, write and run code, and keep files without touching your machine.
+The sandbox is a Linux microVM created by [virtx](https://virtx.sh/docs/), an open-source runtime built alongside Ailoy ([Ailoy and virtx](/docs/concepts/ailoy-and-virtx/) says what each one does). Your code creates the sandbox with the virtx package and passes it to the agent. The agent then gets a shell and file tools that run inside it, so it can install software, write and run code, and keep files without touching your machine.
 
 Files in a sandbox come from two places:
 
 - **The image.** Every sandbox created from an image starts with its files and packages. Put packages that every run needs in the image.
 - **Volumes.** A volume is storage on the virtx server that you mount into the sandbox as a folder. Use volumes for inputs, skills and results. A volume outlasts the sandbox, and your code can read and write it while the agent works.
 
-Anything else the agent writes, such as a package it installs, lasts until the sandbox is removed. A sandbox can also use the host's GPU through Vulkan ([Using GPUs](https://virtx.sh/docs/guides/using-gpus/)).
+Anything else the agent writes, such as a package it installs, lasts until the sandbox is removed. A sandbox can also use the host's GPU through Vulkan ([Using GPUs](https://virtx.sh/docs/tutorials/using-gpus/)).
 
 The sandbox belongs to your code, not to the agent. The agent never starts, stops or removes it. Your code creates it, can read and write its files at any time, and removes it when it's done. A sandbox can outlive the agent, so another agent can continue the work.
 
@@ -71,3 +71,4 @@ Ailoy splits an agent into two parts:
 
 - [Messages](/docs/guides/message-format/): the format of every message an agent sends and receives.
 - [Define an agent](/docs/guides/agents/): every option on `AgentBuilder`.
+- [AI agent architecture](https://ailoy.co/blog/ai-agent-architecture/): the five parts of an agent and what goes wrong when one is in the wrong place, on the Ailoy blog.
