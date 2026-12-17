@@ -589,6 +589,30 @@ mod tests {
         assert!(out.message.tool_calls.is_none_or(|c| c.is_empty()));
     }
 
+    /// Only the unfinished call is dropped: a call before it whose arguments closed is kept,
+    /// and the turn still finishes as the refusal, not as a tool call.
+    #[test]
+    fn test_a_refusal_keeps_a_finished_tool_call_before_the_unfinished_one() {
+        let mut cut = unfinished_tool_call(FinishReason::Refusal {
+            reason: "reason: refusal".into(),
+        });
+        cut.delta.tool_calls.insert(
+            0,
+            PartDelta::Function {
+                id: Some("toolu_0".into()),
+                function: PartDeltaFunction::WithStringArgs {
+                    name: "get_weather".into(),
+                    arguments: "{\"city\": \"Busan\"}".into(),
+                },
+            },
+        );
+        let out = cut.finish().unwrap();
+        assert!(matches!(out.finish_reason, FinishReason::Refusal { .. }));
+        let calls = out.message.tool_calls.unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].as_function().unwrap().0, "toolu_0");
+    }
+
     /// A token/context limit cutting the arguments off is treated the same way.
     #[test]
     fn test_a_length_limit_drops_an_unfinished_tool_call() {

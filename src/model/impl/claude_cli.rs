@@ -358,10 +358,11 @@ impl InferLangModel for ClaudeCliModel {
                                     structured_json = input;
                                 } else if let Some(name) = name.strip_prefix(TOOL_PREFIX) {
                                     // Emit the arguments as the CLI streamed them, unparsed (like
-                                    // the Anthropic API backend). A call cut short before its JSON
-                                    // closed — a safety refusal, or a length limit — is then dropped
-                                    // at the aggregation layer for that finish reason, instead of
-                                    // failing the turn on the half-written arguments.
+                                    // the Anthropic API backend), so a call cut short before its
+                                    // JSON closed, by a safety refusal or a length limit, does not
+                                    // fail the turn here. Such a call is never emitted: only a
+                                    // message that ends at `tool_use` emits its calls, in the
+                                    // `message_delta` arm below.
                                     let arguments =
                                         if input.trim().is_empty() { "{}".to_owned() } else { input };
                                     calls.push(PartDelta::Function {
