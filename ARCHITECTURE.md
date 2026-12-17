@@ -57,8 +57,11 @@ Ailoy uses a canonical message format that accommodates every model. It follows 
 {"role": "user", "contents": [{"type": "text", "text": "..."}, {"type": "image", "image": {"type": "url", "url": "https://..."}}]}
 {"role": "assistant", "contents": [{"type": "text", "text": "..."}], "thinking": "...", "signature": "...", "tool_calls": [{"type": "function", "id": "call_1", "function": {"name": "shell", "arguments": {"cmd": "ls"}}}]}
 {"role": "tool", "id": "call_1", "contents": [{"type": "value", "value": {"stdout": "...", "exit_code": 0}}]}
+{"role": "agent", "id": "researcher", "contents": [{"type": "value", "value": {"status": "completed", "result": "..."}}]}
 {"role": "assistant", "contents": [{"type": "text", "text": "..."}]}
 ```
+
+An `agent` message is from a subagent, whose name is its `id`. See [Subagents](#subagents).
 
 The format is built from the following types.
 
@@ -89,7 +92,7 @@ That is the backend's job. The two are separate because the same model can be ru
 
 ## Tools
 
-An agent gets the tools listed in `tools` of its spec. Sandbox tools are added when it has a sandbox.
+An agent gets the tools listed in `tools` of its spec. Sandbox tools are added when it has a sandbox, and subagent tools when its spec has `subagents` or it is a subagent itself.
 
 ### Toolsets
 
@@ -142,7 +145,25 @@ Turning on this toolset adds `display` to the sandbox's abins.
 
 #### Subagent
 
-(TODO)
+The parent and its subagents get different tools.
+
+An agent whose spec has `subagents` gets the parent's:
+
+| Tool | Arguments | Description |
+|---|---|---|
+| `spawn_agent` | `agent`, `name`, `message` | Starts a subagent on `message` and returns without waiting for it. `agent` is one of the spec's `subagents`, and `name` is what the caller will call it by |
+| `send_message` | `to`, `message` | Puts a message in a subagent's mailbox, which wakes it if it is idle |
+| `interrupt_agent` | `name` | Stops a subagent's current turn. It keeps its conversation and can be sent another message |
+
+There is no tool for waiting. A result arrives on its own, and the description of `spawn_agent` tells the model so.
+
+A subagent gets one:
+
+| Tool | Arguments | Description |
+|---|---|---|
+| `send_message` | `message` | Puts a message in the parent's mailbox while the subagent goes on working. It is for what the parent has to know before the subagent is done, since the final answer is sent without it |
+
+How subagents run is described in [Subagents](#subagents).
 
 #### User input
 
@@ -152,11 +173,11 @@ Turning on this toolset adds `display` to the sandbox's abins.
 
 ### State Machine
 
-An agent runs as a simple state machine with three states: idle, model inference and tool calling.
+An agent runs as a simple state machine with four states: idle, model inference, tool calling and waiting for subagents.
 ```mermaid
 flowchart LR
   subgraph mb[Mailbox]
-    queued[/"user messages"/]
+    queued[/"user and agent messages"/]
   end
   subgraph loop[Agent loop]
     idle([Idle])
@@ -164,15 +185,20 @@ flowchart LR
     infer[Model inference]
     called{Tool calls?}
     tool[Tool calling]
+    running{Subagents running?}
+    wait[Waiting for subagents]
     idle -- mailbox has messages --> fetch
     fetch --> infer
     infer --> called
     called -- yes --> tool
-    called -- no --> idle
+    called -- no --> running
+    running -- no --> idle
+    running -- yes --> wait
+    wait -- mailbox has messages --> fetch
     tool --> fetch
   end
   subgraph conv[Conversation]
-    um[/"user message"/]
+    um[/"user or agent message"/]
     am[/"assistant message"/]
     tm[/"tool message"/]
   end
@@ -182,6 +208,38 @@ flowchart LR
   tool -.-> tm
 ```
 
-When a message arrives in the mailbox of an idle agent, the agent moves to model inference. If the model calls tools, the agent moves to tool calling and stays there until every result is in, then returns to model inference. Otherwise, it outputs the message and goes back to idle.
+When a message arrives in the mailbox of an idle agent, the agent moves to model inference. If the model calls tools, the agent moves to tool calling and stays there until every result is in, then returns to model inference. Otherwise, it outputs the message and goes back to idle, unless it has subagents running.
+
+With subagents running, the agent waits for its mailbox instead, and returns to model inference when a message arrives. The turn stays open, because a client reads a turn as one stream and a result that came after its end would have no way to reach the client. A turn can therefore hold several messages that call no tools, and it ends where the stream ends.
 
 A tool may also run outside the server. The agent is still in tool calling, and the result arrives in its mailbox as a tool message.
+
+### Subagents
+
+A subagent is an ordinary session of another agent in the same project, with the session that spawned it as its parent. The two talk only through messages.
+
+```mermaid
+sequenceDiagram
+  participant P as Parent
+  participant S as Subagent
+  P->>S: spawn_agent(agent, name, message)
+  Note over P: Goes on, or waits for its mailbox
+  S->>P: agent message with its final answer
+  P->>S: send_message(to, message)
+  S->>P: send_message(message)
+  S->>P: agent message with its final answer
+```
+
+A spec lists the names of the agents it may spawn in `subagents`. Each agent's own spec has a `description`, which `spawn_agent` shows to the model so that it can choose among them.
+
+A subagent runs exactly as its own spec says, so an agent behaves the same whoever starts it.
+
+- Context: it starts with its own instruction and the message it is given, not the parent's conversation.
+- Sandbox: it gets a sandbox of its own if its spec has one, and none otherwise. It never works in the parent's.
+- Model: it is made through the project's provider, like any other agent's. If its key comes from the client, it is the key sent with the parent's turn.
+
+The parent gets the final answer and what the subagent chooses to send before it, and nothing else, which keeps the subagent's work out of its context. Subagents cannot message each other, so that the parent knows of everything they agree on.
+
+Models are trained on the subagents of their own CLI, so each is given a subagent's message in the format it knows: GPT as in Codex, and the others as in Claude Code. The conversation itself keeps one canonical `agent` message, so it does not depend on the model.
+
+A subagent cannot spawn its own, even if its spec has `subagents`, so that agents listing each other cannot spawn without end.
