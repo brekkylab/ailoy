@@ -4,7 +4,7 @@ use futures::future::{BoxFuture, FutureExt as _};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
-use crate::{
+use ailoy_core::{
     agent::{AgentPutArgs, AgentState},
     tool::MCPServerPutArgs,
 };

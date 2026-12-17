@@ -19,7 +19,7 @@ mod router;
 mod serve;
 pub mod tool;
 
-pub use ailoy_core::{datatype, message, to_value, tool_func};
+pub use ailoy_core::{datatype, message, to_value};
 pub use mcp::mcp_router;
 pub use router::{admin_router, router};
 pub use serve::{AppAuthenticator, Jwt, Server, Tls};

@@ -22,4 +22,5 @@ homepage = "https://ailoy.co"
 
 [workspace.dependencies]
 # The client. Its library is `ailoy`'s `embedded` feature, or the one a binding opens.
+virtx-core = { version = "0.3.0", default-features = false }
 virtx = { version = "0.3.0", default-features = false }
