@@ -7,7 +7,8 @@ pub fn get_write_tool_desc() -> ToolDesc {
     ToolDescBuilder::new("write")
         .description(concat!(
             "Writes a text file to the local filesystem. ",
-            "This tool will overwrite the existing file if there is one at the provided path."
+            "This tool will overwrite the existing file if there is one at the provided path. ",
+            "Parent directories are created if they do not exist."
         ))
         .parameters(crate::to_value!({
             "type": "object",
@@ -70,6 +71,17 @@ mod tests {
     async fn call(sandbox: &Sandbox, args: Value) -> Message {
         let f = get_write_tool_func();
         f.call(args, "1", sandbox).next().await.unwrap().message
+    }
+
+    #[test]
+    fn test_write_description_says_it_creates_parent_directories() {
+        let desc = get_write_tool_desc();
+        assert!(
+            desc.description
+                .as_deref()
+                .is_some_and(|d| d.contains("Parent directories are created")),
+            "{desc:?}"
+        );
     }
 
     #[tokio::test]
