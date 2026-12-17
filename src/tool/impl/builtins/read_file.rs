@@ -67,8 +67,9 @@ pub fn get_read_file_tool_desc() -> ToolDesc {
         .description(concat!(
             "Reads and returns the content of a specified file. ",
             "To maintain context efficiency, you MUST use 'start_line' and 'end_line' for targeted, surgical reads of specific sections. ",
-            "For your safety, the tool will automatically truncate output exceeding 2000 lines, 2000 characters per line, or 10MB in size; ",
+            "For your safety, the tool will automatically truncate output exceeding 2000 lines or 2000 characters per line; ",
             "however, triggering these limits is considered token-inefficient. ",
+            "A file over 10MB returns an error instead of its content, whatever range you ask for. ",
             "Always retrieve only the minimum content necessary for your next step. ",
             "Handles text files; use `imgread` for images.",
         ))
