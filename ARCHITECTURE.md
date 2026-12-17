@@ -121,13 +121,13 @@ The sandbox tools an agent gets depend on the org of its model.
 
 | Skill | Description |
 |---|---|
-| `browser` | Describes the commands of `/abin/browser`, which opens pages, reads them, clicks, types and takes screenshots. Comes with the program and is listed in the system message |
+| `browser` | Describes the commands of `/abin/browser`, which opens pages, reads them, clicks, types and takes screenshots. |
 
 #### Computer-use
 
 | Skill | Description |
 |---|---|
-| `display` | Describes the commands of `/abin/display`, which runs GUI programs on a screen in memory and takes screenshots. Comes with the program and is listed in the system message |
+| `display` | Describes the commands of `/abin/display`, which runs GUI programs on a screen in memory and takes screenshots. |
 
 #### Web
 
