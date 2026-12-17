@@ -146,7 +146,7 @@ impl GeminiCliModel {
         }
     }
 
-    /// Model name for `--model` (e.g. `"gemini-2.5-flash"`); unset keeps the CLI default.
+    /// Model name for `--model` (e.g. `"gemini-3.5-flash"`); unset keeps the CLI default.
     pub fn with_model(mut self, model: impl Into<String>) -> Self {
         self.model = Some(model.into());
         self
