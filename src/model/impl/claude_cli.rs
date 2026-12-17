@@ -209,11 +209,23 @@ impl ClaudeCliModel {
             // Dropping a stream mid-reply ends the process with it.
             .kill_on_drop(true);
 
+        // Run in a throwaway empty directory, not wherever the host process happens to sit. The
+        // CLI has no file tools here (`--tools ""`) and persists no session, so its working
+        // directory does nothing but seed the model's environment context — and a real project
+        // there (its path, its git status) would bleed into the model as a competing identity,
+        // e.g. "a coding assistant for <that project>", undercutting the system prompt.
+        let cwd = tempfile::Builder::new()
+            .prefix("ailoy-claude-cwd-")
+            .tempdir()
+            .context("failed to create a working directory for the claude CLI")?;
+        command.current_dir(cwd.path());
+
         Ok(Invocation {
             command,
             prompt,
             tools: tools.to_vec(),
             _system_file: system_file,
+            _cwd: cwd,
         })
     }
 }
@@ -451,6 +463,9 @@ struct Invocation {
     /// The file holding the system prompt, removed when dropped; kept for as long as the
     /// process runs.
     _system_file: Option<tempfile::TempPath>,
+    /// The CLI's empty working directory, removed when dropped; kept for as long as the process
+    /// runs so the model never sees the host's own directory.
+    _cwd: tempfile::TempDir,
 }
 
 impl Invocation {
@@ -905,6 +920,44 @@ mod tests {
         model
             .infer(&messages, tools, &LangModelOptions::default())
             .await
+    }
+
+    /// The CLI runs in a fresh empty directory of ours, never the host process's own working
+    /// directory — so a project sitting there can't bleed into the model's environment context.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_cli_runs_in_its_own_empty_directory_not_the_host_s() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("claude");
+        let pwd_file = dir.path().join("pwd");
+        // Record where it was started, then drain stdin as the real CLI does.
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\npwd > '{}'\nexec cat > /dev/null\n",
+                pwd_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let model = ClaudeCliModel::new().with_program(program.to_string_lossy());
+        let messages = [Message::new(Role::User).with_contents([Part::text("Weather?")])];
+        // No reply is emitted, so infer errors — all we assert is where the CLI ran.
+        let _ = model
+            .infer(&messages, &[], &LangModelOptions::default())
+            .await;
+
+        let ran_in = std::fs::read_to_string(&pwd_file).expect("the CLI should have started");
+        let ran_in = ran_in.trim();
+        assert!(ran_in.contains("ailoy-claude-cwd-"), "ran in {ran_in}");
+        assert_ne!(
+            std::path::Path::new(ran_in),
+            std::env::current_dir().unwrap(),
+            "ran in the host's own working directory"
+        );
     }
 
     fn event(event: serde_json::Value) -> serde_json::Value {
