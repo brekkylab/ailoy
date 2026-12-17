@@ -103,7 +103,7 @@ jobs:
     timeout-minutes: 60
     defaults:
       run:
-        working-directory: bindings/python
+        working-directory: ailoy-py
     steps:
       - uses: actions/checkout@v7
 
@@ -146,7 +146,7 @@ jobs:
     timeout-minutes: 60
     defaults:
       run:
-        working-directory: bindings/node
+        working-directory: ailoy-node
     steps:
       - uses: actions/checkout@v7
 
@@ -180,7 +180,7 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: bindings/node/package-lock.json
+          cache-dependency-path: ailoy-node/package-lock.json
 
       - run: npm ci
       - run: npm run build:debug
