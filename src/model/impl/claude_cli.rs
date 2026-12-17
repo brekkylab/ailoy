@@ -71,7 +71,8 @@ const NON_LOGIN_ENV: [&str; 6] = [
 ///   turns back from the prompt cache yet: its own cache breakpoint comes
 ///   after the transcript, so each call writes the history to the cache again.
 /// - The CLI adds context of its own to the request: the signed-in user's
-///   email, the working directory and the date reach the model.
+///   email, the working directory and the date reach the model. The working
+///   directory is an empty one made for the call, not the host process's.
 /// - A structured reply the CLI rejects is asked for again in the same run. The reply's
 ///   usage is that of the run's last request, whose input is what the next call carries
 ///   forward; the input and output of the requests that made the rejected attempts are not
@@ -156,7 +157,15 @@ impl ClaudeCliModel {
             Some(file.into_temp_path())
         };
 
-        let mut command = Command::new(&self.program);
+        // A path names the program from the host's working directory, which the CLI does not
+        // run in; a bare name is looked up on the PATH.
+        let program = std::path::Path::new(&self.program);
+        let program = if program.components().count() > 1 {
+            std::path::absolute(program)?
+        } else {
+            program.to_owned()
+        };
+        let mut command = Command::new(program);
         command.args([
             "-p",
             "--input-format",
@@ -209,11 +218,9 @@ impl ClaudeCliModel {
             // Dropping a stream mid-reply ends the process with it.
             .kill_on_drop(true);
 
-        // Run in a throwaway empty directory, not wherever the host process happens to sit. The
-        // CLI has no file tools here (`--tools ""`) and persists no session, so its working
-        // directory does nothing but seed the model's environment context — and a real project
-        // there (its path, its git status) would bleed into the model as a competing identity,
-        // e.g. "a coding assistant for <that project>", undercutting the system prompt.
+        // Run in an empty directory of our own, not the host's: Claude Code tells the model its
+        // working directory and whether it is a git repository, and a project there becomes a
+        // competing identity ("a coding assistant for <that project>") against the system prompt.
         let cwd = tempfile::Builder::new()
             .prefix("ailoy-claude-cwd-")
             .tempdir()
@@ -945,7 +952,8 @@ mod tests {
 
         let model = ClaudeCliModel::new().with_program(program.to_string_lossy());
         let messages = [Message::new(Role::User).with_contents([Part::text("Weather?")])];
-        // No reply is emitted, so infer errors — all we assert is where the CLI ran.
+        // No reply is emitted, so infer errors — all we assert is where the CLI ran, and that
+        // the directory is gone once the call returns.
         let _ = model
             .infer(&messages, &[], &LangModelOptions::default())
             .await;
@@ -958,6 +966,29 @@ mod tests {
             std::env::current_dir().unwrap(),
             "ran in the host's own working directory"
         );
+        assert!(
+            !std::path::Path::new(ran_in).exists(),
+            "{ran_in} was left behind"
+        );
+    }
+
+    /// A program path is made absolute from the host's working directory, which the CLI does
+    /// not run in; a bare name is left to the PATH.
+    #[test]
+    fn a_program_path_is_resolved_from_the_host_s_directory() {
+        let messages = [Message::new(Role::User).with_contents([Part::text("Weather?")])];
+        let program = |model: ClaudeCliModel| {
+            let invocation = model
+                .invocation(&messages, &[], &LangModelOptions::default())
+                .unwrap();
+            invocation.command.as_std().get_program().to_owned()
+        };
+        let path = std::path::Path::new("bin").join("claude");
+        assert_eq!(
+            program(ClaudeCliModel::new().with_program(path.to_string_lossy())),
+            std::env::current_dir().unwrap().join(&path)
+        );
+        assert_eq!(program(ClaudeCliModel::new()), "claude");
     }
 
     fn event(event: serde_json::Value) -> serde_json::Value {
