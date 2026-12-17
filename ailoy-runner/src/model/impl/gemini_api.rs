@@ -112,7 +112,7 @@ impl GeminiApiModel {
         let mut config = Value::object_empty();
         let config_obj = config.as_object_mut().unwrap();
         // Unset keeps the model's default.
-        if let Some(effort) = options.thinking_effort {
+        if let Some(effort) = &options.thinking_effort {
             // Gemini 2.x takes a token budget, later models a level. Thoughts come back
             // only when asked for.
             let thinking = if self.model.starts_with("gemini-2") {
@@ -120,14 +120,12 @@ impl GeminiApiModel {
                     ThinkingEffort::Low => 2048,
                     ThinkingEffort::Medium => 8192,
                     ThinkingEffort::High => 24576,
+                    // An effort this version does not know is taken as `Medium`.
+                    _ => 8192,
                 };
                 to_value!({"thinkingBudget": budget, "includeThoughts": true})
             } else {
-                let level = match effort {
-                    ThinkingEffort::Low => "low",
-                    ThinkingEffort::Medium => "medium",
-                    ThinkingEffort::High => "high",
-                };
+                let level = effort.as_ref();
                 to_value!({"thinkingLevel": level, "includeThoughts": true})
             };
             config_obj.insert("thinkingConfig".into(), thinking);

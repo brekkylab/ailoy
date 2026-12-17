@@ -278,7 +278,7 @@ async fn set_member(
 ) -> Result<Json<ProjectMemberListOutputItem>, Refused> {
     let args: ProjectMemberSetArgs = Refused::args(&body)?;
     projects
-        .set_member(&caller, &name, &user, Some(args.role))
+        .set_member(&caller, &name, &user, Some(args.role.clone()))
         .await?;
     Ok(Json(ProjectMemberListOutputItem {
         user,
@@ -499,7 +499,7 @@ pub(crate) mod tests {
         AppClient, Client,
         agent::{AgentSpec, SandboxSpec},
         message::{FinishReason, MessageDeltaOutput, MessageOutput, Part, Role, into_messages},
-        model::{LangModelOptions, ModelKeyProvider},
+        model::{LangModelOptions, ModelKeyProvider, ThinkingEffort},
         tool::ToolDescBuilder,
     };
     use futures::{future::BoxFuture, stream::BoxStream};
@@ -620,6 +620,22 @@ pub(crate) mod tests {
         assert_eq!(error.status(), Some(422));
         assert_eq!(error.code(), Some("unknown_model"));
         assert!(error.to_string().contains("nobody"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn test_an_agent_of_an_effort_not_known_is_refused() {
+        let client = client();
+        let spec =
+            AgentSpec::new("anthropic").thinking_effort(ThinkingEffort::Other("ultra".into()));
+        let error = client
+            .put_agent("a", &AgentPutArgs::new(spec))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.status(), Some(400));
+        assert_eq!(error.code(), Some("invalid_args"));
+        assert!(error.to_string().contains("ultra"), "{error}");
+        assert!(client.list_agent().await.unwrap().is_empty());
     }
 
     #[tokio::test]
