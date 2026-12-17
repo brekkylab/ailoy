@@ -162,9 +162,9 @@ def test_a_server_of_your_own_runs_the_self_hosted_backend():
     assert ailoy.get_lang_model_provider("x") is None
 
 
-def test_thinking_effort_is_checked():
-    with pytest.raises(ValueError):
-        Agent.from_spec({"model": MODEL, "model_options": {"thinking_effort": "extreme"}})
+async def test_thinking_effort_is_checked():
+    with pytest.raises(AiloyError, match="extreme"):
+        await Agent.from_spec({"model": MODEL, "model_options": {"thinking_effort": "extreme"}})
 
 
 async def test_an_unserved_model_is_an_error():
