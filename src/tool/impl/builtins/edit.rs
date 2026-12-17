@@ -259,25 +259,51 @@ mod tests {
     #[tokio::test]
     async fn test_edit_empty_old_string_rejected() {
         let sandbox = test_sandbox().await;
-        crate::console::write(&sandbox, PATH, "abc").await.unwrap();
+        // An empty `old_string` matches four times in "abc" and once in an empty file.
+        for (content, replace_all) in [("abc", true), ("abc", false), ("", false)] {
+            crate::console::write(&sandbox, PATH, content)
+                .await
+                .unwrap();
+            let msg = call(
+                &sandbox,
+                to_value!({
+                    "path": PATH,
+                    "old_string": "",
+                    "new_string": "X",
+                    "replace_all": replace_all,
+                }),
+            )
+            .await;
+            let result = msg.contents[0].as_value().unwrap();
+            let case = format!("{content:?}, replace_all {replace_all}");
+            assert_eq!(
+                result.pointer("/phase").and_then(|v| v.as_str()),
+                Some("validation"),
+                "{case}"
+            );
+            let error = result.pointer("/error").and_then(|v| v.as_str()).unwrap();
+            assert!(error.contains("use write"), "{case}: {error}");
+            assert_eq!(
+                crate::console::read(&sandbox, PATH).await.unwrap(),
+                content.as_bytes(),
+                "{case}"
+            );
+        }
+        // The check comes before the read, so a file that does not exist yet gets the
+        // same answer.
         let msg = call(
             &sandbox,
-            to_value!({
-                "path": PATH,
-                "old_string": "",
-                "new_string": "X",
-                "replace_all": true,
-            }),
+            to_value!({ "path": "/tmp/missing", "old_string": "", "new_string": "X" }),
         )
         .await;
-        let phase = msg.contents[0]
-            .as_value()
-            .unwrap()
-            .pointer("/phase")
-            .and_then(|v| v.as_str())
-            .unwrap();
-        assert_eq!(phase, "validation");
-        assert_eq!(crate::console::read(&sandbox, PATH).await.unwrap(), b"abc");
+        assert_eq!(
+            msg.contents[0]
+                .as_value()
+                .unwrap()
+                .pointer("/phase")
+                .and_then(|v| v.as_str()),
+            Some("validation")
+        );
     }
 
     #[tokio::test]
