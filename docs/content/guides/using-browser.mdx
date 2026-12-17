@@ -89,7 +89,7 @@ main()
 ```rust
 use ailoy::{
     Agent,
-    agent::{AgentSpec, SandboxSpec, default_provider},
+    agent::{AgentSpec, SandboxSpec, set_virtx},
     message::{Message, Part, Role},
 };
 use futures::StreamExt as _;
@@ -98,7 +98,7 @@ use virtx::{Client, Recipe};
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let client = Client::spawn_virtx([] as [&str; 0]).await?;
-    default_provider().write().unwrap().virtx = Some(client.clone());
+    set_virtx(client.clone());
 
     let sandbox = SandboxSpec::new(Recipe::new("python:3.12-slim-trixie"))
         .network(true)

@@ -177,11 +177,11 @@ async def test_an_unregistered_tool_is_an_error():
         await Agent.from_spec({"model": MODEL, "tools": ["missing"]})
 
 
-async def test_a_removed_tool_provider_no_longer_builds():
+async def test_a_removed_tool_no_longer_builds():
     name = tool("fleeting", lambda: None)
     await Agent.from_spec({"model": MODEL, "tools": [name]})
-    assert ailoy.remove_tool_provider(name)
-    assert not ailoy.remove_tool_provider(name)
+    assert ailoy.remove_tool(name)
+    assert not ailoy.remove_tool(name)
     with pytest.raises(AiloyError):
         await Agent.from_spec({"model": MODEL, "tools": [name]})
 
