@@ -32,7 +32,7 @@ An agent with a sandbox gets a shell and tools to read and edit files in it. You
 | `shell` | Runs a command, with an optional timeout in seconds. |
 | `read` | Reads up to 2,000 numbered lines of a text file, or `limit` lines starting at line `offset`. |
 | `read_file` | Reads up to 2,000 lines of a text file, or the lines from `start_line` to `end_line`. |
-| `write` | Writes a text file, replacing any file already at that path. |
+| `write` | Writes a text file, replacing any file already at that path and creating missing parent directories. |
 | `edit` | Replaces an exact string that occurs once in a text file, or every occurrence with `replace_all`. |
 | `apply_patch` | Adds, deletes, updates and moves files using a patch in Codex's format. |
 | `imgread` | Reads a PNG, JPEG, GIF or WebP image up to 5 MB and shows it to the model. |
