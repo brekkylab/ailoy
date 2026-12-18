@@ -111,3 +111,31 @@ fn push_line(into: &mut String, line: &str) {
     into.push_str(line);
     into.push('\n');
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A command whose `exec` is given up is killed in the sandbox.
+    #[tokio::test]
+    async fn test_a_command_given_up_is_killed() {
+        let sandbox = crate::test_sandbox().await;
+        let nap = exec(&sandbox, ["sleep", "321"], None);
+        let gave_up = tokio::time::timeout(std::time::Duration::from_secs(2), nap).await;
+        assert!(gave_up.is_err());
+
+        // `[p]` keeps the search from finding itself.
+        let search = "cat /proc/[0-9]*/cmdline 2>/dev/null | tr '\\0' ' ' | grep -c 'slee[p] 321'";
+        let mut left = String::new();
+        for _ in 0..20 {
+            left = (exec(&sandbox, ["sh", "-c", search], None).await)
+                .unwrap()
+                .stdout;
+            if left.trim() == "0" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        assert_eq!(left.trim(), "0");
+    }
+}
