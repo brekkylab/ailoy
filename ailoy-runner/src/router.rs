@@ -621,7 +621,7 @@ pub(crate) mod tests {
         agent::{AgentSpec, SandboxSpec, SessionEvent},
         message::{FinishReason, MessageDeltaOutput, MessageOutput, Part, Role, into_messages},
         model::{LangModelOptions, ModelKeyProvider, ThinkingEffort},
-        swarm::{MemberSpec, MessageTag, SwarmState},
+        swarm::{MemberSpec, MessageTag, SwarmEvent, SwarmState},
         tool::ToolDescBuilder,
     };
     use futures::{future::BoxFuture, stream::BoxStream};
@@ -1922,6 +1922,47 @@ pub(crate) mod tests {
         assert_eq!(said[4], ("a".to_owned(), "back".to_owned()));
         let idle = idle_swarm(&client, &swarm.id).await;
         assert_eq!(idle.members[0].error, None);
+    }
+
+    /// One subscribed to a swarm is told of the turns of each member, with whose each is.
+    #[tokio::test]
+    async fn test_one_subscribed_to_a_swarm_is_told_of_its_members_turns() {
+        let (client, swarm) = parrot_swarm("parrot/relay").await;
+        let client = Arc::new(client);
+        let told = tokio::spawn({
+            let (client, id) = (client.clone(), swarm.id.clone());
+            async move {
+                let events = client.subscribe_swarm(&id).take(10).map(|event| {
+                    let event = event.unwrap();
+                    let SwarmEvent::Member { member, event } = &event else {
+                        panic!("{event:?}");
+                    };
+                    (member.clone(), event.name().unwrap_or("output"))
+                });
+                let waited =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), events.collect());
+                waited.await.unwrap()
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let args = MessengerPostArgs {
+            text: "@a say:+b say:hello".to_owned(),
+            tags: Vec::new(),
+        };
+        client.post_swarm_message(&swarm.id, &args).await.unwrap();
+
+        // Each posts with one call, then answers: a turn of five events.
+        let told: Vec<(String, &str)> = told.await.unwrap();
+        let turn = ["turn_started", "output", "output", "output", "turn_ended"];
+        for member in ["a", "b"] {
+            let of: Vec<_> = (told.iter().filter(|(from, _)| from == member))
+                .map(|(_, event)| *event)
+                .collect();
+            assert_eq!(of, turn, "{member}: {told:?}");
+        }
+
+        let missing = client.subscribe_swarm("none").collect::<Vec<_>>().await;
+        assert_eq!(missing[0].as_ref().err().unwrap().status(), Some(404));
     }
 
     /// A cancelled swarm has no member running, and none starts until the next input.
