@@ -159,11 +159,10 @@ impl Agent {
         }
     }
 
-    /// Commit the model's `output` to the history, noting its input size for
-    /// [`manage_context`](Self::manage_context).
-    /// Adds the model's reply to the history and returns whether it did. A reply with nothing
-    /// in it (a refusal, or a cut-off inside its only tool call) is left out, since some APIs
-    /// reject an empty assistant message on the next call.
+    /// Commit the model's `output` to the history and return whether it was added, noting its
+    /// input size for [`manage_context`](Self::manage_context) either way. A reply with nothing
+    /// in it (a refusal, or a cut-off inside its only tool call) is left out, so no backend is
+    /// asked to send an empty assistant message on the next call.
     fn commit(&mut self, output: &MessageOutput) -> bool {
         if let Some(usage) = &output.usage {
             self.state.last_input_tokens = Some(usage.input_tokens);
@@ -171,7 +170,8 @@ impl Agent {
         let message = &output.message;
         let empty = message.contents.is_empty()
             && message.tool_calls.as_ref().is_none_or(Vec::is_empty)
-            && message.thinking.as_ref().is_none_or(String::is_empty);
+            && message.thinking.as_ref().is_none_or(String::is_empty)
+            && message.signature.is_none();
         if !empty {
             self.state.history.push(message.clone());
         }
@@ -181,9 +181,10 @@ impl Agent {
     /// Run one turn, yielding each model message and tool result as it completes.
     ///
     /// If the model fails before its first message of the turn, or that message has nothing
-    /// in it, `query` is taken back out of the history, so the agent can be run again. What the model's API refuses in a tool
-    /// result goes back to the model as an error saying so, once per batch. A reply the
-    /// model's output limit cut short is yielded and then ends the turn with an error.
+    /// in it, `query` is taken back out of the history, so the agent can be run again. What
+    /// the model's API refuses in a tool result goes back to the model as an error saying so,
+    /// once per batch. A reply the model's output limit cut short is yielded and then ends the
+    /// turn with an error.
     pub fn run(
         &mut self,
         query: impl Into<Message>,
@@ -1090,6 +1091,41 @@ mod tests {
             roles(agent.history()),
             [Role::System, Role::User, Role::Assistant, Role::Tool]
         );
+    }
+
+    /// A reply that holds only thinking is kept, whether the thinking text came back or only
+    /// its signature did.
+    #[tokio::test]
+    async fn test_a_reply_with_only_thinking_is_kept() {
+        let refusal = FinishReason::Refusal {
+            reason: "refusal".into(),
+        };
+        let replies = [
+            (
+                "test-agent-thinking-only",
+                Message::new(Role::Assistant).with_thinking("hmm"),
+            ),
+            (
+                "test-agent-signed-thinking-only",
+                Message::new(Role::Assistant).with_signatured_thinking("", "sig"),
+            ),
+        ];
+        for (name, message) in replies {
+            let output = MessageOutput {
+                message,
+                finish_reason: refusal.clone(),
+                usage: None,
+            };
+            let (_, spec) = scripted(name, [Ok(output)]);
+            let mut agent = Agent::try_new(spec).await.unwrap();
+            let outputs: Vec<_> = agent.run(user("hi")).collect().await;
+            assert!(outputs.iter().all(Result::is_ok), "{name}");
+            assert_eq!(
+                roles(agent.history()),
+                [Role::System, Role::User, Role::Assistant],
+                "{name}"
+            );
+        }
     }
 
     #[tokio::test]
