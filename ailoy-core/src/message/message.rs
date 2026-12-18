@@ -338,4 +338,31 @@ mod tests {
         let json = serde_json::json!({ "text": "hello" });
         assert!(serde_json::from_value::<Part>(json).is_err());
     }
+
+    /// A turn runs from after the answer that ended the one before to its own answer, whatever
+    /// user messages come in between.
+    #[test]
+    fn test_a_turn_begins_after_the_answer_before_it() {
+        let user = || Message::new(Role::User).with_contents([Part::text("u")]);
+        let answer = || Message::new(Role::Assistant).with_contents([Part::text("a")]);
+        let call = || {
+            Message::new(Role::Assistant).with_tool_calls([Part::function(
+                "c",
+                "f",
+                crate::datatype::Value::null(),
+            )])
+        };
+        let result = || Message::new(Role::Tool).with_id("c");
+        assert_eq!(turn_start(&[]), 0);
+        assert_eq!(turn_start(&[user()]), 0);
+        assert_eq!(turn_start(&[user(), answer()]), 0);
+        assert_eq!(turn_start(&[user(), answer(), user()]), 2);
+        // A user message in the middle of a turn, and after one cut short.
+        let turn = [user(), answer(), user(), call(), result(), user(), call()];
+        assert_eq!(turn_start(&turn), 2);
+        assert_eq!(
+            turn_start(&[turn.to_vec(), vec![result(), answer()]].concat()),
+            2
+        );
+    }
 }
