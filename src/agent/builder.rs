@@ -1,10 +1,12 @@
+use std::sync::Arc;
+
 use crate::{
-    agent::{Agent, AgentSpec, AgentState, ContextManager, Memory},
+    agent::{Agent, AgentSpec, AgentState, ContextManager, Memory, ToolHook},
     browser::{Browser, BrowserSession},
     datatype::Value,
     message::Message,
     model::ThinkingEffort,
-    tool::{ToolDesc, WebSearchEngineKind},
+    tool::{ToolDesc, ToolFunc, WebSearchEngineKind},
 };
 
 /// Fluent builder over [`AgentSpec`] for [`Agent`].
@@ -38,6 +40,10 @@ pub struct AgentBuilder {
     context_manager: Option<ContextManager>,
 
     browser: Option<Browser>,
+
+    hook: Option<Arc<dyn ToolHook>>,
+
+    bound_tools: Vec<(ToolDesc, ToolFunc)>,
 }
 
 impl AgentBuilder {
@@ -50,7 +56,24 @@ impl AgentBuilder {
             sandbox: None,
             context_manager: None,
             browser: None,
+            hook: None,
+            bound_tools: Vec::new(),
         }
+    }
+
+    /// Put every tool call to `hook` before it runs, and its result through it after. See
+    /// [`ToolHook`].
+    pub fn tool_hook(mut self, hook: Arc<dyn ToolHook>) -> Self {
+        self.hook = Some(hook);
+        self
+    }
+
+    /// Give this agent alone the tool `desc`, run as `func`, in place of anything the tool
+    /// registry has under its name. See [`AgentState::with_tool`].
+    pub fn bound_tool(mut self, desc: ToolDesc, func: ToolFunc) -> Self {
+        self.bound_tools.retain(|(d, _)| d.name != desc.name);
+        self.bound_tools.push((desc, func));
+        self
     }
 
     /// Set the system instruction stored on the spec.
@@ -149,9 +172,17 @@ impl AgentBuilder {
             sandbox,
             context_manager,
             browser,
+            hook,
+            bound_tools,
         } = self;
 
         let mut state = AgentState::new().with_history(history);
+        if let Some(hook) = hook {
+            state = state.with_tool_hook(hook);
+        }
+        for (desc, func) in bound_tools {
+            state = state.with_tool(desc, func);
+        }
         if let Some(sandbox) = sandbox {
             state = state.with_sandbox(sandbox);
         }
