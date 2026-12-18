@@ -92,6 +92,16 @@ impl Messenger {
         self
     }
 
+    /// Begin with `messages`, as written before, and each member as far as `read` says it
+    /// read: none of them is told as written again, nor notifies anyone.
+    pub fn restored(self, messages: Vec<SwarmMessage>, read: BTreeMap<String, u64>) -> Self {
+        *self.inner.lock().unwrap() = Inner {
+            messages,
+            read: read.into_iter().collect(),
+        };
+        self
+    }
+
     /// The index of the last message each member has read, by its name.
     pub fn positions(&self) -> BTreeMap<String, u64> {
         let inner = self.inner.lock().unwrap();

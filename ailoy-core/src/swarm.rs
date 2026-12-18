@@ -72,6 +72,10 @@ pub struct SwarmRecord {
     /// The index of the last message each member has read, by its name.
     #[serde(default)]
     pub read: BTreeMap<String, u64>,
+
+    /// Whether it was cancelled, and no member has been told of anything since.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
 }
 
 /// A member of a swarm, as the server answers it.

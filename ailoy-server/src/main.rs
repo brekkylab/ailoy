@@ -312,6 +312,10 @@ async fn main() -> anyhow::Result<()> {
         models: config.models,
     };
     let projects = Projects::new(membership, maker);
+    // The swarms each project keeps go on from here, with no request to wait for.
+    if let Err(e) = projects.reach_all().await {
+        eprintln!("reaching the projects: {e:#}");
+    }
 
     let tls = (config.tls).map(|tls| Tls::new(tls.cert, tls.key));
     let (listen, admin_listen) = (config.listen, config.admin_listen);
