@@ -1731,7 +1731,12 @@ pub(crate) mod tests {
 
     /// A swarm of the agent `p` of [`parrots`], running `model`: the members `a`, `b` and `r`.
     async fn parrot_swarm(model: &str) -> (Client, SwarmInfo) {
-        let client = Client::embed(admin_router(one(parrots(AgentSpec::new(model), None))));
+        parrot_swarm_of(&parrots(AgentSpec::new(model), None)).await
+    }
+
+    /// [`parrot_swarm`], of the project `project`.
+    async fn parrot_swarm_of(project: &Project) -> (Client, SwarmInfo) {
+        let client = Client::embed(admin_router(one(project.clone())));
         let member = |name: &str| MemberSpec::new(name, "p");
         let members = vec![member("a"), member("b"), member("r")];
         let args = SwarmCreateArgs {
@@ -1893,6 +1898,116 @@ pub(crate) mod tests {
                 .is_none()
         );
         assert!(project.store().list_swarms().await.unwrap().is_empty());
+    }
+
+    /// A project of [`parrots`] running `model` over what `before` keeps, as the next process
+    /// reaches it, its swarms going on; and the session of the member `name` of `swarm`.
+    async fn restarted(before: &Project, model: &str) -> (Project, Client) {
+        let after = parrots(AgentSpec::new(model), None).with_store(before.store().clone());
+        after.restore_swarms().await;
+        let client = Client::embed(admin_router(one(after.clone())));
+        (after, client)
+    }
+
+    /// The texts of the history of the session `id` of the agent `p`.
+    async fn said_in(client: &Client, id: &str) -> Vec<String> {
+        let history = client.get_session("p", id).await.unwrap().history;
+        let text = |message: &Message| Some(message.contents.first()?.as_text()?.to_owned());
+        history.iter().filter_map(text).collect()
+    }
+
+    /// A swarm goes on in the next process from what was kept: its messages are as they were, a
+    /// member whose queue holds something begins its turn, and a new message takes the next
+    /// index.
+    #[tokio::test]
+    async fn test_a_swarm_goes_on_in_the_next_process() {
+        let before = parrots(AgentSpec::new("parrot/relay"), None);
+        let (client, swarm) = parrot_swarm_of(&before).await;
+        let args = MessengerPostArgs {
+            text: "@a say:hello".to_owned(),
+            tags: Vec::new(),
+        };
+        client.post_swarm_message(&swarm.id, &args).await.unwrap();
+        swarm_messages(&client, &swarm.id, 3).await;
+        idle_swarm(&client, &swarm.id).await;
+        let read = MessengerReadArgs::default();
+        let said = client.read_swarm_messages(&swarm.id, &read).await.unwrap();
+
+        // What another member was told of as the process stopped.
+        let session = swarm.members[1].session.clone();
+        let told = Message::new(Role::User).with_contents([Part::text("say:still here")]);
+        let queued = before.store().enqueue_message("p", &session, &told);
+        assert!(queued.await.unwrap());
+        drop(client);
+
+        let (_after, client) = restarted(&before, "parrot/relay").await;
+        let again = client.get_swarm(&swarm.id).await.unwrap();
+        assert_eq!(again.members.len(), 3);
+        let kept = client.read_swarm_messages(&swarm.id, &read).await.unwrap();
+        assert_eq!(kept.messages[..3], said.messages[..]);
+
+        let said = swarm_messages(&client, &swarm.id, 4).await;
+        assert_eq!(said[3], ("b".to_owned(), "still here".to_owned()));
+        idle_swarm(&client, &swarm.id).await;
+        // The member that ended its turn before the process stopped is left as it was.
+        let told = said_in(&client, &swarm.members[0].session).await;
+        assert_eq!(
+            told.iter()
+                .filter(|text| text.contains("[messenger #"))
+                .count(),
+            1
+        );
+    }
+
+    /// A member whose turn was cut short as the process stopped begins it again; no member of
+    /// a swarm that was cancelled begins one; and a swarm is left out once a member's session
+    /// is gone.
+    #[tokio::test]
+    async fn test_a_swarm_restored_wakes_whom_it_should() {
+        let before = parrots(AgentSpec::new("parrot/relay"), None);
+        let (client, swarm) = parrot_swarm_of(&before).await;
+        let session = swarm.members[0].session.clone();
+        let mut cut = before.store().get_session("p", &session).await.unwrap();
+        let cut = cut.as_mut().unwrap();
+        let told = Message::new(Role::User).with_contents([Part::text("say:cut short")]);
+        cut.state.history.push(told);
+        assert!(before.store().update_session("p", cut).await.unwrap());
+        drop(client);
+
+        let (after, client) = restarted(&before, "parrot/relay").await;
+        let said = swarm_messages(&client, &swarm.id, 2).await;
+        assert_eq!(said[1], ("a".to_owned(), "cut short".to_owned()));
+        idle_swarm(&client, &swarm.id).await;
+
+        // Cancelled, with a member's turn left cut short.
+        client.cancel_swarm(&swarm.id).await.unwrap();
+        let mut cut = after.store().get_session("p", &session).await.unwrap();
+        let cut = cut.as_mut().unwrap();
+        let told = Message::new(Role::User).with_contents([Part::text("say:never")]);
+        cut.state.history.push(told);
+        assert!(after.store().update_session("p", cut).await.unwrap());
+        drop(client);
+        let (last, client) = restarted(&after, "parrot/relay").await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let swarm = client.get_swarm(&swarm.id).await.unwrap();
+        assert_eq!(swarm.state, SwarmState::Idle);
+        assert_eq!(swarm_messages(&client, &swarm.id, 2).await.len(), 2);
+
+        // Told of something, it runs again, and is no longer as cancelled.
+        let args = MessengerPostArgs {
+            text: "@b say:back".to_owned(),
+            tags: Vec::new(),
+        };
+        client.post_swarm_message(&swarm.id, &args).await.unwrap();
+        assert_eq!(swarm_messages(&client, &swarm.id, 4).await.len(), 4);
+        let (kept, _) = (last.store().get_swarm(&swarm.id).await.unwrap()).unwrap();
+        assert!(!kept.stopped);
+
+        last.store().remove_session("p", &session).await.unwrap();
+        drop(client);
+        let (_, client) = restarted(&last, "parrot/relay").await;
+        let gone = client.get_swarm(&swarm.id).await.err().unwrap();
+        assert_eq!(gone.status(), Some(404));
     }
 
     /// The swarm `id` once it is idle.
