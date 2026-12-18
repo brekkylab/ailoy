@@ -34,6 +34,11 @@ Each member works in its own sandbox. A file another member needs goes in a volu
 members share, when there is one, and the message says where; otherwise put what matters
 in the message itself.
 
+## While you work
+
+A message that names you may reach you in the middle of your work, after a tool's result.
+Take it into account before you go on.
+
 ## Nothing to do
 
 When there is nothing you can do, end your turn. You are told when a message names you.

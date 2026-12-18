@@ -83,6 +83,8 @@ pub struct AgentRuntime {
 
     /// Told the state each time a turn adds a message to the history.
     on_message: Box<dyn FnMut(&AgentState) + Send + Sync>,
+    /// The messages that come for the session while a turn of it runs.
+    steered: Option<futures::channel::mpsc::UnboundedReceiver<Message>>,
 }
 
 /// What a turn began by adding to the end of the history.
@@ -216,6 +218,7 @@ impl AgentRuntime {
             sandbox,
             spec,
             on_message: Box::new(|_| {}),
+            steered: None,
         })
     }
 
@@ -224,6 +227,24 @@ impl AgentRuntime {
     /// [`state`](Self::state) once it ends.
     pub fn on_message(&mut self, noted: impl FnMut(&AgentState) + Send + Sync + 'static) {
         self.on_message = Box::new(noted);
+    }
+
+    /// Take the messages `steered` gives while a turn runs: each is added to the history where
+    /// the turn next calls the model with every call's result in, and goes out on the turn's
+    /// stream once, as a user's message.
+    pub fn on_steer(&mut self, steered: futures::channel::mpsc::UnboundedReceiver<Message>) {
+        self.steered = Some(steered);
+    }
+
+    /// The messages that came for the session since the turn last took them.
+    fn take_steered(&mut self) -> Vec<Message> {
+        let mut came = Vec::new();
+        if let Some(steered) = &mut self.steered {
+            while let Ok(message) = steered.try_recv() {
+                came.push(message);
+            }
+        }
+        came
     }
 
     /// Add `message`, the model's or a tool's, to the history.
@@ -455,6 +476,13 @@ impl AgentRuntime {
                 let mut results = self.call_tools(calls);
                 while let Some(message) = results.next().await {
                     let message = message?;
+                    self.push(message.clone());
+                    yield tool_output(message).into();
+                }
+                drop(results);
+                // Every call has its result, so what came meanwhile goes to the model with them.
+                for message in self.take_steered() {
+                    let message = fit_images_off_runtime(message).await;
                     self.push(message.clone());
                     yield tool_output(message).into();
                 }
