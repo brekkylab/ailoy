@@ -129,6 +129,33 @@ mod tests {
             .collect()
     }
 
+    /// A user message that came into the middle of a turn begins none, and a turn that was cut
+    /// short and goes on is left whole: nothing in the turn in progress is replaced.
+    #[test]
+    fn test_the_turn_in_progress_is_left_whole() {
+        let policy = TruncationPolicy {
+            max_input_tokens: 10,
+            preserve_recent_turns: 1,
+            max_images: 1,
+            preserve_recent_images: 0,
+        };
+        let turn = |n: usize| [user("u"), call(&format!("c{n}")), shot(&format!("c{n}"))];
+        // A turn that ended, then one a user message came into and that was cut short.
+        let mut history = vec![sys()];
+        history.extend(turn(1));
+        history.push(asst("a1"));
+        history.extend(turn(2));
+        history.extend(turn(3));
+        history.push(user("go on"));
+        let mut state = AgentState::new().with_history(history);
+        state.context_tokens = Some(100);
+
+        truncate_history(&mut state, &policy);
+        assert_eq!(truncated(&state.history), [true, false, false]);
+        assert_eq!(images_in(&state.history), 2);
+        assert_eq!(crate::message::turn_start(&state.history), 5);
+    }
+
     /// The tool results of the turns before the latest `preserve_recent_turns` lose their
     /// contents and keep their ids; no message goes. Turns count from user messages, so a
     /// turn of several assistant messages is one.
@@ -211,11 +238,13 @@ mod tests {
         state
             .history
             .extend((1..=4).map(|n| shot(&format!("c{n}"))));
+        // The turn the images are in has ended, and the next begins.
+        state.history.extend([asst("a1"), user("u2")]);
 
         truncate_history(&mut state, &images(4, 2));
         assert_eq!(images_in(&state.history), 5);
 
-        state.history.push(shot("c5"));
+        state.history.insert(6, shot("c5"));
         truncate_history(&mut state, &images(4, 2));
         assert_eq!(images_in(&state.history), 3);
         assert!(state.history[1].contents[1].is_image());

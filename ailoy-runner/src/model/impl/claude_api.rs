@@ -835,6 +835,24 @@ mod tests {
     }
 
     #[test]
+    fn marshal_messages_sends_the_thinking_before_a_user_message_in_the_middle_of_a_turn() {
+        let call = Part::function("c1", "f", Value::object_empty());
+        let messages = [
+            Message::new(Role::User).with_contents([Part::text("q1")]),
+            Message::new(Role::Assistant)
+                .with_signatured_thinking("a thought", "sig")
+                .with_tool_calls([call]),
+            Message::new(Role::Tool)
+                .with_id("c1")
+                .with_contents([Part::text("r1")]),
+            Message::new(Role::User).with_contents([Part::text("q2")]),
+        ];
+        let sent = json(marshal_messages(&messages));
+        assert_eq!(sent[1]["content"][0]["type"], "thinking");
+        assert_eq!(sent[1]["content"][0]["signature"], "sig");
+    }
+
+    #[test]
     fn marshal_messages_sends_thinking_only_after_the_last_user_message() {
         let messages = [
             Message::new(Role::User).with_contents([Part::text("q1")]),
