@@ -16,6 +16,10 @@ pub enum Refusal {
     NoClientKey(String),
     /// The spec's sandbox mounts a volume named by its user, and the session has none.
     NoUser,
+    /// No swarm is kept under this id.
+    NoSwarm(String),
+    /// The session of this id is a swarm's member, which is reached through its messenger.
+    SwarmMember(String),
 }
 
 impl fmt::Display for Refusal {
@@ -28,6 +32,11 @@ impl fmt::Display for Refusal {
             Refusal::NoClientKey(org) => {
                 write!(f, "the models of '{org}' are not made with a client's key")
             }
+            Refusal::NoSwarm(id) => write!(f, "there is no swarm '{id}'"),
+            Refusal::SwarmMember(id) => write!(
+                f,
+                "the session '{id}' is a swarm's member: write to the swarm's messenger"
+            ),
             Refusal::NoUser => write!(
                 f,
                 "the spec's sandbox mounts a volume of its user, and the session has none"

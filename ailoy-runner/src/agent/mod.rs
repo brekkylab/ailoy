@@ -33,10 +33,10 @@ pub use store::*;
 
 use crate::{
     model::{Backend, LoginOrKey},
-    tool::{Browser, Console, Web},
+    tool::{Browser, Console, SwarmTools, Web},
 };
 
-/// A provider of the console, web and browser tools, running Claude and GPT through their CLI
+/// A provider of the console, web, browser and swarm tools, running Claude and GPT through their CLI
 /// when it is logged in, else their API when its key is set ([`LoginOrKey`]), Gemini through its
 /// CLI and the other orgs through their API, and keeping its agents in memory: what [`default_provider`]
 /// starts as, and what a server of its own starts from.
@@ -45,6 +45,7 @@ pub fn builtin_provider() -> AgentProvider {
     provider.tools.set(Console);
     provider.tools.set(Web::default());
     provider.tools.set(Browser);
+    provider.tools.set(SwarmTools);
     provider.models.set("anthropic", LoginOrKey::new());
     provider.models.set("openai", LoginOrKey::new());
     for (org, backend) in [

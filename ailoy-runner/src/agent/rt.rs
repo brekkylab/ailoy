@@ -23,7 +23,11 @@ use crate::{
     datatype::Value,
     message::{Delta as _, FinishReason, Message, MessageDeltaOutput, MessageOutput, Part, Role},
     model::{InferLangModel, LangModelOptions, RequestRefused},
-    tool::{BROWSER_ABIN, ToolContext, ToolDesc, ToolFunc, browser_tool_names, sandbox_tool_names},
+    swarm::{SwarmMember, system_note},
+    tool::{
+        BROWSER_ABIN, ToolContext, ToolDesc, ToolFunc, browser_tool_names, sandbox_tool_names,
+        swarm_tool_names,
+    },
 };
 
 /// The target of the events a turn reports its metrics by, as OpenTelemetry names them
@@ -103,20 +107,21 @@ impl AgentRuntime {
         state: AgentState,
         sandbox: Option<Sandbox>,
     ) -> anyhow::Result<Self> {
-        Self::try_in(super::default_provider(), spec, state, sandbox, None).await
+        Self::try_in(super::default_provider(), spec, state, sandbox, None, None).await
     }
 
     /// Create an agent with `state`, its model and tools made through `provider`, working in
     /// `sandbox`, whose id `state` then holds, and its model called with `model_key`, a
-    /// caller's, where it is given. The agent neither makes nor removes a sandbox.
+    /// caller's, where it is given; as the member `swarm` of a swarm, where it is one. The
+    /// agent neither makes nor removes a sandbox.
     ///
     /// The model is built from `spec.model` through the `models` of `provider`, and each of
     /// `spec.tools` through its `tools`; a sandbox brings its tools too, and the browser tools
-    /// where it has the `browser` abin. A sandbox has to be given exactly when the spec uses
-    /// one. Unless
+    /// where it has the `browser` abin, and a swarm its members' tools. A sandbox has to be
+    /// given exactly when the spec uses one. Unless
     /// `state.history` already has a [`Role::System`] message, one built from
-    /// `spec.instruction`, [`AgentSpec::skills`], the skills of the sandbox's abins and
-    /// [`AgentSpec::memory`] is put first.
+    /// `spec.instruction`, [`AgentSpec::skills`], the skills of the sandbox's abins, what a
+    /// member is told of its swarm and [`AgentSpec::memory`] is put first.
     ///
     /// Errors if the folders on the way to the memory cannot be made, its file cannot be read,
     /// or `spec.tools` names a `memory` tool beside it.
@@ -128,6 +133,7 @@ impl AgentRuntime {
         mut state: AgentState,
         sandbox: Option<Sandbox>,
         model_key: Option<&str>,
+        swarm: Option<SwarmMember>,
     ) -> anyhow::Result<Self> {
         // Taken out of the lock before it is awaited.
         let model = (provider.read().unwrap())
@@ -155,6 +161,9 @@ impl AgentRuntime {
         if has_browser {
             names.extend(browser_tool_names());
         }
+        if swarm.is_some() {
+            names.extend(swarm_tool_names());
+        }
         // Errors if any tool is missing.
         let mut tools = HashMap::with_capacity(names.len());
         let mut tool_descs = Vec::with_capacity(names.len());
@@ -179,8 +188,9 @@ impl AgentRuntime {
             let org = split_desc(&spec.model).0;
             let skills = render_skills(&spec.skills, sandbox.as_ref(), org).await?;
             let memory = memory.as_ref().map(render_memory).transpose()?;
+            let swarm = swarm.as_ref().map(|member| system_note(&member.name));
             // Last, so what comes before it stays a cacheable prefix across sessions.
-            let text = [spec.instruction.clone(), skills, memory]
+            let text = [spec.instruction.clone(), skills, swarm, memory]
                 .into_iter()
                 .flatten()
                 .collect::<Vec<_>>()
@@ -194,7 +204,10 @@ impl AgentRuntime {
         }
 
         Ok(Self {
-            cx: ToolContext::new(&state.id),
+            cx: match swarm {
+                Some(member) => ToolContext::new(&state.id).in_swarm(member),
+                None => ToolContext::new(&state.id),
+            },
             model,
             options: spec.model_options.clone().unwrap_or_default(),
             tool_descs,

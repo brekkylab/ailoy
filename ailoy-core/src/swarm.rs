@@ -1,7 +1,91 @@
-//! What the members of a swarm share, as data: the messages of its messenger.
+//! A swarm, as data: several agents working on one job, each a member with a session of its
+//! own, and the messages of the messenger they share.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+/// What making a swarm takes: `POST /swarms/`'s body.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+pub struct SwarmCreateArgs {
+    /// Its members, which stay as given. At least one is a reviewer.
+    pub members: Vec<MemberSpec>,
+
+    /// The first message of its messenger, in place of the default guide.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guide: Option<String>,
+}
+
+/// A member of a swarm to make.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct MemberSpec {
+    /// What the member writes and is named by in the swarm, as `@name`: letters, digits, `-`
+    /// and `_`, and neither `all` nor `app`.
+    pub name: String,
+
+    /// The agent it runs as, by the name it is kept under.
+    pub agent: String,
+
+    /// Whether it reviews the work of the others, and takes no task.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reviewer: bool,
+}
+
+impl MemberSpec {
+    /// The member `name`, running as the agent `agent`, no reviewer.
+    pub fn new(name: impl Into<String>, agent: impl Into<String>) -> Self {
+        MemberSpec {
+            name: name.into(),
+            agent: agent.into(),
+            reviewer: false,
+        }
+    }
+
+    pub fn reviewer(mut self) -> Self {
+        self.reviewer = true;
+        self
+    }
+}
+
+/// A swarm, as the server answers it.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SwarmInfo {
+    pub id: String,
+
+    pub members: Vec<MemberInfo>,
+
+    /// `idle` where no member is running.
+    pub state: SwarmState,
+}
+
+/// A member of a swarm, as the server answers it.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct MemberInfo {
+    pub name: String,
+
+    pub agent: String,
+
+    /// The id of its session, of its agent.
+    pub session: String,
+
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reviewer: bool,
+
+    pub state: SwarmState,
+}
+
+/// Whether anything goes on with no further input.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SwarmState {
+    /// A turn runs, or a message waits in a queue.
+    Running,
+    /// Nothing happens until the next input: not that the work is finished.
+    Idle,
+    /// One this version does not know.
+    #[serde(untagged)]
+    Other(String),
+}
 
 /// One message of a swarm's messenger. Whom it is for is in its text, as `@name`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

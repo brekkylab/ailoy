@@ -36,6 +36,11 @@ impl ToolSet for SwarmTools {
     }
 }
 
+/// The tools a member of a swarm gets without its spec naming them.
+pub(crate) fn swarm_tool_names() -> Vec<&'static str> {
+    vec!["messenger_post", "messenger_read"]
+}
+
 /// A tool that does `body` with its arguments as `A`, as the member of a swarm its session is:
 /// an error result where the arguments are not an `A`, or the session is no member.
 fn member_tool<A: DeserializeOwned>(
