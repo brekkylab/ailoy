@@ -264,11 +264,15 @@ mod tests {
             failed,
         ] {
             let member = "coder-1".to_owned();
+            let event = Box::new(event);
             let sent = SwarmEvent::Member { member, event };
             assert_eq!(sent.data()["member"], "coder-1");
             let back = SwarmEvent::of(sent.name(), sent.data()).unwrap();
             assert_eq!((back.name(), back.data()), (sent.name(), sent.data()));
         }
         assert!(SwarmEvent::of(Some("turn_ended"), serde_json::json!({})).is_none());
+        let idle = SwarmEvent::Idle;
+        let back = SwarmEvent::of(idle.name(), idle.data());
+        assert!(matches!(back, Some(SwarmEvent::Idle)));
     }
 }
