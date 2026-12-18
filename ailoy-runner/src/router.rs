@@ -134,7 +134,6 @@ impl From<Error> for Refused {
             Error::Refused(Refusal::NoClientKey(_)) => {
                 (StatusCode::UNPROCESSABLE_ENTITY, "no_client_key")
             }
-            Error::Refused(Refusal::Busy(_)) => (StatusCode::CONFLICT, "busy"),
             Error::Refused(Refusal::NoUser) | Error::Unusable(_) => {
                 (StatusCode::UNPROCESSABLE_ENTITY, "unusable")
             }

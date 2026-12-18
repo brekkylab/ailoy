@@ -17,7 +17,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use ailoy_core::{agent::AgentPutArgs, tool::MCPServerPutArgs};
+use ailoy_core::{agent::AgentPutArgs, message::Message, tool::MCPServerPutArgs};
 use ailoy_runner::agent::{AgentStore, SessionRecord};
 use anyhow::Context as _;
 use futures::future::{BoxFuture, FutureExt as _};
@@ -303,8 +303,44 @@ impl AgentStore for FileStore {
             let Some(kept) = read::<SessionFile>(&path)? else {
                 return Ok(false);
             };
-            let created = kept.created;
+            let (created, mut session) = (kept.created, session);
+            session.state.queue = kept.session.state.queue;
             write(&path, &SessionFile { created, session })?;
+            Ok(true)
+        })
+    }
+
+    fn enqueue_message<'a>(
+        &'a self,
+        agent: &'a str,
+        id: &'a str,
+        message: &'a Message,
+    ) -> BoxFuture<'a, anyhow::Result<bool>> {
+        let (path, message) = (session_path(&self.root, agent, id), message.clone());
+        self.run(true, move |_| {
+            let Some(mut kept) = read::<SessionFile>(&path)? else {
+                return Ok(false);
+            };
+            kept.session.state.queue.push(message);
+            write(&path, &kept)?;
+            Ok(true)
+        })
+    }
+
+    fn dequeue_messages<'a>(
+        &'a self,
+        agent: &'a str,
+        id: &'a str,
+        count: usize,
+    ) -> BoxFuture<'a, anyhow::Result<bool>> {
+        let path = session_path(&self.root, agent, id);
+        self.run(true, move |_| {
+            let Some(mut kept) = read::<SessionFile>(&path)? else {
+                return Ok(false);
+            };
+            let queue = &mut kept.session.state.queue;
+            queue.drain(..count.min(queue.len()));
+            write(&path, &kept)?;
             Ok(true)
         })
     }

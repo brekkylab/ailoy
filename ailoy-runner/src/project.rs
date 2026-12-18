@@ -7,7 +7,7 @@
 //! with, and starts, runs and removes their sessions, each with its sandbox.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::{Arc, Mutex, RwLock},
 };
 
@@ -20,7 +20,7 @@ use ailoy_core::{
     project::{AppAuth, ProjectListOutputItem, ProjectMemberListOutputItem, Role, is_project_name},
     tool::{MCPServerListOutputItem, MCPServerPutArgs, ToolDesc},
 };
-use futures::{Stream, StreamExt as _};
+use futures::{FutureExt as _, Stream, StreamExt as _, future::BoxFuture};
 use sha2::{Digest as _, Sha256};
 use tracing::{Instrument as _, Span, field::Empty};
 
@@ -367,10 +367,29 @@ pub struct Project {
     store: Arc<dyn AgentStore>,
     /// Who an app's user is: none lets no app's user in.
     app_authenticator: Arc<RwLock<Option<Arc<dyn AppAuthenticator>>>>,
-    /// The sessions with a turn running, by id.
-    running: Arc<Mutex<HashSet<String>>>,
+    /// The sessions with a turn running, by id, each with those waiting for its next turn. Held
+    /// while a session's queue is added to or read to begin a turn, so the turn that takes a
+    /// message has who waits for it.
+    turns: Arc<tokio::sync::Mutex<HashMap<String, Vec<Waiter>>>>,
     /// The sandboxes of the sessions reached since this process began, by session id.
     sandboxes: Arc<Mutex<HashMap<String, virtx::Sandbox>>>,
+}
+
+/// Where a turn's deltas are sent.
+type Deltas = futures::channel::mpsc::UnboundedSender<anyhow::Result<MessageDeltaOutput>>;
+
+/// A request whose message waits in a session's queue for the next turn.
+struct Waiter {
+    deltas: Deltas,
+    /// The model key the request carries.
+    model_key: Option<String>,
+}
+
+/// A turn about to run: its runtime, the session as kept, and its span.
+struct Turn {
+    runtime: AgentRuntime,
+    session: SessionRecord,
+    span: Span,
 }
 
 impl Project {
@@ -382,7 +401,7 @@ impl Project {
             provider,
             store: Arc::new(MemoryStore::default()),
             app_authenticator: Default::default(),
-            running: Default::default(),
+            turns: Default::default(),
             sandboxes: Default::default(),
         }
     }
@@ -669,7 +688,8 @@ impl Project {
     /// on a task of its own, so it ends, and the session keeps its history, whether or not the
     /// stream is read to its end: the history is kept as each message is added to it, and once
     /// more as the turn ends. A turn that fails partway ends the stream on its error, once the
-    /// session is free for the next. Refused while the session has a turn running.
+    /// session is free for the next. While the session has a turn running, `query` waits in its
+    /// queue, and what is streamed is the turn that takes it.
     pub async fn run_stream(
         &self,
         agent: &str,
@@ -677,7 +697,66 @@ impl Project {
         query: Message,
         model_key: Option<&str>,
     ) -> Result<impl Stream<Item = anyhow::Result<MessageDeltaOutput>> + use<>, Error> {
-        self.begin_turn(id)?;
+        let (deltas, stream) = futures::channel::mpsc::unbounded();
+        let session = {
+            let mut turns = self.turns.lock().await;
+            if let Some(waiting) = turns.get_mut(id) {
+                self.enqueue_message(agent, id, &query).await?;
+                waiting.push(Waiter {
+                    deltas,
+                    model_key: model_key.map(str::to_owned),
+                });
+                return Ok(stream);
+            }
+            let session = self.store().get_session(agent, id).await;
+            let Some(session) = session.map_err(Error::Store)? else {
+                drop(turns);
+                self.get_agent(agent).await?;
+                return Err(Refusal::NoSession(id.to_owned()).into());
+            };
+            turns.insert(id.to_owned(), Vec::new());
+            session
+        };
+        match self.begin_turn(agent, session, model_key).await {
+            Ok(turn) => self.spawn_turn(agent, turn, Some(query), vec![deltas]),
+            Err(e) => {
+                self.stop_turns(id, Vec::new(), &e.to_string()).await;
+                return Err(e);
+            }
+        }
+        Ok(stream)
+    }
+
+    /// Add `message` to the queue of the session `id` of the agent `agent`, for its next turn
+    /// to begin with: one that starts now, on the queue alone, where the session has none
+    /// running. What that turn produces is kept in the session's history, and streamed to no
+    /// one.
+    pub async fn enqueue(&self, agent: &str, id: &str, message: Message) -> Result<(), Error> {
+        let mut turns = self.turns.lock().await;
+        self.enqueue_message(agent, id, &message).await?;
+        if !turns.contains_key(id) {
+            turns.insert(id.to_owned(), Vec::new());
+            tokio::spawn(self.next_turn(agent.to_owned(), id.to_owned()));
+        }
+        Ok(())
+    }
+
+    /// Keep `message` at the end of the queue of the session `id` of the agent `agent`.
+    async fn enqueue_message(&self, agent: &str, id: &str, message: &Message) -> Result<(), Error> {
+        let kept = self.store().enqueue_message(agent, id, message).await;
+        match kept.map_err(Error::Store)? {
+            true => Ok(()),
+            false => Err(Refusal::NoSession(id.to_owned()).into()),
+        }
+    }
+
+    /// A turn of `session`, of the agent `agent`, about to run: its runtime made in its span.
+    async fn begin_turn(
+        &self,
+        agent: &str,
+        session: SessionRecord,
+        model_key: Option<&str>,
+    ) -> Result<Turn, Error> {
         // The turn's span, its sandbox reached and its runtime made in it, then its model's
         // calls and tools'.
         let span = tracing::info_span!(
@@ -687,39 +766,65 @@ impl Project {
             otel.status_description = Empty,
             gen_ai.operation.name = "invoke_agent",
             gen_ai.agent.name = agent,
-            gen_ai.conversation.id = id,
+            gen_ai.conversation.id = session.state.id,
             ailoy.project = %self.name,
             enduser.id = Empty,
         );
-        let begun = self
-            .runtime(agent, id, model_key)
-            .instrument(span.clone())
-            .await;
-        let (mut runtime, mut session) = match begun {
-            Ok(begun) => begun,
-            Err(e) => {
-                span.record("otel.status_code", "ERROR");
-                span.record("otel.status_description", e.to_string());
-                self.end_turn(id);
-                return Err(e);
-            }
-        };
         if let Some(user) = &session.user {
             span.record("enduser.id", user.as_str());
         }
+        let made = self
+            .runtime(agent, &session, model_key)
+            .instrument(span.clone())
+            .await;
+        match made {
+            Ok(runtime) => Ok(Turn {
+                runtime,
+                session,
+                span,
+            }),
+            Err(e) => {
+                span.record("otel.status_code", "ERROR");
+                span.record("otel.status_description", e.to_string());
+                Err(e)
+            }
+        }
+    }
+
+    /// Run `turn`, of the agent `agent`, on a task of its own: on the session's queue, then on
+    /// `query` where given, each delta sent to every one of `listeners`. As it ends, the next
+    /// turn begins where the queue has messages; a turn that failed begins none.
+    fn spawn_turn(&self, agent: &str, turn: Turn, query: Option<Message>, listeners: Vec<Deltas>) {
+        let Turn {
+            mut runtime,
+            mut session,
+            span,
+        } = turn;
+        let id = session.state.id.clone();
 
         // Each state to keep, kept in order on a task of its own, as the turn does not wait on it.
         let (keeps, mut kept) = futures::channel::mpsc::unbounded::<AgentState>();
         let keeper = {
-            let (store, agent) = (self.store.clone(), agent.to_owned());
+            let (store, agent, id) = (self.store.clone(), agent.to_owned(), id.clone());
+            let mut queued = session.state.queue.len();
             tokio::spawn(async move {
                 while let Some(state) = kept.next().await {
+                    // The queue's messages are in the history, unless the turn took them back.
+                    let taken = match state.queue.is_empty() {
+                        true => std::mem::take(&mut queued),
+                        false => 0,
+                    };
                     session.state = state;
                     match store.update_session(&agent, &session).await {
                         Ok(true) => {}
                         // Removed while its turn ran: it stays removed.
                         Ok(false) => break,
-                        Err(e) => log::warn!("keeping the session '{}': {e:#}", session.state.id),
+                        Err(e) => log::warn!("keeping the session '{id}': {e:#}"),
+                    }
+                    if taken > 0
+                        && let Err(e) = store.dequeue_messages(&agent, &id, taken).await
+                    {
+                        log::warn!("keeping the queue of the session '{id}': {e:#}");
                     }
                 }
             })
@@ -729,17 +834,21 @@ impl Project {
             let _ = noted.unbounded_send(state.clone());
         });
 
-        let (deltas, stream) = futures::channel::mpsc::unbounded();
-        let (project, id) = (self.clone(), id.to_owned());
+        let (project, agent) = (self.clone(), agent.to_owned());
         tokio::spawn(
             async move {
                 let mut failed = None;
                 {
-                    let mut turn = runtime.run_stream(query);
+                    let mut turn = match query {
+                        Some(query) => runtime.run_stream(query),
+                        None => runtime.run_queue_stream(),
+                    };
                     while let Some(delta) = turn.next().await {
                         match delta {
                             // A reader gone leaves the turn to finish.
-                            Ok(delta) => drop(deltas.unbounded_send(Ok(delta))),
+                            Ok(delta) => listeners.iter().for_each(|deltas| {
+                                let _ = deltas.unbounded_send(Ok(delta.clone()));
+                            }),
                             Err(e) => failed = Some(e),
                         }
                     }
@@ -747,38 +856,90 @@ impl Project {
                 let _ = keeps.unbounded_send(runtime.state.clone());
                 drop((keeps, runtime));
                 let _ = keeper.await;
-                project.end_turn(&id);
-                if let Some(failed) = failed {
-                    let span = Span::current();
-                    span.record("otel.status_code", "ERROR");
-                    span.record("otel.status_description", format!("{failed:#}"));
-                    let _ = deltas.unbounded_send(Err(failed));
+                match failed {
+                    Some(failed) => {
+                        let failed = format!("{failed:#}");
+                        let span = Span::current();
+                        span.record("otel.status_code", "ERROR");
+                        span.record("otel.status_description", failed.as_str());
+                        project.stop_turns(&id, listeners, &failed).await;
+                    }
+                    None => {
+                        drop(listeners);
+                        project.next_turn(agent, id).await;
+                    }
                 }
             }
             .instrument(span),
         );
-        Ok(stream)
     }
 
-    /// The runtime of a turn of the session `id` of the agent `agent`, with the session as it is
-    /// kept.
+    /// Begin the next turn of the session `id` of the agent `agent`, which has one running, on
+    /// its queue, streamed to those waiting for it; with an empty queue, the session has no
+    /// turn running. A turn that cannot begin leaves the queue as it is.
+    fn next_turn(&self, agent: String, id: String) -> BoxFuture<'static, ()> {
+        let project = self.clone();
+        async move {
+            let (session, waiting) = {
+                let mut turns = project.turns.lock().await;
+                let session = project.store().get_session(&agent, &id).await;
+                let session = session.unwrap_or_else(|e| {
+                    log::warn!("reading the session '{id}': {e:#}");
+                    None
+                });
+                match session {
+                    Some(session) if !session.state.queue.is_empty() => {
+                        let waiting = turns.get_mut(&id).map(std::mem::take);
+                        (session, waiting.unwrap_or_default())
+                    }
+                    _ => {
+                        turns.remove(&id);
+                        return;
+                    }
+                }
+            };
+            let model_key = waiting.iter().find_map(|waiter| waiter.model_key.clone());
+            let listeners = waiting.into_iter().map(|waiter| waiter.deltas).collect();
+            match (project.begin_turn(&agent, session, model_key.as_deref())).await {
+                Ok(turn) => project.spawn_turn(&agent, turn, None, listeners),
+                Err(e) => {
+                    log::warn!("beginning a turn of the session '{id}': {e}");
+                    project.stop_turns(&id, listeners, &e.to_string()).await;
+                }
+            }
+        }
+        .boxed()
+    }
+
+    /// The session `id` has no turn running: `listeners`, and those waiting for its next turn,
+    /// whose messages stay in its queue, are told `why`.
+    async fn stop_turns(&self, id: &str, listeners: Vec<Deltas>, why: &str) {
+        let waiting = self.turns.lock().await.remove(id).unwrap_or_default();
+        for deltas in listeners {
+            let _ = deltas.unbounded_send(Err(anyhow::anyhow!("{why}")));
+        }
+        for waiter in waiting {
+            let why = anyhow::anyhow!("the turn before this one did not end: {why}");
+            let _ = waiter.deltas.unbounded_send(Err(why));
+        }
+    }
+
+    /// The runtime of a turn of `session`, of the agent `agent`.
     async fn runtime(
         &self,
         agent: &str,
-        id: &str,
+        session: &SessionRecord,
         model_key: Option<&str>,
-    ) -> Result<(AgentRuntime, SessionRecord), Error> {
+    ) -> Result<AgentRuntime, Error> {
         let args = self.get_agent(agent).await?;
         let model_key = match args.model_key_provider {
             ModelKeyProvider::Project => None,
             ModelKeyProvider::Client => Some(model_key.ok_or(Error::NoModelKey)?),
         };
-        let session = self.get_session(agent, id).await?;
-        let sandbox = self.reach_sandbox(&session).await?;
+        let sandbox = self.reach_sandbox(session).await?;
         let state = session.state.clone();
         let made = AgentRuntime::try_in(&self.provider, args.spec, state, sandbox, model_key).await;
-        let runtime = made.map_err(|e| Error::Unusable(format!("{e:#}")))?;
-        Ok((runtime, session))
+        made.map_err(|e| Error::Unusable(format!("{e:#}")))
     }
 
     /// Connect to the MCP server `args` describes, and provide its tools as `{name}__{tool}`, in
@@ -798,20 +959,6 @@ impl Project {
             .tools
             .remove_by_prefix(&MCPServer::name_prefix(name));
         Ok(provider.tools.set(server))
-    }
-
-    /// Begin a turn of the session `id`: refused while one runs in it, until
-    /// [`end_turn`](Self::end_turn).
-    fn begin_turn(&self, id: &str) -> Result<(), Refusal> {
-        match self.running.lock().unwrap().insert(id.to_owned()) {
-            true => Ok(()),
-            false => Err(Refusal::Busy(id.to_owned())),
-        }
-    }
-
-    /// End the turn running in the session `id`.
-    fn end_turn(&self, id: &str) {
-        self.running.lock().unwrap().remove(id);
     }
 
     /// Hold `sandbox` as the session `id`'s, for its turns to work in.

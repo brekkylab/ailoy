@@ -79,7 +79,7 @@ while let Some(output) = stream.next().await {
 Nothing runs until the turn is iterated: `agent.run(...)` returns a value to loop over, and the turn starts with its first step. In Rust the stream has to be pinned to be looped over, as with `std::pin::pin!` above.
 
 - The turn runs on the server in this process that keeps the agent, not in your loop. Once started, it runs to its end and its messages go into the history whether or not you read them all, so breaking out of the loop (or `aclose()` on the run in Python, or dropping the stream in Rust) stops only your reading.
-- An agent runs one turn at a time: a `run` while a turn is still running is refused with `busy`.
+- An agent runs one turn at a time: a `run` while a turn is still running waits, and the next turn takes its query once that one ends.
 - As the next turn begins, each tool call the model made that has no result yet gets a result saying so, which keeps the conversation in a form the model's API accepts.
 
 ## Continue a conversation

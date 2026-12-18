@@ -21,6 +21,11 @@ pub struct AgentState {
     /// agent without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_id: Option<String>,
+
+    /// The messages waiting for the next turn, oldest first, which begins by adding them to the
+    /// history.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queue: Vec<Message>,
 }
 
 impl Default for AgentState {
@@ -30,6 +35,7 @@ impl Default for AgentState {
             history: Vec::new(),
             context_tokens: None,
             sandbox_id: None,
+            queue: Vec::new(),
         }
     }
 }
