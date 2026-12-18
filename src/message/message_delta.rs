@@ -370,10 +370,12 @@ impl Delta for MessageDeltaOutput {
         );
         // A normal finish (Stop/ToolCall) whose tool arguments still don't parse is a genuine
         // anomaly, not a cut-off — name the finish reason so it's clear which case this was.
-        let message = self
-            .delta
-            .finish_inner(cut_short)
-            .map_err(|e| anyhow::anyhow!("{e} (finish_reason={:?})", self.finish_reason))?;
+        let message = self.delta.finish_inner(cut_short).map_err(|e| {
+            anyhow::Error::from(e).context(format!(
+                "the reply that ended at {:?} could not be read",
+                self.finish_reason
+            ))
+        })?;
         let mut finish_reason = self
             .finish_reason
             .ok_or_else(|| anyhow::anyhow!("finish_reason not specified"))?;
@@ -629,10 +631,14 @@ mod tests {
     fn test_a_normal_finish_still_errors_on_invalid_tool_call() {
         let err = unfinished_tool_call(FinishReason::ToolCall {})
             .finish()
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("invalid tool-call JSON"), "{err}");
+            .unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<DeltaError>(),
+            Some(DeltaError::InvalidToolCallJson)
+        ));
         // The finish reason is named so the anomaly reads as a normal finish, not a cut-off.
-        assert!(err.contains("ToolCall"), "{err}");
+        let text = format!("{err:#}");
+        assert!(text.contains("ToolCall"), "{text}");
+        assert!(text.contains("invalid tool-call JSON"), "{text}");
     }
 }
