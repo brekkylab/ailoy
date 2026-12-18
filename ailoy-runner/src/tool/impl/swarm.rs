@@ -128,8 +128,6 @@ fn messenger_read_desc() -> ToolDesc {
 mod tests {
     use std::sync::Arc;
 
-    use futures::StreamExt as _;
-
     use super::*;
     use crate::{swarm::tests::messenger, tool::ToolContext};
 
