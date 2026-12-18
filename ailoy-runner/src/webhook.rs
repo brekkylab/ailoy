@@ -181,3 +181,61 @@ pub fn signed(secret: &str, at: u64, body: &str) -> String {
     mac.update(format!("{at}.{body}").as_bytes());
     hex::encode(mac.finalize().into_bytes())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A signature is the HMAC-SHA256 of when it was sent and the body, which another key or
+    /// body does not make.
+    #[test]
+    fn test_a_body_is_signed_with_the_secret_and_when_it_was_sent() {
+        // RFC 4231's second test case, its data as `<at>.<body>`.
+        let of = signed("Jefe", 0, "x");
+        assert_eq!(of.len(), 64);
+        assert_eq!(of, signed("Jefe", 0, "x"));
+        for other in [
+            signed("Jefa", 0, "x"),
+            signed("Jefe", 1, "x"),
+            signed("Jefe", 0, "y"),
+        ] {
+            assert_ne!(of, other);
+        }
+        let mut mac = Hmac::<Sha256>::new_from_slice(b"Jefe").unwrap();
+        mac.update(b"what do ya want for nothing?");
+        let known = "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843";
+        assert_eq!(hex::encode(mac.finalize().into_bytes()), known);
+
+        let header = signature("Jefe", "x");
+        let (at, v1) = header.split_once(",v1=").unwrap();
+        let at: u64 = at.strip_prefix("t=").unwrap().parse().unwrap();
+        assert_eq!(v1, signed("Jefe", at, "x"));
+    }
+
+    /// A webhook is an `https` URL at an address that is public where it is written out, with
+    /// a secret.
+    #[tokio::test]
+    async fn test_a_webhook_is_https_at_a_public_address_with_a_secret() {
+        let hooks = Webhooks::new("p");
+        let check = |url: &str, secret: &str| hooks.check(&WebhookPutArgs::new(url, secret));
+        assert!(check("https://hooks.example.com/ailoy", "s").is_ok());
+        assert!(check("https://93.184.216.34/ailoy", "s").is_ok());
+        for url in [
+            "http://hooks.example.com/",
+            "https://127.0.0.1/",
+            "https://10.0.0.8:8443/",
+            "https://[::1]/",
+            "https://169.254.169.254/latest",
+            "ftp://hooks.example.com/",
+            "not a url",
+        ] {
+            assert!(check(url, "s").is_err(), "{url}");
+        }
+        assert!(check("https://hooks.example.com/", "").is_err());
+        assert!(
+            Webhooks::unguarded("p")
+                .check(&WebhookPutArgs::new("http://127.0.0.1:1/", "s"))
+                .is_ok()
+        );
+    }
+}
