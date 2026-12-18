@@ -40,8 +40,6 @@ impl SwarmHandle for Messenger {
 pub struct SwarmMember {
     /// The name the member writes and is named by.
     pub name: String,
-    /// Whether it reviews the work of the others, and takes no task.
-    pub reviewer: bool,
     pub swarm: Arc<dyn SwarmHandle>,
 }
 
@@ -49,7 +47,6 @@ impl std::fmt::Debug for SwarmMember {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SwarmMember")
             .field("name", &self.name)
-            .field("reviewer", &self.reviewer)
             .finish_non_exhaustive()
     }
 }
@@ -62,7 +59,6 @@ pub struct Member {
     pub agent: String,
     /// The id of its session.
     pub session: String,
-    pub reviewer: bool,
 }
 
 /// What a swarm's messenger hands on to its members' queues.
@@ -104,10 +100,7 @@ impl Swarm {
             })
         };
         let listed: Vec<String> = (members.iter())
-            .map(|member| match member.reviewer {
-                true => format!("- {} (reviewer)", member.name),
-                false => format!("- {}", member.name),
-            })
+            .map(|member| format!("- {}", member.name))
             .collect();
         let guide = match guide {
             Some(guide) => guide.to_owned(),
@@ -156,7 +149,7 @@ impl SwarmHandle for Swarm {
 }
 
 /// Why `members` make no swarm, if they do not: a name no member may have or two have, or no
-/// reviewer among them.
+/// member at all.
 pub fn check_members(members: &[MemberSpec]) -> Result<(), String> {
     for (at, member) in members.iter().enumerate() {
         let name = member.name.as_str();
@@ -170,9 +163,9 @@ pub fn check_members(members: &[MemberSpec]) -> Result<(), String> {
             return Err(format!("two members are named {name:?}"));
         }
     }
-    match members.iter().any(|member| member.reviewer) {
-        true => Ok(()),
-        false => Err("a swarm needs a member that is a reviewer".to_owned()),
+    match members.is_empty() {
+        true => Err("a swarm needs a member".to_owned()),
+        false => Ok(()),
     }
 }
 

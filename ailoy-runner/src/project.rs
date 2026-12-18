@@ -1248,7 +1248,6 @@ impl Project {
             let member = swarm.member_of(&state.id)?;
             Some(SwarmMember {
                 name: member.name.clone(),
-                reviewer: member.reviewer,
                 swarm: swarm.clone(),
             })
         });
@@ -1296,7 +1295,6 @@ impl Project {
                     name: member.name.clone(),
                     agent: member.agent.clone(),
                     session: session.id,
-                    reviewer: member.reviewer,
                 }),
                 Err(e) => {
                     for made in &members {
@@ -1358,7 +1356,6 @@ impl Project {
                 name: member.name.clone(),
                 agent: member.agent.clone(),
                 session: member.session.clone(),
-                reviewer: member.reviewer,
                 state,
             });
         }
