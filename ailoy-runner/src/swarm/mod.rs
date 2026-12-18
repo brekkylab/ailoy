@@ -90,6 +90,10 @@ pub struct Swarm {
     errors: Mutex<HashMap<String, String>>,
     /// Whether it was cancelled, and no member has been told of anything since.
     stopped: AtomicBool,
+    /// Whether a member has run since it was last found idle.
+    active: AtomicBool,
+    /// Told each time it is found idle, to those subscribed to it.
+    idled: tokio::sync::broadcast::Sender<()>,
 }
 
 impl Swarm {
@@ -157,6 +161,8 @@ impl Swarm {
             quiet,
             errors: Default::default(),
             stopped: AtomicBool::new(stopped),
+            active: AtomicBool::new(false),
+            idled: tokio::sync::broadcast::channel(8).0,
         };
         (swarm, handed)
     }
@@ -194,6 +200,33 @@ impl Swarm {
     /// It was cancelled, or, not `stopped`, a member is told of something.
     pub fn set_stopped(&self, stopped: bool) {
         self.stopped.store(stopped, Ordering::SeqCst);
+    }
+
+    /// A member runs.
+    pub fn set_active(&self) {
+        self.active.store(true, Ordering::SeqCst);
+    }
+
+    /// It is found idle: whether a member ran since it last was, which those subscribed to it
+    /// are then told.
+    pub fn idled(&self) -> bool {
+        let ran = self.active.swap(false, Ordering::SeqCst);
+        if ran {
+            let _ = self.idled.send(());
+        }
+        ran
+    }
+
+    /// Each time it is found idle from now, until it is dropped.
+    pub fn idles(&self) -> impl futures::Stream<Item = ()> + Send + use<> {
+        let idled = self.idled.subscribe();
+        futures::stream::unfold(idled, |mut idled| async move {
+            use tokio::sync::broadcast::error::RecvError;
+            match idled.recv().await {
+                Ok(()) | Err(RecvError::Lagged(_)) => Some(((), idled)),
+                Err(RecvError::Closed) => None,
+            }
+        })
     }
 
     /// The swarm as it is kept, as it is now.
