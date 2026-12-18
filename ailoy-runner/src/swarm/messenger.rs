@@ -172,3 +172,138 @@ fn notification(message: &SwarmMessage) -> Message {
     let text = format!("{head}]\n{}", message.text);
     Message::new(Role::User).with_contents([Part::text(text)])
 }
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    type Notified = Arc<Mutex<Vec<(String, String)>>>;
+
+    /// A messenger of `a`, `b` and `c`, and each notification it sends, as the member and
+    /// the text.
+    pub(crate) fn messenger() -> (Messenger, Notified) {
+        let notified = Notified::default();
+        let noting = notified.clone();
+        let messenger = Messenger::new(["a", "b", "c"], move |member: &str, message: Message| {
+            let text = message.contents[0].as_text().unwrap().to_owned();
+            noting.lock().unwrap().push((member.to_owned(), text));
+        });
+        (messenger, notified)
+    }
+
+    fn read(
+        after: Option<u64>,
+        limit: Option<usize>,
+        tag: Option<MessageTag>,
+    ) -> MessengerReadArgs {
+        MessengerReadArgs { after, limit, tag }
+    }
+
+    fn indexes(output: &MessengerReadOutput) -> Vec<u64> {
+        output
+            .messages
+            .iter()
+            .map(|message| message.index)
+            .collect()
+    }
+
+    #[test]
+    fn test_messages_are_numbered_as_written_and_read_in_that_order() {
+        let (messenger, _) = messenger();
+        for (author, text) in [(Author::Member("a"), "one"), (Author::App, "two")] {
+            messenger.post(author, Vec::new(), text).unwrap();
+        }
+        let note = vec![MessageTag::Note];
+        messenger.post(Author::Member("b"), note, "three").unwrap();
+
+        let all = messenger.read(None, &read(None, None, None));
+        let said: Vec<_> = (all.messages.iter())
+            .map(|m| (m.index, m.from.as_str(), m.text.as_str()))
+            .collect();
+        assert_eq!(
+            said,
+            [(1, "a", "one"), (2, "app", "two"), (3, "b", "three")]
+        );
+        assert!(!all.more);
+
+        let some = messenger.read(Some("c"), &read(Some(1), Some(1), None));
+        assert_eq!((indexes(&some), some.more), (vec![2], true));
+        let notes = messenger.read(None, &read(None, None, Some(MessageTag::Note)));
+        assert_eq!(indexes(&notes), [3]);
+    }
+
+    /// A read with no index gives a member what it has not read and remembers how far it got;
+    /// one with an index or a tag moves nothing.
+    #[test]
+    fn test_a_member_reads_on_from_where_it_got() {
+        let (messenger, _) = messenger();
+        for text in ["one", "two", "three"] {
+            messenger
+                .post(Author::Member("a"), Vec::new(), text)
+                .unwrap();
+        }
+        let first = messenger.read(Some("b"), &read(None, Some(2), None));
+        assert_eq!((indexes(&first), first.more), (vec![1, 2], true));
+        messenger.read(Some("b"), &read(Some(0), None, None));
+        messenger.read(Some("b"), &read(None, None, Some(MessageTag::Note)));
+
+        messenger
+            .post(Author::Member("b"), Vec::new(), "four")
+            .unwrap();
+        let second = messenger.read(Some("b"), &read(None, None, None));
+        assert_eq!(indexes(&second), [3, 4]);
+        assert!(
+            messenger
+                .read(Some("b"), &read(None, None, None))
+                .messages
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_a_tag_is_refused_whom_it_is_not_for() {
+        let (messenger, _) = messenger();
+        let post = |author, tag| messenger.post(author, vec![tag], "x").is_ok();
+        assert!(post(Author::Member("a"), MessageTag::Note));
+        assert!(post(Author::Member("a"), MessageTag::Result));
+        assert!(!post(Author::Member("a"), MessageTag::Guide));
+        assert!(!post(Author::Member("a"), MessageTag::Task));
+        assert!(!post(Author::Member("a"), MessageTag::Other("todo".into())));
+        assert!(post(Author::App, MessageTag::Guide));
+        assert!(!post(Author::App, MessageTag::Task));
+        assert!(post(Author::Tasks("a"), MessageTag::Task));
+        assert!(!post(Author::Tasks("a"), MessageTag::Note));
+        assert_eq!(
+            messenger.read(None, &read(None, None, None)).messages.len(),
+            4
+        );
+    }
+
+    /// The members a text names are notified, each once and never the writer; a name that is
+    /// no member's is plain text.
+    #[test]
+    fn test_the_members_a_message_names_are_notified() {
+        let (messenger, notified) = messenger();
+        let post = |author, text| {
+            messenger.post(author, Vec::new(), text).unwrap();
+            let notified = std::mem::take(&mut *notified.lock().unwrap());
+            notified
+                .into_iter()
+                .map(|(member, _)| member)
+                .collect::<Vec<_>>()
+        };
+        assert!(post(Author::Member("a"), "nobody is named").is_empty());
+        assert_eq!(post(Author::Member("a"), "@b look, @b. And @a"), ["b"]);
+        assert_eq!(post(Author::Member("a"), "@all read #1"), ["b", "c"]);
+        assert_eq!(post(Author::App, "(@c) and @all"), ["a", "b", "c"]);
+        assert!(post(Author::Member("a"), "@bb, x@b, @ b and @d").is_empty());
+
+        let note = vec![MessageTag::Note];
+        messenger.post(Author::Member("c"), note, "@a see").unwrap();
+        let (member, text) = notified.lock().unwrap().pop().unwrap();
+        assert_eq!(member, "a");
+        assert_eq!(text, "[messenger #6 from c, note]\n@a see");
+    }
+}

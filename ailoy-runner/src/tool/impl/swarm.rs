@@ -108,3 +108,80 @@ fn messenger_read_desc() -> ToolDesc {
         }))
         .build()
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use futures::StreamExt as _;
+
+    use super::*;
+    use crate::{swarm::tests::messenger, tool::ToolContext};
+
+    /// What `tool` answers `args` with, called as the member `name`.
+    async fn call(tool: &str, args: Value, cx: &ToolContext) -> Value {
+        let tool = SwarmTools.make(tool).unwrap();
+        let mut outputs = tool.call_in_session(args, "c1", cx).unwrap();
+        let message = outputs.next().await.unwrap().message;
+        match &message.contents[0] {
+            crate::message::Part::Value { value } => value.clone(),
+            part => Value::string(part.as_text().unwrap()),
+        }
+    }
+
+    /// A member writes as itself and reads on from where it got; what it may not do is an
+    /// error result.
+    #[tokio::test]
+    async fn test_a_member_writes_and_reads_as_itself() {
+        let (messenger, notified) = messenger();
+        let swarm: Arc<dyn crate::swarm::SwarmHandle> = Arc::new(messenger);
+        let as_member = |name: &str| {
+            ToolContext::new(format!("session-{name}")).in_swarm(SwarmMember {
+                name: name.to_owned(),
+                reviewer: false,
+                swarm: swarm.clone(),
+            })
+        };
+        let (a, b) = (as_member("a"), as_member("b"));
+
+        let args = crate::to_value!({"text": "@b found it", "tags": ["note"]});
+        let posted = call("messenger_post", args, &a).await;
+        assert_eq!(
+            posted.pointer("/index").and_then(Value::as_unsigned),
+            Some(1)
+        );
+        assert_eq!(notified.lock().unwrap()[0].0, "b");
+
+        let read = call("messenger_read", crate::to_value!({}), &b).await;
+        let from = read.pointer("/messages/0/from").and_then(Value::as_str);
+        assert_eq!(from, Some("a"));
+        assert_eq!(read.pointer("/more").and_then(Value::as_bool), Some(false));
+        let again = call("messenger_read", crate::to_value!({}), &b).await;
+        assert_eq!(
+            again
+                .pointer("/messages")
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(0)
+        );
+
+        for args in [
+            crate::to_value!({"text": "x", "tags": ["guide"]}),
+            crate::to_value!({"text": "x", "tags": ["urgent"]}),
+            crate::to_value!({}),
+        ] {
+            let refused = call("messenger_post", args, &a).await;
+            assert!(
+                refused
+                    .as_str()
+                    .is_some_and(|text| text.starts_with("error: "))
+            );
+        }
+        let alone = ToolContext::new("alone");
+        let refused = call("messenger_post", crate::to_value!({"text": "x"}), &alone).await;
+        assert_eq!(
+            refused.as_str(),
+            Some("error: this session is no member of a swarm")
+        );
+    }
+}
