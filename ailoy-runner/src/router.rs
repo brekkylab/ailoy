@@ -795,6 +795,9 @@ pub(crate) mod tests {
         fails: bool,
         slow: bool,
         calls: bool,
+        /// Calls the tool `wait`, which takes a moment, then answers `heard: ` and the user
+        /// message that came meanwhile, or `pong` if none did.
+        steps: bool,
         /// What it answers: `pong`, unless given.
         says: Option<String>,
     }
@@ -811,25 +814,36 @@ pub(crate) mod tests {
 
         fn infer_stream(
             &self,
-            _: &[Message],
+            messages: &[Message],
             _: &[ToolDesc],
             _: &LangModelOptions,
         ) -> BoxStream<'static, anyhow::Result<MessageDeltaOutput>> {
             let slow = self.slow;
-            let output = match (self.fails, self.calls) {
-                (true, _) => Err(anyhow::anyhow!("no words today")),
-                (_, true) => Ok(MessageDeltaOutput::from(MessageOutput {
-                    message: Message::new(Role::Assistant).with_tool_calls([Part::function(
-                        "c1",
-                        "nap",
-                        crate::to_value!({}),
-                    )]),
+            let call = |name: &str, args: crate::datatype::Value| {
+                Ok(MessageDeltaOutput::from(MessageOutput {
+                    message: Message::new(Role::Assistant)
+                        .with_tool_calls([Part::function("c1", name, args)]),
                     finish_reason: FinishReason::ToolCall {},
                     usage: None,
-                })),
+                }))
+            };
+            let asked = messages.last().filter(|last| last.role == Role::User);
+            let asked = asked.and_then(|last| last.contents.first()?.as_text());
+            // In the middle of a turn: a tool's result is before the message it is asked.
+            let stepped = messages.len().checked_sub(2).map(|at| &messages[at]);
+            let stepped = stepped.is_some_and(|before| before.role == Role::Tool);
+            let heard = asked.filter(|_| self.steps && stepped);
+            let heard = heard.map(|asked| format!("heard: {asked}"));
+            let output = match (self.fails, self.calls) {
+                (true, _) => Err(anyhow::anyhow!("no words today")),
+                (_, true) => call("nap", crate::to_value!({})),
+                _ if self.steps && asked.is_some() && !stepped => {
+                    call("wait", crate::to_value!({}))
+                }
                 _ => Ok(MessageDeltaOutput::from(MessageOutput {
-                    message: Message::new(Role::Assistant)
-                        .with_contents([Part::text(self.says.as_deref().unwrap_or("pong"))]),
+                    message: Message::new(Role::Assistant).with_contents([Part::text(
+                        (heard.as_deref().or(self.says.as_deref())).unwrap_or("pong"),
+                    )]),
                     finish_reason: FinishReason::Stop {},
                     usage: None,
                 })),
@@ -861,6 +875,7 @@ pub(crate) mod tests {
                     fails: name == Some("fails"),
                     slow: name == Some("slow"),
                     calls: name == Some("calls"),
+                    steps: name == Some("steps"),
                     says: None,
                 }))
             },
@@ -871,6 +886,15 @@ pub(crate) mod tests {
                 .build(),
             crate::tool_func!(async |_args: Value| -> Value {
                 std::future::pending::<()>().await;
+                crate::datatype::Value::Null
+            }),
+        ));
+        provider.tools.set((
+            ToolDescBuilder::new("wait")
+                .parameters(crate::to_value!({"type": "object", "properties": {}}))
+                .build(),
+            crate::tool_func!(async |_args: Value| -> Value {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
                 crate::datatype::Value::Null
             }),
         ));
@@ -956,6 +980,7 @@ pub(crate) mod tests {
                 fails: false,
                 slow: false,
                 calls: false,
+                steps: false,
                 says,
             };
             Box::pin(async move { Ok(Arc::new(parrot) as Arc<dyn InferLangModel>) })
@@ -1215,6 +1240,63 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(said, ["ping", "pong", "wait", "pong"]);
         assert!(state.queue.is_empty());
+    }
+
+    /// A message sent while a turn runs a tool goes to the model with the tool's result, in the
+    /// same turn: it is on the turn's stream once, who sent it hears the rest of the turn, and
+    /// it waits in the queue no longer.
+    #[tokio::test]
+    async fn test_a_message_sent_as_a_turn_runs_a_tool_is_taken_by_that_turn() {
+        let spec = AgentSpec::new("parrot/steps").tools(["wait"]);
+        let client = Arc::new(Client::embed(admin_router(one(parrots(spec, None)))));
+        let args = SessionCreateArgs::new();
+        let id = client.create_session("p", &args).await.unwrap().id;
+        let run = |text: &'static str| {
+            let (client, id) = (client.clone(), id.clone());
+            tokio::spawn(async move {
+                let query = Message::new(Role::User).with_contents([Part::text(text)]);
+                let deltas = client.run_stream("p", &id, &query);
+                let deltas = deltas.map(|delta| delta.map_err(anyhow::Error::from));
+                let outputs: Vec<_> = into_messages(deltas).collect().await;
+                let messages = outputs.into_iter().map(|output| output.unwrap().message);
+                messages.collect::<Vec<Message>>()
+            })
+        };
+        let first = run("one");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let second = run("two");
+        let said = |messages: &[Message]| -> Vec<(Role, String)> {
+            let text = |message: &Message| {
+                let text = message.contents.first().and_then(|part| part.as_text());
+                (message.role.clone(), text.unwrap_or_default().to_owned())
+            };
+            messages.iter().map(text).collect()
+        };
+        let (user, assistant) = (Role::User, Role::Assistant);
+        let rest = [
+            (user.clone(), "two".to_owned()),
+            (assistant.clone(), "heard: two".to_owned()),
+        ];
+
+        let first = said(&first.await.unwrap());
+        assert_eq!(first[first.len() - 2..], rest);
+        assert_eq!(
+            (first.len(), &first[0].0, &first[1].0),
+            (4, &assistant, &Role::Tool)
+        );
+        assert_eq!(said(&second.await.unwrap()), rest);
+
+        let state = client.get_session("p", &id).await.unwrap();
+        let texts: Vec<_> = said(&state.history)
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect();
+        assert_eq!(texts, ["one", "", "", "two", "heard: two"]);
+        assert!(state.queue.is_empty());
+
+        // With no turn running it begins one, as before.
+        let third = said(&run("three").await.unwrap());
+        assert_eq!(third.len(), 3);
     }
 
     /// A cancelled turn ends its stream, and that of who waits for the next, on `cancelled`;
