@@ -1335,6 +1335,28 @@ mod tests {
         assert_eq!(texts, ["alone", "again"]);
     }
 
+    /// A tool made with its session is told the session that calls it, each its own.
+    #[tokio::test]
+    async fn test_a_tool_is_told_the_session_that_calls_it() {
+        let whoami = ToolFunc::new_with_session(|_args, id, cx| {
+            let value = Value::string(cx.session.clone());
+            crate::tool::__private::value_to_stream(id, value)
+        });
+        let desc = ToolDescBuilder::new("whoami")
+            .parameters(to_value!({"type": "object", "properties": {}}))
+            .build();
+        (default_provider().write().unwrap().tools).set((desc, whoami));
+
+        for name in ["test-agent-whoami-a", "test-agent-whoami-b"] {
+            let (_, mut spec) = scripted(name, [calls(&[("c1", "whoami")]), answer("done")]);
+            spec.tools.push("whoami".to_owned());
+            let mut agent = AgentRuntime::try_new(spec).await.unwrap();
+            let outputs: Vec<_> = agent.run(user("who")).map(Result::unwrap).collect().await;
+            let told = outputs[1].message.contents[0].as_value().unwrap();
+            assert_eq!(told.as_str(), Some(agent.state.id.as_str()));
+        }
+    }
+
     #[tokio::test]
     async fn test_a_given_system_message_is_kept() {
         let name = "test-agent-system";
