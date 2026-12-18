@@ -35,6 +35,7 @@ dedent = "0.1.1"
 derive_builder = "0.20.2"
 futures = "0.3"
 hex = "0.4"
+hmac = "0.12"
 html-to-markdown-rs = { version = "3.4", features = ["metadata"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 indexmap = { version = "2", features = ["serde"] }

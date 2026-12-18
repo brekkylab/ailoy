@@ -18,6 +18,7 @@ use ailoy_core::{
         ProjectMemberSetArgs, Role,
     },
     tool::{MCPServerListOutputItem, MCPServerPutArgs, ToolDesc},
+    webhook::{WebhookListOutputItem, WebhookPutArgs},
 };
 use axum::{
     Json, Router,
@@ -80,6 +81,11 @@ pub fn admin_router(projects: Arc<Projects>) -> Router {
         .route(
             "/mcp-servers/{name}",
             axum::routing::put(put_mcp_server).delete(remove_mcp_server),
+        )
+        .route("/webhooks/", get(list_webhooks))
+        .route(
+            "/webhooks/{name}",
+            axum::routing::put(put_webhook).delete(remove_webhook),
         )
         .route("/agents/", get(list_agents))
         .route(
@@ -341,6 +347,24 @@ async fn remove_mcp_server(
     Path(name): Path<String>,
 ) -> Result<StatusCode, Refused> {
     project.remove_mcp_server(&name).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_webhooks(project: Project) -> Json<Vec<WebhookListOutputItem>> {
+    Json(project.list_webhooks())
+}
+
+async fn put_webhook(
+    project: Project,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> Result<Json<WebhookListOutputItem>, Refused> {
+    let args: WebhookPutArgs = Refused::args(&body)?;
+    Ok(Json(project.put_webhook(&name, &args).await?))
+}
+
+async fn remove_webhook(project: Project, Path(name): Path<String>) -> Result<StatusCode, Refused> {
+    project.remove_webhook(&name).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

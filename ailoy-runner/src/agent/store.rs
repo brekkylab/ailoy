@@ -8,6 +8,7 @@ use ailoy_core::{
     agent::{AgentPutArgs, AgentState},
     message::Message,
     tool::MCPServerPutArgs,
+    webhook::WebhookPutArgs,
 };
 
 /// A session as it is kept: its state, and who it is of.
@@ -132,6 +133,19 @@ pub trait AgentStore: Send + Sync {
 
     /// Keep the model key of `org` no longer: `false` where none is kept for it.
     fn remove_model_key<'a>(&'a self, org: &'a str) -> BoxFuture<'a, Result<bool>>;
+
+    /// Keep the webhook `args` describes under `name`, in place of one already there.
+    fn put_webhook<'a>(
+        &'a self,
+        name: &'a str,
+        args: &'a WebhookPutArgs,
+    ) -> BoxFuture<'a, Result<()>>;
+
+    /// Every webhook kept, by name.
+    fn list_webhooks(&self) -> BoxFuture<'_, Result<Vec<(String, WebhookPutArgs)>>>;
+
+    /// Keep the webhook `name` no longer: `false` where none is kept under it.
+    fn remove_webhook<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<bool>>;
 }
 
 type Result<T> = anyhow::Result<T>;
@@ -142,6 +156,7 @@ pub struct MemoryStore {
     agents: Mutex<IndexMap<String, Kept>>,
     mcp_servers: Mutex<IndexMap<String, MCPServerPutArgs>>,
     model_keys: Mutex<IndexMap<String, String>>,
+    webhooks: Mutex<IndexMap<String, WebhookPutArgs>>,
 }
 
 /// An agent kept in memory, and its sessions by id.
@@ -334,6 +349,29 @@ impl AgentStore for MemoryStore {
 
     fn remove_model_key<'a>(&'a self, org: &'a str) -> BoxFuture<'a, Result<bool>> {
         let removed = self.model_keys.lock().unwrap().shift_remove(org);
+        futures::future::ready(Ok(removed.is_some())).boxed()
+    }
+
+    fn put_webhook<'a>(
+        &'a self,
+        name: &'a str,
+        args: &'a WebhookPutArgs,
+    ) -> BoxFuture<'a, Result<()>> {
+        let mut webhooks = self.webhooks.lock().unwrap();
+        webhooks.insert(name.to_owned(), args.clone());
+        futures::future::ready(Ok(())).boxed()
+    }
+
+    fn list_webhooks(&self) -> BoxFuture<'_, Result<Vec<(String, WebhookPutArgs)>>> {
+        let webhooks = self.webhooks.lock().unwrap();
+        let listed = webhooks
+            .iter()
+            .map(|(name, args)| (name.clone(), args.clone()));
+        futures::future::ready(Ok(listed.collect())).boxed()
+    }
+
+    fn remove_webhook<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<bool>> {
+        let removed = self.webhooks.lock().unwrap().shift_remove(name);
         futures::future::ready(Ok(removed.is_some())).boxed()
     }
 }

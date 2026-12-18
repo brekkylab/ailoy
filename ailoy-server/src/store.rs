@@ -5,6 +5,7 @@
 //! <root>/agents/<name>/sessions/<id>.json
 //! <root>/mcp-servers/<name>.json
 //! <root>/model-keys/<org>.json
+//! <root>/webhooks/<name>.json
 //! ```
 //!
 //! A name or an id is a path segment as it is, but for each byte other than an ASCII letter, a
@@ -17,7 +18,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use ailoy_core::{agent::AgentPutArgs, message::Message, tool::MCPServerPutArgs};
+use ailoy_core::{
+    agent::AgentPutArgs, message::Message, tool::MCPServerPutArgs, webhook::WebhookPutArgs,
+};
 use ailoy_runner::agent::{AgentStore, SessionRecord};
 use anyhow::Context as _;
 use futures::future::{BoxFuture, FutureExt as _};
@@ -48,6 +51,13 @@ struct MCPServerFile {
     /// When it was first put, as [`AgentFile::created`]: the servers are listed so.
     created: u128,
     args: MCPServerPutArgs,
+}
+
+/// A webhook as its file holds it.
+#[derive(Serialize, Deserialize)]
+struct WebhookFile {
+    name: String,
+    args: WebhookPutArgs,
 }
 
 /// A model key as its file holds it.
@@ -130,6 +140,9 @@ fn model_key_path(root: &Path, org: &str) -> PathBuf {
         .join(format!("{}.json", encode(org)))
 }
 
+fn webhook_path(root: &Path, name: &str) -> PathBuf {
+    root.join("webhooks").join(format!("{}.json", encode(name)))
+}
 fn now() -> u128 {
     let since = SystemTime::now().duration_since(UNIX_EPOCH);
     since.map_or(0, |since| since.as_nanos())
@@ -458,6 +471,35 @@ impl AgentStore for FileStore {
 
     fn remove_model_key<'a>(&'a self, org: &'a str) -> BoxFuture<'a, anyhow::Result<bool>> {
         let path = model_key_path(&self.root, org);
+        self.run(true, move |_| remove(&path))
+    }
+
+    fn put_webhook<'a>(
+        &'a self,
+        name: &'a str,
+        args: &'a WebhookPutArgs,
+    ) -> BoxFuture<'a, anyhow::Result<()>> {
+        let path = webhook_path(&self.root, name);
+        let file = WebhookFile {
+            name: name.to_owned(),
+            args: args.clone(),
+        };
+        self.run(true, move |_| write(&path, &file))
+    }
+
+    fn list_webhooks(&self) -> BoxFuture<'_, anyhow::Result<Vec<(String, WebhookPutArgs)>>> {
+        self.run(false, |root| {
+            let mut files: Vec<WebhookFile> = read_all(&root.join("webhooks"))?;
+            files.sort_by(|a, b| a.name.cmp(&b.name));
+            Ok(files
+                .into_iter()
+                .map(|file| (file.name, file.args))
+                .collect())
+        })
+    }
+
+    fn remove_webhook<'a>(&'a self, name: &'a str) -> BoxFuture<'a, anyhow::Result<bool>> {
+        let path = webhook_path(&self.root, name);
         self.run(true, move |_| remove(&path))
     }
 }

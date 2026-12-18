@@ -15,6 +15,7 @@ pub mod message;
 pub mod model;
 pub mod project;
 pub mod tool;
+pub mod webhook;
 
 #[cfg(feature = "client")]
 pub use client::{AppClient, Client};

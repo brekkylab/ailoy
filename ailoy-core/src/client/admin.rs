@@ -19,6 +19,7 @@ use crate::{
         ProjectMemberSetArgs, Role,
     },
     tool::{MCPServerListOutputItem, MCPServerPutArgs, ToolDesc},
+    webhook::{WebhookListOutputItem, WebhookPutArgs},
 };
 
 /// What the code that manages a server talks to it with: the tools and models a project is
@@ -209,6 +210,28 @@ impl Client {
     /// Give the project the tools of the MCP server `name` no longer.
     pub async fn remove_mcp_server(&self, name: impl AsRef<str>) -> Result<(), Error> {
         let path = format!("/mcp-servers/{}", segment(name.as_ref()));
+        self.inner.delete(&path).await
+    }
+
+    /// Every webhook the project keeps, none with its secret.
+    pub async fn list_webhooks(&self) -> Result<Vec<WebhookListOutputItem>, Error> {
+        self.inner.get("/webhooks/").await
+    }
+
+    /// Keep the webhook `args` describes under `name`, in place of one already there: the
+    /// project sends it the events it takes from now, each signed with its secret.
+    pub async fn put_webhook(
+        &self,
+        name: impl AsRef<str>,
+        args: &WebhookPutArgs,
+    ) -> Result<WebhookListOutputItem, Error> {
+        let path = format!("/webhooks/{}", segment(name.as_ref()));
+        self.inner.put(&path, args).await
+    }
+
+    /// Send the webhook `name` nothing more, nor keep it.
+    pub async fn remove_webhook(&self, name: impl AsRef<str>) -> Result<(), Error> {
+        let path = format!("/webhooks/{}", segment(name.as_ref()));
         self.inner.delete(&path).await
     }
 

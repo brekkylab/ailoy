@@ -20,6 +20,7 @@ use ailoy_core::{
     model::{ModelKeyProvider, ModelListOutputItem, ThinkingEffort},
     project::{AppAuth, ProjectListOutputItem, ProjectMemberListOutputItem, Role, is_project_name},
     tool::{MCPServerListOutputItem, MCPServerPutArgs, ToolDesc},
+    webhook::{TURN_ENDED, TURN_FAILED, WebhookListOutputItem, WebhookPutArgs},
 };
 use futures::{FutureExt as _, Stream, StreamExt as _, future::BoxFuture};
 use sha2::{Digest as _, Sha256};
@@ -32,6 +33,7 @@ use crate::{
     membership::{Caller, Membership, MemoryMembership, ProjectRecord},
     serve::{AppAuthenticator, Jwt},
     tool::{MCPServer, MCPTransport},
+    webhook::Webhooks,
 };
 
 /// Why a [`Project`] did not do what was asked.
@@ -353,6 +355,7 @@ impl Projects {
                 log::warn!("reaching the MCP server '{server}' of the project '{name}': {e:#}");
             }
         }
+        project.restore_webhooks().await;
         let mut reached = self.reached.lock().unwrap();
         reached.insert(name.to_owned(), project.clone());
         Ok(Some(project))
@@ -378,6 +381,8 @@ pub struct Project {
     sandboxes: Arc<Mutex<HashMap<String, virtx::Sandbox>>>,
     /// What happens in its sessions, told to those subscribed to each.
     events: Arc<Events>,
+    /// Where it is told of what happens with no one connected.
+    webhooks: Arc<Webhooks>,
 }
 
 /// Where a turn's deltas are sent.
@@ -486,7 +491,15 @@ impl Project {
             turns: Default::default(),
             sandboxes: Default::default(),
             events: Default::default(),
+            webhooks: Arc::new(Webhooks::new(name)),
         }
+    }
+
+    /// Take a webhook anywhere: for tests, which serve one on the loopback.
+    #[cfg(test)]
+    pub(crate) fn with_webhooks_anywhere(mut self) -> Project {
+        self.webhooks = Arc::new(Webhooks::unguarded(&self.name));
+        self
     }
 
     /// Keep its agents and their sessions in `store`.
@@ -664,6 +677,53 @@ impl Project {
             url: args.url.clone(),
             tools,
         })
+    }
+
+    /// Every webhook it keeps, by name, none with its secret.
+    pub fn list_webhooks(&self) -> Vec<WebhookListOutputItem> {
+        self.webhooks.list()
+    }
+
+    /// Keep the webhook `args` describes under `name`, in place of one already there, and send
+    /// it the events it takes from now. Refused for a name that is not letters, digits and
+    /// `-`, a URL that is not `https` at a public address, or no secret.
+    pub async fn put_webhook(
+        &self,
+        name: &str,
+        args: &WebhookPutArgs,
+    ) -> Result<WebhookListOutputItem, Error> {
+        let named =
+            !name.is_empty() && (name.bytes()).all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        if !named {
+            let why = format!("{name:?} is not a webhook's name: letters, digits and '-' alone");
+            return Err(Error::InvalidArgs(why));
+        }
+        self.webhooks.check(args).map_err(Error::InvalidArgs)?;
+        (self.store().put_webhook(name, args).await).map_err(Error::Store)?;
+        self.webhooks.set(name, args.clone());
+        Ok(WebhookListOutputItem {
+            name: name.to_owned(),
+            url: args.url.clone(),
+            events: args.events.clone(),
+        })
+    }
+
+    /// Send the webhook `name` nothing more, nor keep it.
+    pub async fn remove_webhook(&self, name: &str) -> Result<(), Error> {
+        (self.store().remove_webhook(name).await).map_err(Error::Store)?;
+        self.webhooks.remove(name);
+        Ok(())
+    }
+
+    /// Send the webhooks the store keeps their events again, as the project is reached.
+    pub(crate) async fn restore_webhooks(&self) {
+        let kept = self.store().list_webhooks().await.unwrap_or_else(|e| {
+            log::warn!("listing the webhooks of the project '{}': {e:#}", self.name);
+            Vec::new()
+        });
+        for (name, args) in kept {
+            self.webhooks.set(&name, args);
+        }
     }
 
     /// Be given the tools of the MCP server `name` no longer, nor keep it.
@@ -1060,6 +1120,18 @@ impl Project {
                 let _ = keeps.unbounded_send(Keep::State(runtime.state.clone()));
                 drop((keeps, runtime));
                 let _ = keeper.await;
+                let about = serde_json::json!({"agent": agent, "session": id});
+                match &stopped {
+                    None => project.webhooks.send(TURN_ENDED, about),
+                    Some(stopped) => {
+                        let mut about = about;
+                        about["error"] = serde_json::json!({
+                            "code": stopped.code(),
+                            "message": stopped.to_string(),
+                        });
+                        project.webhooks.send(TURN_FAILED, about);
+                    }
+                }
                 project.events.publish(
                     &id,
                     match &stopped {

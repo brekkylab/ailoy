@@ -1,6 +1,6 @@
 //! The tools that reach the web from this process.
 
-mod fetch;
+pub(crate) mod fetch;
 mod search;
 
 pub use fetch::*;
