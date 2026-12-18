@@ -1720,12 +1720,11 @@ pub(crate) mod tests {
         assert_eq!(history[2].id.as_deref(), Some("c1"));
     }
 
-    /// A swarm of the agent `p` of [`parrots`], running `model`: the members `a` and `b`, and
-    /// the reviewer `r`.
+    /// A swarm of the agent `p` of [`parrots`], running `model`: the members `a`, `b` and `r`.
     async fn parrot_swarm(model: &str) -> (Client, SwarmInfo) {
         let client = Client::embed(admin_router(one(parrots(AgentSpec::new(model), None))));
         let member = |name: &str| MemberSpec::new(name, "p");
-        let members = vec![member("a"), member("b"), member("r").reviewer()];
+        let members = vec![member("a"), member("b"), member("r")];
         let args = SwarmCreateArgs {
             members,
             guide: None,
@@ -1754,9 +1753,9 @@ pub(crate) mod tests {
     async fn test_the_members_of_a_swarm_talk_through_its_messenger() {
         let (client, swarm) = parrot_swarm("parrot/relay").await;
         let names: Vec<_> = (swarm.members.iter())
-            .map(|member| (member.name.as_str(), member.reviewer))
+            .map(|member| member.name.as_str())
             .collect();
-        assert_eq!(names, [("a", false), ("b", false), ("r", true)]);
+        assert_eq!(names, ["a", "b", "r"]);
         assert_eq!(swarm.state, SwarmState::Idle);
 
         let args = MessengerPostArgs {
@@ -1814,7 +1813,7 @@ pub(crate) mod tests {
 
     /// Members that make no swarm are refused, as is a message with a tag not the app's.
     #[tokio::test]
-    async fn test_a_swarm_needs_a_reviewer_and_agents_with_a_key_of_the_project() {
+    async fn test_a_swarm_needs_a_member_and_agents_with_a_key_of_the_project() {
         let client = Client::embed(admin_router(one(keyed())));
         let create = |members: Vec<MemberSpec>| {
             let args = SwarmCreateArgs {
@@ -1824,16 +1823,16 @@ pub(crate) mod tests {
             let client = &client;
             async move { client.create_swarm(&args).await }
         };
-        let none = create(vec![MemberSpec::new("a", "p")]).await.err().unwrap();
+        let none = create(Vec::new()).await.err().unwrap();
         assert_eq!(none.status(), Some(400));
-        let unknown = create(vec![MemberSpec::new("a", "none").reviewer()]);
+        let unknown = create(vec![MemberSpec::new("a", "none")]);
         assert_eq!(unknown.await.err().unwrap().status(), Some(404));
 
-        let keyed = create(vec![MemberSpec::new("a", "k").reviewer()]);
+        let keyed = create(vec![MemberSpec::new("a", "k")]);
         assert_eq!(keyed.await.err().unwrap().status(), Some(400));
 
-        let reviewers = ["r1", "r2"].map(|name| MemberSpec::new(name, "p").reviewer());
-        let swarm = create(reviewers.to_vec()).await.unwrap();
+        let members = ["a", "b"].map(|name| MemberSpec::new(name, "p"));
+        let swarm = create(members.to_vec()).await.unwrap();
         let args = MessengerPostArgs {
             text: "x".to_owned(),
             tags: vec![MessageTag::Task],

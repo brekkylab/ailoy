@@ -143,7 +143,6 @@ mod tests {
         let as_member = |name: &str| {
             ToolContext::new(format!("session-{name}")).in_swarm(SwarmMember {
                 name: name.to_owned(),
-                reviewer: false,
                 swarm: swarm.clone(),
             })
         };
