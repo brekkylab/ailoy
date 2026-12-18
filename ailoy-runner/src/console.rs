@@ -3,9 +3,66 @@
 //! A tool takes the agent's [`Sandbox`] as virtx makes it. What the console tools need beyond
 //! it is here: a command's whole output, and a path as the files API names it.
 
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    sync::{Arc, Mutex},
+};
+
+use ailoy_core::agent::SeenFile;
 use futures::StreamExt;
 pub use virtx::{Error, Sandbox, SandboxJobEndReason};
 use virtx::{Files as _, SandboxExecArgs, SandboxJobEntry, Source};
+
+/// The files a session's file tools read or wrote, each by its path from the root, as it was
+/// then. Others change the files of a sandbox too, a volume's from another sandbox among them,
+/// so a tool changes a file only as the session last saw it.
+#[derive(Clone, Debug, Default)]
+pub struct FileMemory(Arc<Mutex<BTreeMap<String, SeenFile>>>);
+
+impl FileMemory {
+    /// What is remembered now.
+    pub fn seen(&self) -> BTreeMap<String, SeenFile> {
+        self.0.lock().unwrap().clone()
+    }
+
+    /// Remember `seen`, and nothing else.
+    pub fn set(&self, seen: BTreeMap<String, SeenFile>) {
+        *self.0.lock().unwrap() = seen;
+    }
+}
+
+tokio::task_local! {
+    /// The memory of the session a tool is called in, and the id of the call.
+    static SEEING: (FileMemory, String);
+}
+
+/// Run `call`, a tool's call of the id `id`, with `memory` as what its session remembers of
+/// its files: [`read_noting`] adds to it, and [`write`] and [`check_seen`] go by it.
+pub async fn seeing<F: Future>(memory: FileMemory, id: String, call: F) -> F::Output {
+    SEEING.scope((memory, id), call).await
+}
+
+/// Why a file is not changed.
+#[derive(Debug, thiserror::Error)]
+pub enum WriteError {
+    #[error("it was not read: read it first, then change it")]
+    Unread,
+    #[error("it changed since it was read: read it again, then change it")]
+    Changed,
+    #[error(transparent)]
+    Sandbox(#[from] Error),
+}
+
+/// The entity tag of the file at `path`, from the root, in `sandbox`: none where there is no
+/// file, or the server gives it none.
+async fn etag(sandbox: &Sandbox, path: &str) -> Result<Option<Option<String>>, Error> {
+    match sandbox.stat_file(path).await {
+        Ok(file) => Ok(Some(file.etag)),
+        Err(e) if e.status() == Some(404) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
 
 /// What a command printed, line by line, and how it ended.
 #[derive(Clone, Debug, Default)]
@@ -85,14 +142,97 @@ pub async fn read(sandbox: &Sandbox, path: &str) -> Result<Vec<u8>, Error> {
     sandbox.read_file(path, 0, None).await
 }
 
-/// Write `content` as the whole file at `path` in `sandbox`, as a command names it, making its
-/// directory if it is not there.
-pub async fn write(sandbox: &Sandbox, path: &str, content: impl AsRef<[u8]>) -> Result<(), Error> {
+/// [`read`], for a tool that shows the file to the model: its session remembers the file as
+/// it is, to change it by. A file that changes as it is read is not remembered.
+pub async fn read_noting(sandbox: &Sandbox, path: &str) -> Result<Vec<u8>, Error> {
     let path = resolve(sandbox, path).await?;
-    if let Some((parent, _)) = path.rsplit_once('/') {
-        sandbox.create_dir_all(parent).await?;
+    let Ok((memory, call)) = SEEING.try_with(Clone::clone) else {
+        return sandbox.read_file(path, 0, None).await;
+    };
+    let before = etag(sandbox, &path).await?;
+    let bytes = sandbox.read_file(path.clone(), 0, None).await?;
+    let after = etag(sandbox, &path).await?;
+    let mut seen = memory.0.lock().unwrap();
+    match (before, after) {
+        (Some(Some(before)), Some(Some(after))) if before == after => {
+            let read_by = Some(call);
+            seen.insert(
+                path,
+                SeenFile {
+                    etag: after,
+                    read_by,
+                },
+            );
+        }
+        _ => drop(seen.remove(&path)),
     }
-    sandbox.write_file(path, content, None).await
+    Ok(bytes)
+}
+
+/// Write `content` as the whole file at `path` in `sandbox`, as a command names it, making its
+/// directory if it is not there. Called by a tool whose session remembers its files, a file
+/// that is there is written only as the session last read or wrote it, and the session
+/// remembers it as written.
+pub async fn write(
+    sandbox: &Sandbox,
+    path: &str,
+    content: impl AsRef<[u8]>,
+) -> Result<(), WriteError> {
+    let path = resolve(sandbox, path).await?;
+    let Ok((memory, call)) = SEEING.try_with(Clone::clone) else {
+        if let Some((parent, _)) = path.rsplit_once('/') {
+            sandbox.create_dir_all(parent).await?;
+        }
+        return Ok(sandbox.write_file(path, content, None).await?);
+    };
+    let remembered = memory.0.lock().unwrap().get(&path).cloned();
+    let if_match = match (etag(sandbox, &path).await?, remembered) {
+        // No file: it is made, with its directory.
+        (None, _) => {
+            if let Some((parent, _)) = path.rsplit_once('/') {
+                sandbox.create_dir_all(parent).await?;
+            }
+            None
+        }
+        (Some(_), None) => return Err(WriteError::Unread),
+        // A server that tags no file gives nothing to go by.
+        (Some(None), Some(_)) => None,
+        (Some(Some(_)), Some(seen)) => Some(seen.etag),
+    };
+    match (sandbox.write_file(path.clone(), content, if_match.as_deref())).await {
+        Ok(()) => {}
+        Err(e) if e.status() == Some(412) => {
+            memory.0.lock().unwrap().remove(&path);
+            return Err(WriteError::Changed);
+        }
+        Err(e) => return Err(e.into()),
+    }
+    let read_by = Some(call);
+    match etag(sandbox, &path).await? {
+        Some(Some(etag)) => {
+            let seen = SeenFile { etag, read_by };
+            memory.0.lock().unwrap().insert(path, seen);
+        }
+        _ => drop(memory.0.lock().unwrap().remove(&path)),
+    }
+    Ok(())
+}
+
+/// Whether the file at `path` in `sandbox` is as the session a tool is called in last read or
+/// wrote it, for a tool about to remove or move it: the session then remembers it no longer.
+/// With no session's memory, it is.
+pub async fn check_seen(sandbox: &Sandbox, path: &str) -> Result<(), WriteError> {
+    let path = resolve(sandbox, path).await?;
+    let Ok((memory, _)) = SEEING.try_with(Clone::clone) else {
+        return Ok(());
+    };
+    let remembered = memory.0.lock().unwrap().remove(&path);
+    match (etag(sandbox, &path).await?, remembered) {
+        (None, _) | (Some(None), Some(_)) => Ok(()),
+        (Some(_), None) => Err(WriteError::Unread),
+        (Some(Some(now)), Some(seen)) if now == seen.etag => Ok(()),
+        (Some(Some(_)), Some(_)) => Err(WriteError::Changed),
+    }
 }
 
 /// `path` as the files API names it: from the root, without its leading `/`. A relative one is

@@ -70,6 +70,11 @@ pub(super) fn truncate_history(state: &mut AgentState, policy: &TruncationPolicy
     for message in &mut history[..preserve_from] {
         if message.role == Role::Tool {
             message.contents = vec![Part::text(TOOL_RESULT_PLACEHOLDER)];
+            // The model no longer has what that call read of a file to change it by.
+            let read_by = |seen: &ailoy_core::agent::SeenFile| {
+                seen.read_by.is_some() && seen.read_by == message.id
+            };
+            state.files.retain(|_, seen| !read_by(seen));
         }
     }
 }

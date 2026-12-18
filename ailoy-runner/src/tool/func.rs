@@ -30,6 +30,8 @@ type SandboxFn =
 pub struct ToolContext {
     /// The session's id.
     pub session: String,
+    /// What the session remembers of the files its tools read or wrote.
+    pub files: crate::console::FileMemory,
 }
 
 impl ToolContext {
@@ -37,6 +39,7 @@ impl ToolContext {
     pub fn new(session: impl Into<String>) -> Self {
         ToolContext {
             session: session.into(),
+            files: Default::default(),
         }
     }
 }

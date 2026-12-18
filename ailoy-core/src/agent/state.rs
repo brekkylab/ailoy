@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +28,11 @@ pub struct AgentState {
     /// history.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queue: Vec<Message>,
+
+    /// The files its file tools read or wrote, each by its path from the root, as it was
+    /// then: a tool changes a file only as this remembers it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub files: BTreeMap<String, SeenFile>,
 }
 
 impl Default for AgentState {
@@ -36,8 +43,20 @@ impl Default for AgentState {
             context_tokens: None,
             sandbox_id: None,
             queue: Vec::new(),
+            files: BTreeMap::new(),
         }
     }
+}
+
+/// A file as a session's file tools last read or wrote it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SeenFile {
+    /// Its entity tag then, which a write goes only over.
+    pub etag: String,
+
+    /// The id of the call that read it, whose result holds what the model saw of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_by: Option<String>,
 }
 
 impl AgentState {
