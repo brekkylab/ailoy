@@ -732,6 +732,35 @@ impl Project {
         query: Message,
         model_key: Option<&str>,
     ) -> Result<impl Stream<Item = anyhow::Result<MessageDeltaOutput>> + use<>, Error> {
+        self.start_stream(agent, id, query, model_key, false).await
+    }
+
+    /// [`run_stream`](Self::run_stream), the turn the session has running cancelled first: the
+    /// turn `query` begins takes its place, with what waited in the session's queue before
+    /// `query`.
+    pub async fn interrupt_stream(
+        &self,
+        agent: &str,
+        id: &str,
+        query: Message,
+        model_key: Option<&str>,
+    ) -> Result<impl Stream<Item = anyhow::Result<MessageDeltaOutput>> + use<>, Error> {
+        self.start_stream(agent, id, query, model_key, true).await
+    }
+
+    /// [`run_stream`](Self::run_stream), or, if `interrupt`,
+    /// [`interrupt_stream`](Self::interrupt_stream).
+    pub(crate) async fn start_stream(
+        &self,
+        agent: &str,
+        id: &str,
+        query: Message,
+        model_key: Option<&str>,
+        interrupt: bool,
+    ) -> Result<impl Stream<Item = anyhow::Result<MessageDeltaOutput>> + use<>, Error> {
+        if interrupt {
+            self.cancel(agent, id).await?;
+        }
         let (deltas, stream) = futures::channel::mpsc::unbounded();
         let (session, cancel) = {
             let mut turns = self.turns.lock().await;

@@ -12,7 +12,7 @@ use ailoy_core::{
         PROJECT_HEADER, Refusal, SessionCreateArgs, SessionListOutputItem,
     },
     message::Message,
-    model::{MODEL_KEY_HEADER, ModelKeyPutArgs, ModelListOutputItem},
+    model::{INTERRUPT_HEADER, MODEL_KEY_HEADER, ModelKeyPutArgs, ModelListOutputItem},
     project::{
         AppAuth, ProjectCreateArgs, ProjectListOutputItem, ProjectMemberListOutputItem,
         ProjectMemberSetArgs, Role,
@@ -495,7 +495,9 @@ async fn turn(
     let model_key = headers
         .get(MODEL_KEY_HEADER)
         .and_then(|key| key.to_str().ok());
-    let deltas = project.run_stream(agent, id, query, model_key).await?;
+    let interrupts = (headers.get(INTERRUPT_HEADER)).is_some_and(|value| value == "true");
+    let deltas = project.start_stream(agent, id, query, model_key, interrupts);
+    let deltas = deltas.await?;
     let events = deltas.map(|delta| {
         let event = match delta {
             Ok(delta) => {
