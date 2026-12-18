@@ -119,6 +119,12 @@ impl Message {
         self
     }
 
+    /// Whether it is the assistant's and calls no tool, which is what ends a turn.
+    pub fn ends_turn(&self) -> bool {
+        let calls = self.tool_calls.as_ref();
+        self.role == Role::Assistant && calls.is_none_or(|calls| calls.is_empty())
+    }
+
     pub fn with_tool_calls(
         mut self,
         tool_calls: impl IntoIterator<Item = impl Into<Part>>,
@@ -195,6 +201,15 @@ impl fmt::Display for MessageOutput {
         let s = serde_json::to_string(self).map_err(|_| fmt::Error)?;
         write!(f, "MessageOutput {}", s)
     }
+}
+
+/// Where the latest turn begins in `messages`: after the last message of the assistant's that
+/// calls no tool and has a message after it, which is what ends a turn before the latest, or
+/// at the first message with none. A user message is no boundary, since one may come in the
+/// middle of a turn.
+pub fn turn_start(messages: &[Message]) -> usize {
+    let before = &messages[..messages.len().saturating_sub(1)];
+    (before.iter().rposition(Message::ends_turn)).map_or(0, |at| at + 1)
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 use crate::{
     agent::AgentState,
-    message::{Part, Role},
+    message::{Message, Part, Role},
 };
 
 use super::TruncationPolicy;
@@ -15,11 +15,13 @@ pub(super) const TOOL_RESULT_PLACEHOLDER: &str = "[context truncated]";
 /// says. No message is removed, and a tool result keeps its id, since APIs such as Claude's
 /// refuse a call without its result. Images a person attached are left alone.
 ///
-/// Only for the start of a turn, with the query already in the history: Claude refuses a
-/// thinking block handed back once anything before it has changed, and at turn start none
-/// follows, since the backends replay thinking only after the last user message.
+/// Only what is before the turn in progress is replaced: Claude refuses a thinking block
+/// handed back once anything before it has changed, and the backends replay the thinking of
+/// that turn alone. A turn begins after an assistant's message that calls no tool, so one a
+/// user message came into the middle of, or one that was cut short and goes on, is whole.
 pub(super) fn truncate_history(state: &mut AgentState, policy: &TruncationPolicy) {
-    let history = &mut state.history;
+    let turn = crate::message::turn_start(&state.history);
+    let history = &mut state.history[..turn];
     // Past `max_images` images in tool results, the oldest go until
     // `preserve_recent_images` remain: many at once, so the prompt cache breaks once in
     // several turns rather than every turn.
@@ -44,19 +46,26 @@ pub(super) fn truncate_history(state: &mut AgentState, policy: &TruncationPolicy
     }
 
     // Once the last call read past `max_input_tokens`, the tool results before the
-    // latest `preserve_recent_turns` user turns lose their contents. A turn counts from
-    // its user message, since one turn may hold many assistant messages; with fewer turns
-    // than that, nothing changes.
+    // latest `preserve_recent_turns` turns lose their contents, the turn in progress counted
+    // as the latest; with fewer turns than that, nothing changes.
     if policy.max_input_tokens == 0 || state.context_tokens.unwrap_or(0) <= policy.max_input_tokens
     {
         return;
     }
-    let users = history
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| m.role == Role::User);
-    let Some((preserve_from, _)) = users.rev().nth(policy.preserve_recent_turns.max(1) - 1) else {
-        return;
+    // Each turn before it begins where a user message follows the turn before, or nothing but
+    // the system message.
+    let begins = |at: usize| {
+        let after = |last: &Message| last.role == Role::System || last.ends_turn();
+        history[at].role == Role::User && history[..at].last().is_none_or(after)
+    };
+    let begun: Vec<usize> = (0..history.len()).filter(|at| begins(*at)).collect();
+    let earlier = policy.preserve_recent_turns.max(1) - 1;
+    let preserve_from = match earlier {
+        0 => history.len(),
+        earlier => match begun.iter().rev().nth(earlier - 1) {
+            Some(at) => *at,
+            None => return,
+        },
     };
     for message in &mut history[..preserve_from] {
         if message.role == Role::Tool {
