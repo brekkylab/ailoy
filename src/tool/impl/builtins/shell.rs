@@ -107,7 +107,14 @@ pub fn get_shell_tool_desc() -> ToolDesc {
 }
 
 pub fn get_shell_tool_func() -> ToolFunc {
-    tool_func!(async |args: Value, sandbox: &Sandbox| -> Value {
+    get_shell_tool_func_in(Vec::new(), None)
+}
+
+/// The shell tool with an environment exported to each command and a working directory it runs in,
+/// created if it is not there: for an embedder that gives its sandbox a scratch directory or a
+/// fixed environment of its own. An empty environment and `None` give the plain [shell](get_shell_tool_func).
+pub fn get_shell_tool_func_in(env: Vec<(String, String)>, cwd: Option<String>) -> ToolFunc {
+    tool_func!(async |args: Value, sandbox: &Sandbox| -> Value with [env = env.clone(), cwd = cwd.clone()] {
         let cmd = match args.pointer("/cmd").and_then(|v| v.as_str()) {
             Some(c) => c.to_string(),
             None => {
@@ -129,7 +136,14 @@ pub fn get_shell_tool_func() -> ToolFunc {
 
         // virtx consults no shell, so asking for shell semantics means asking for a
         // shell.
-        let out = match crate::console::exec(sandbox, ["sh", "-c", cmd.as_str()], timeout_ms).await
+        let out = match crate::console::exec_in(
+            sandbox,
+            ["sh", "-c", cmd.as_str()],
+            timeout_ms,
+            env,
+            cwd,
+        )
+        .await
         {
             // A killed command has no exit code of its own.
             Ok(out) if out.reason.is_some() => {

@@ -22,7 +22,8 @@ pub struct ExecOutput {
 }
 
 /// Run `argv` in `sandbox`, without a shell, and wait for it to end; killed after
-/// `timeout_ms`.
+/// `timeout_ms`. Runs with the sandbox's own environment and working directory; see
+/// [`exec_in`] to add environment or choose a directory.
 pub async fn exec<I, S>(
     sandbox: &Sandbox,
     argv: I,
@@ -32,8 +33,26 @@ where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
+    exec_in(sandbox, argv, timeout_ms, Vec::new(), None).await
+}
+
+/// Like [`exec`], but with extra `env` set for the command (on top of the sandbox's own) and a
+/// working directory `cwd` to run it in, created in the sandbox if it is not there yet.
+pub async fn exec_in<I, S>(
+    sandbox: &Sandbox,
+    argv: I,
+    timeout_ms: Option<u64>,
+    env: Vec<(String, String)>,
+    cwd: Option<String>,
+) -> Result<ExecOutput, Error>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
     let mut args = SandboxExecArgs::new(argv);
     args.timeout_ms = timeout_ms;
+    args.env = env.into_iter().collect();
+    args.cwd = cwd;
     let mut log = sandbox.exec(&args).log();
     let mut out = ExecOutput::default();
     while let Some(entry) = log.next().await {
