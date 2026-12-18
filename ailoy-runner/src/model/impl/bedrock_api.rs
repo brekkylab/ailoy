@@ -567,14 +567,11 @@ fn parse_frame(frame: &Frame) -> anyhow::Result<Option<MessageDeltaOutput>> {
 /// The conversation as Converse `messages`. System messages go in `system` instead. Tool
 /// results become user turns, and consecutive turns of one role are merged, since Converse
 /// requires users and the assistant to alternate. Thinking is replayed, when
-/// `replay_thinking`, only on assistant turns after the last user message, as Claude
+/// `replay_thinking`, only on the assistant's messages of the latest turn, as Claude
 /// requires; other models are not sent it, since some echo it back as text. Redacted
 /// reasoning (`redactedContent`) is not kept, since `Message` has no place for it.
 fn conversation(messages: &[Message], replay_thinking: bool) -> anyhow::Result<Value> {
-    let last_user = messages
-        .iter()
-        .rposition(|m| m.role == Role::User)
-        .unwrap_or(messages.len());
+    let turn = crate::message::turn_start(messages);
     let mut turns: Vec<(&'static str, Vec<Value>)> = Vec::new();
     for (i, msg) in messages.iter().enumerate() {
         let (role, blocks) = match msg.role {
@@ -603,9 +600,7 @@ fn conversation(messages: &[Message], replay_thinking: bool) -> anyhow::Result<V
                 // Thinking whose text was omitted comes back empty but signed, and goes
                 // back as is.
                 let thinking = msg.thinking.as_deref().unwrap_or_default();
-                if replay_thinking
-                    && i > last_user
-                    && (!thinking.is_empty() || msg.signature.is_some())
+                if replay_thinking && i >= turn && (!thinking.is_empty() || msg.signature.is_some())
                 {
                     let mut text = to_value!({"text": thinking});
                     if let Some(sig) = &msg.signature {

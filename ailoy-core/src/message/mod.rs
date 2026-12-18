@@ -11,7 +11,7 @@ mod tool_result;
 
 pub use delta::{Delta, DeltaError};
 pub use marshal::{Marshal, Marshaled, Unmarshal, Unmarshaled};
-pub use message::{FinishReason, Message, MessageOutput, Role, TokenUsage};
+pub use message::{FinishReason, Message, MessageOutput, Role, TokenUsage, turn_start};
 pub use message_delta::{MessageDelta, MessageDeltaOutput, into_messages};
 pub use part::{Part, PartFunction, PartImage};
 pub use part_delta::{PartDelta, PartDeltaFunction};

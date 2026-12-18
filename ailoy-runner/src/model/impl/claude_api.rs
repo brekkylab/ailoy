@@ -376,19 +376,16 @@ fn parse_usage(usage: &Value) -> Option<TokenUsage> {
 }
 
 /// Messages in the API's form. System messages go in the top-level `system` instead.
-/// Thinking is replayed only on assistant turns after the last user message, as the API
+/// Thinking is replayed only on the assistant's messages of the latest turn, as the API
 /// requires.
 fn marshal_messages(messages: &[Message]) -> Value {
-    let last_user = messages
-        .iter()
-        .rposition(|m| m.role == Role::User)
-        .unwrap_or(messages.len());
+    let turn = crate::message::turn_start(messages);
     Value::Array(
         messages
             .iter()
             .enumerate()
             .filter(|(_, m)| m.role != Role::System)
-            .map(|(i, m)| marshal_message(m, i > last_user))
+            .map(|(i, m)| marshal_message(m, i >= turn))
             .collect(),
     )
 }
