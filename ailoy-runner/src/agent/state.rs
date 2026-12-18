@@ -161,6 +161,43 @@ mod tests {
         assert_eq!(crate::message::turn_start(&state.history), 5);
     }
 
+    /// A file is remembered no longer once the result of the call that read it is replaced:
+    /// the model does not have what it read to change the file by.
+    #[test]
+    fn test_a_file_whose_read_is_truncated_is_forgotten() {
+        let seen = |read_by: &str| ailoy_core::agent::SeenFile {
+            etag: "e".to_owned(),
+            read_by: Some(read_by.to_owned()),
+        };
+        let history = [
+            sys(),
+            user("u1"),
+            call("c1"),
+            result("c1"),
+            asst("a1"),
+            user("u2"),
+            call("c2"),
+            result("c2"),
+            asst("a2"),
+            user("u3"),
+        ];
+        let mut state = AgentState::new().with_history(history);
+        state.context_tokens = Some(200);
+        state.files = [
+            ("old".to_owned(), seen("c1")),
+            ("new".to_owned(), seen("c2")),
+        ]
+        .into();
+        let policy = TruncationPolicy {
+            max_input_tokens: 100,
+            preserve_recent_turns: 2,
+            ..Default::default()
+        };
+        truncate_history(&mut state, &policy);
+        assert_eq!(truncated(&state.history), [true, false]);
+        assert_eq!(state.files.keys().collect::<Vec<_>>(), ["new"]);
+    }
+
     /// The tool results of the turns before the latest `preserve_recent_turns` lose their
     /// contents and keep their ids; no message goes. Turns count from user messages, so a
     /// turn of several assistant messages is one.
