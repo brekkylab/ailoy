@@ -308,7 +308,29 @@ impl Client {
         query: &Message,
     ) -> impl Stream<Item = Result<MessageDeltaOutput, Error>> + Send + 'a {
         let (agent, id) = (segment(agent.as_ref()), segment(id.as_ref()));
-        super::run_stream(&self.inner, format!("/agents/{agent}/sessions/{id}"), query)
+        super::run_stream(
+            &self.inner,
+            format!("/agents/{agent}/sessions/{id}"),
+            query,
+            false,
+        )
+    }
+
+    /// [`run_stream`](Self::run_stream), the turn the session has running cancelled first: its
+    /// stream ends as cancelled, and the turn on `query` takes its place.
+    pub fn interrupt_stream<'a>(
+        &'a self,
+        agent: impl AsRef<str>,
+        id: impl AsRef<str>,
+        query: &Message,
+    ) -> impl Stream<Item = Result<MessageDeltaOutput, Error>> + Send + 'a {
+        let (agent, id) = (segment(agent.as_ref()), segment(id.as_ref()));
+        super::run_stream(
+            &self.inner,
+            format!("/agents/{agent}/sessions/{id}"),
+            query,
+            true,
+        )
     }
 }
 

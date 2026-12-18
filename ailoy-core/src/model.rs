@@ -77,6 +77,10 @@ pub struct ModelKeyPutArgs {
 /// sends it with every request by the headers it is connected with.
 pub const MODEL_KEY_HEADER: &str = "ailoy-model-key";
 
+/// The header a run carries as `true` to cancel the turn its session has running and begin
+/// one in its place.
+pub const INTERRUPT_HEADER: &str = "ailoy-interrupt";
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

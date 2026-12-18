@@ -94,7 +94,16 @@ impl AppClient {
         &'a self,
         query: &Message,
     ) -> impl Stream<Item = Result<MessageDeltaOutput, Error>> + Send + 'a {
-        super::run_stream(self.inner(), self.path(), query)
+        super::run_stream(self.inner(), self.path(), query, false)
+    }
+
+    /// [`run_stream`](Self::run_stream), the turn the session has running cancelled first: its
+    /// stream ends as cancelled, and the turn on `query` takes its place.
+    pub fn interrupt_stream<'a>(
+        &'a self,
+        query: &Message,
+    ) -> impl Stream<Item = Result<MessageDeltaOutput, Error>> + Send + 'a {
+        super::run_stream(self.inner(), self.path(), query, true)
     }
 
     /// Remove the session, and with it its sandbox, answering once they are.

@@ -15,11 +15,13 @@ use sse_stream::SseStream;
 use crate::message::{Message, MessageDeltaOutput};
 
 /// Run one turn of the session at `path` on `query`, through `inner`, and stream what it
-/// produces, one delta each, ending on the error a turn that fails partway ends with.
+/// produces, one delta each, ending on the error a turn that fails partway ends with. If
+/// `interrupt`, the turn the session has running is cancelled first.
 fn run_stream<'a>(
     inner: &'a http_over_x::Client,
     path: String,
     query: &Message,
+    interrupt: bool,
 ) -> impl Stream<Item = Result<MessageDeltaOutput, Error>> + Send + 'a {
     let body = serde_json::to_vec(query);
     async_stream::try_stream! {
@@ -27,6 +29,7 @@ fn run_stream<'a>(
         let request = http::Request::post(&path)
             .header(http::header::ACCEPT, "text/event-stream")
             .header(http::header::CONTENT_TYPE, "application/json")
+            .header(crate::model::INTERRUPT_HEADER, interrupt.to_string())
             .body(full(body))
             .map_err(|e| Error::Client(format!("not a request: {e}")))?;
         let response = inner.send(request).await?;
