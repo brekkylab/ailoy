@@ -13,10 +13,14 @@ use std::{
 };
 
 pub use ailoy_core::swarm::{
-    MemberInfo, MemberSpec, MessageTag, MessengerPostArgs, MessengerReadArgs, MessengerReadOutput,
-    SwarmCreateArgs, SwarmInfo, SwarmMessage, SwarmState,
+    Member, MemberInfo, MemberSpec, MessageTag, MessengerPostArgs, MessengerReadArgs,
+    MessengerReadOutput, SwarmCreateArgs, SwarmInfo, SwarmMessage, SwarmRecord, SwarmState,
 };
-use futures::channel::{mpsc, oneshot};
+use futures::{
+    FutureExt as _,
+    channel::{mpsc, oneshot},
+    future::BoxFuture,
+};
 #[cfg(test)]
 pub(crate) use messenger::tests;
 pub use messenger::{ALL, APP, Author, Messenger, is_name_char};
@@ -30,11 +34,18 @@ const GUIDE: &str = include_str!("guide.md");
 /// What a tool reaches of the swarm its session is a member of.
 pub trait SwarmHandle: Send + Sync {
     fn messenger(&self) -> &Messenger;
+
+    /// Wait until what was written and changed so far is kept and those it concerns are told.
+    fn settle(&self) -> BoxFuture<'static, ()>;
 }
 
 impl SwarmHandle for Messenger {
     fn messenger(&self) -> &Messenger {
         self
+    }
+
+    fn settle(&self) -> BoxFuture<'static, ()> {
+        futures::future::ready(()).boxed()
     }
 }
 
@@ -54,19 +65,13 @@ impl std::fmt::Debug for SwarmMember {
     }
 }
 
-/// A member of a swarm, and the session it runs in.
-#[derive(Clone, Debug)]
-pub struct Member {
-    pub name: String,
-    /// The agent it runs as.
-    pub agent: String,
-    /// The id of its session.
-    pub session: String,
-}
-
-/// What a swarm's messenger hands on to its members' queues.
+/// What a swarm hands on, in order, to be kept and to its members' queues.
 pub enum Notice {
-    /// `message`, for the queue of the member `member`.
+    /// A message written to its messenger, to keep.
+    Keep(SwarmMessage),
+    /// The swarm, but its messages, changed: to keep as it is now.
+    Save,
+    /// `message`, for the queue of the member `member`, once what came before it is kept.
     Notify { member: String, message: Message },
     /// Answered once everything before it is handed on.
     Flush(oneshot::Sender<()>),
@@ -97,12 +102,14 @@ impl Swarm {
         let messenger = {
             let (notices, quiet) = (notices.clone(), quiet.clone());
             let names = members.iter().map(|member| member.name.clone());
+            let kept = notices.clone();
             Messenger::new(names, move |member: &str, message: Message| {
                 if !quiet.load(Ordering::SeqCst) {
                     let member = member.to_owned();
                     let _ = notices.unbounded_send(Notice::Notify { member, message });
                 }
             })
+            .on_post(move |message| drop(kept.unbounded_send(Notice::Keep(message.clone()))))
         };
         let listed: Vec<String> = (members.iter())
             .map(|member| format!("- {}", member.name))
@@ -149,6 +156,15 @@ impl Swarm {
         };
     }
 
+    /// The swarm as it is kept, as it is now.
+    pub fn record(&self) -> SwarmRecord {
+        SwarmRecord {
+            id: self.id.clone(),
+            members: self.members.clone(),
+            read: self.messenger.positions(),
+        }
+    }
+
     /// From now on a message notifies nobody, or, not `quiet`, the members it names again.
     pub fn set_quiet(&self, quiet: bool) {
         self.quiet.store(quiet, Ordering::SeqCst);
@@ -166,6 +182,19 @@ impl Swarm {
 impl SwarmHandle for Swarm {
     fn messenger(&self) -> &Messenger {
         &self.messenger
+    }
+
+    fn settle(&self) -> BoxFuture<'static, ()> {
+        let notices = self.notices.clone();
+        async move {
+            let (done, settled) = oneshot::channel();
+            let sent = notices.unbounded_send(Notice::Save).is_ok()
+                && notices.unbounded_send(Notice::Flush(done)).is_ok();
+            if sent {
+                let _ = settled.await;
+            }
+        }
+        .boxed()
     }
 }
 

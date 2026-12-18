@@ -1,6 +1,8 @@
 //! A swarm, as data: several agents working on one job, each a member with a session of its
 //! own, and the messages of the messenger they share.
 
+use std::collections::BTreeMap;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -45,6 +47,31 @@ pub struct SwarmInfo {
 
     /// `idle` where no member is running.
     pub state: SwarmState,
+}
+
+/// A member of a swarm, and the session it runs in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Member {
+    pub name: String,
+
+    /// The agent it runs as.
+    pub agent: String,
+
+    /// The id of its session.
+    pub session: String,
+}
+
+/// A swarm as it is kept: all of it but the messages of its messenger, which are kept one by
+/// one as they are written.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SwarmRecord {
+    pub id: String,
+
+    pub members: Vec<Member>,
+
+    /// The index of the last message each member has read, by its name.
+    #[serde(default)]
+    pub read: BTreeMap<String, u64>,
 }
 
 /// A member of a swarm, as the server answers it.

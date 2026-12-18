@@ -5,20 +5,28 @@
 //! <root>/agents/<name>/sessions/<id>.json
 //! <root>/mcp-servers/<name>.json
 //! <root>/model-keys/<org>.json
+//! <root>/swarms/<id>/swarm.json
+//! <root>/swarms/<id>/messages.jsonl
 //! ```
 //!
 //! A name or an id is a path segment as it is, but for each byte other than an ASCII letter, a
 //! digit, `-` or `_`, written `%XX`: none is `.` or `..`, nor holds a separator. A file is
-//! written whole, to a file beside it that is then renamed over it.
+//! written whole, to a file beside it that is then renamed over it; but a swarm's messages are
+//! one JSON object a line, each added at the end.
 
 use std::{
-    io,
+    io::{self, Write as _},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use ailoy_core::{agent::AgentPutArgs, message::Message, tool::MCPServerPutArgs};
-use ailoy_runner::agent::{AgentStore, SessionRecord};
+use ailoy_core::{
+    agent::AgentPutArgs,
+    message::Message,
+    swarm::{SwarmMessage, SwarmRecord},
+    tool::MCPServerPutArgs,
+};
+use ailoy_runner::agent::{AgentStore, KeptSwarm, SessionRecord};
 use anyhow::Context as _;
 use futures::future::{BoxFuture, FutureExt as _};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -128,6 +136,38 @@ fn mcp_server_path(root: &Path, name: &str) -> PathBuf {
 fn model_key_path(root: &Path, org: &str) -> PathBuf {
     root.join("model-keys")
         .join(format!("{}.json", encode(org)))
+}
+
+fn swarm_dir(root: &Path, id: &str) -> PathBuf {
+    root.join("swarms").join(encode(id))
+}
+
+fn swarm_path(root: &Path, id: &str) -> PathBuf {
+    swarm_dir(root, id).join("swarm.json")
+}
+
+fn swarm_messages_path(root: &Path, id: &str) -> PathBuf {
+    swarm_dir(root, id).join("messages.jsonl")
+}
+
+/// The messages the file at `path` holds, one a line; none where there is no file. A last
+/// line cut short, as by a write that did not end, is left out.
+fn read_messages(path: &Path) -> anyhow::Result<Vec<SwarmMessage>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let lines: Vec<&str> = text.lines().filter(|line| !line.is_empty()).collect();
+    let mut messages = Vec::with_capacity(lines.len());
+    for (at, line) in lines.iter().enumerate() {
+        match serde_json::from_str(line) {
+            Ok(message) => messages.push(message),
+            Err(_) if at + 1 == lines.len() => {}
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+    Ok(messages)
 }
 
 fn now() -> u128 {
@@ -459,6 +499,69 @@ impl AgentStore for FileStore {
     fn remove_model_key<'a>(&'a self, org: &'a str) -> BoxFuture<'a, anyhow::Result<bool>> {
         let path = model_key_path(&self.root, org);
         self.run(true, move |_| remove(&path))
+    }
+
+    fn put_swarm<'a>(&'a self, swarm: &'a SwarmRecord) -> BoxFuture<'a, anyhow::Result<()>> {
+        let (path, swarm) = (swarm_path(&self.root, &swarm.id), swarm.clone());
+        self.run(true, move |_| write(&path, &swarm))
+    }
+
+    fn append_swarm_message<'a>(
+        &'a self,
+        id: &'a str,
+        message: &'a SwarmMessage,
+    ) -> BoxFuture<'a, anyhow::Result<()>> {
+        let path = swarm_messages_path(&self.root, id);
+        let line = serde_json::to_string(message);
+        self.run(true, move |_| {
+            let appended = || -> io::Result<()> {
+                std::fs::create_dir_all(path.parent().expect("a file is in a directory"))?;
+                let mut file =
+                    (std::fs::OpenOptions::new().create(true).append(true)).open(&path)?;
+                file.write_all(format!("{}\n", line?).as_bytes())
+            };
+            appended().with_context(|| format!("writing {}", path.display()))
+        })
+    }
+
+    fn get_swarm<'a>(&'a self, id: &'a str) -> BoxFuture<'a, anyhow::Result<Option<KeptSwarm>>> {
+        let id = id.to_owned();
+        self.run(false, move |root| {
+            let Some(swarm) = read::<SwarmRecord>(&swarm_path(root, &id))? else {
+                return Ok(None);
+            };
+            Ok(Some((
+                swarm,
+                read_messages(&swarm_messages_path(root, &id))?,
+            )))
+        })
+    }
+
+    fn list_swarms(&self) -> BoxFuture<'_, anyhow::Result<Vec<String>>> {
+        self.run(false, |root| {
+            let entries = match std::fs::read_dir(root.join("swarms")) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(e) => return Err(e).context("reading the swarms"),
+            };
+            let mut ids = Vec::new();
+            for entry in entries {
+                if let Some(swarm) = read::<SwarmRecord>(&entry?.path().join("swarm.json"))? {
+                    ids.push(swarm.id);
+                }
+            }
+            ids.sort();
+            Ok(ids)
+        })
+    }
+
+    fn remove_swarm<'a>(&'a self, id: &'a str) -> BoxFuture<'a, anyhow::Result<bool>> {
+        let dir = swarm_dir(&self.root, id);
+        self.run(true, move |_| match std::fs::remove_dir_all(&dir) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e).with_context(|| format!("removing {}", dir.display())),
+        })
     }
 }
 

@@ -3,6 +3,7 @@
 //! so no argument says who writes or reads.
 
 use ailoy_core::swarm::{MessengerPostArgs, MessengerReadArgs};
+use futures::StreamExt as _;
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{
@@ -42,7 +43,8 @@ pub(crate) fn swarm_tool_names() -> Vec<&'static str> {
 }
 
 /// A tool that does `body` with its arguments as `A`, as the member of a swarm its session is:
-/// an error result where the arguments are not an `A`, or the session is no member.
+/// an error result where the arguments are not an `A`, or the session is no member. It
+/// answers once what it wrote and changed is kept.
 fn member_tool<A: DeserializeOwned>(
     body: impl Fn(A, &SwarmMember) -> Result<Value, String> + Send + Sync + 'static,
 ) -> ToolFunc {
@@ -53,7 +55,15 @@ fn member_tool<A: DeserializeOwned>(
                 .and_then(|args| body(args, member)),
             None => Err("this session is no member of a swarm".to_owned()),
         };
-        __private::message_to_stream(__private::result_message(id, result))
+        let settled = cx.swarm.as_ref().map(|member| member.swarm.settle());
+        let message = __private::result_message(id, result);
+        let settled = async move {
+            if let Some(settled) = settled {
+                settled.await;
+            }
+            message
+        };
+        (futures::stream::once(settled).flat_map(__private::message_to_stream)).boxed()
     })
 }
 
