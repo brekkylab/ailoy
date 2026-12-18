@@ -483,7 +483,7 @@ async fn post_swarm_message(
     body: Bytes,
 ) -> Result<Response, Refused> {
     let args: MessengerPostArgs = Refused::args(&body)?;
-    let message = project.post_swarm_message(&id, args)?;
+    let message = project.post_swarm_message(&id, args).await?;
     Ok((StatusCode::CREATED, Json(message)).into_response())
 }
 

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use ailoy_core::{
     agent::{AgentPutArgs, AgentState},
     message::Message,
+    swarm::{SwarmMessage, SwarmRecord},
     tool::MCPServerPutArgs,
     webhook::WebhookPutArgs,
 };
@@ -146,9 +147,31 @@ pub trait AgentStore: Send + Sync {
 
     /// Keep the webhook `name` no longer: `false` where none is kept under it.
     fn remove_webhook<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<bool>>;
+
+    /// Keep `swarm` under its id, in place of what is kept of it but its messages.
+    fn put_swarm<'a>(&'a self, swarm: &'a SwarmRecord) -> BoxFuture<'a, Result<()>>;
+
+    /// Keep `message` after the messages kept of the swarm `id`.
+    fn append_swarm_message<'a>(
+        &'a self,
+        id: &'a str,
+        message: &'a SwarmMessage,
+    ) -> BoxFuture<'a, Result<()>>;
+
+    /// The swarm kept under `id`, and its messages in the order kept.
+    fn get_swarm<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<KeptSwarm>>>;
+
+    /// The id of every swarm kept.
+    fn list_swarms(&self) -> BoxFuture<'_, Result<Vec<String>>>;
+
+    /// Keep the swarm `id` no longer, nor its messages: `false` where none is kept under it.
+    fn remove_swarm<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<bool>>;
 }
 
 type Result<T> = anyhow::Result<T>;
+
+/// A swarm as it is kept, and its messages in the order kept.
+pub type KeptSwarm = (SwarmRecord, Vec<SwarmMessage>);
 
 /// Agents, sessions, MCP servers and model keys kept in memory, gone with the process.
 #[derive(Default)]
@@ -157,7 +180,12 @@ pub struct MemoryStore {
     mcp_servers: Mutex<IndexMap<String, MCPServerPutArgs>>,
     model_keys: Mutex<IndexMap<String, String>>,
     webhooks: Mutex<IndexMap<String, WebhookPutArgs>>,
+    /// Each swarm, once put, and its messages, by its id.
+    swarms: Mutex<IndexMap<String, KeptInMemory>>,
 }
+
+/// A swarm kept in memory, once put, and its messages.
+type KeptInMemory = (Option<SwarmRecord>, Vec<SwarmMessage>);
 
 /// An agent kept in memory, and its sessions by id.
 struct Kept {
@@ -372,6 +400,43 @@ impl AgentStore for MemoryStore {
 
     fn remove_webhook<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<bool>> {
         let removed = self.webhooks.lock().unwrap().shift_remove(name);
+        futures::future::ready(Ok(removed.is_some())).boxed()
+    }
+
+    fn put_swarm<'a>(&'a self, swarm: &'a SwarmRecord) -> BoxFuture<'a, Result<()>> {
+        let mut swarms = self.swarms.lock().unwrap();
+        swarms.entry(swarm.id.clone()).or_default().0 = Some(swarm.clone());
+        futures::future::ready(Ok(())).boxed()
+    }
+
+    fn append_swarm_message<'a>(
+        &'a self,
+        id: &'a str,
+        message: &'a SwarmMessage,
+    ) -> BoxFuture<'a, Result<()>> {
+        let mut swarms = self.swarms.lock().unwrap();
+        let kept = swarms.entry(id.to_owned()).or_default();
+        kept.1.push(message.clone());
+        futures::future::ready(Ok(())).boxed()
+    }
+
+    fn get_swarm<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<KeptSwarm>>> {
+        let swarms = self.swarms.lock().unwrap();
+        let kept = swarms
+            .get(id)
+            .and_then(|(swarm, messages)| Some((swarm.clone()?, messages.clone())));
+        futures::future::ready(Ok(kept)).boxed()
+    }
+
+    fn list_swarms(&self) -> BoxFuture<'_, Result<Vec<String>>> {
+        let swarms = self.swarms.lock().unwrap();
+        let put = swarms.iter().filter(|(_, (swarm, _))| swarm.is_some());
+        let ids = put.map(|(id, _)| id.clone()).collect();
+        futures::future::ready(Ok(ids)).boxed()
+    }
+
+    fn remove_swarm<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<bool>> {
+        let removed = self.swarms.lock().unwrap().shift_remove(id);
         futures::future::ready(Ok(removed.is_some())).boxed()
     }
 }

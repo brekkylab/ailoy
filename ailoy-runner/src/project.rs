@@ -1284,7 +1284,7 @@ impl Project {
             let _ = swarm
                 .messenger()
                 .post(author, vec![MessageTag::Note], &said);
-            swarm.flush().await;
+            swarm.settle().await;
             let emptied = project.store().dequeue_messages(&agent, &id, usize::MAX);
             if let Err(e) = emptied.await {
                 log::warn!("emptying the queue of the session '{id}': {e:#}");
@@ -1401,32 +1401,68 @@ impl Project {
         }
 
         let id = uuid::Uuid::new_v4().to_string();
-        let (swarm, mut notices) = Swarm::new(id.clone(), members, args.guide.as_deref());
+        let (swarm, notices) = Swarm::new(id.clone(), members, args.guide.as_deref());
         let swarm = Arc::new(swarm);
         self.swarms.lock().unwrap().insert(id, swarm.clone());
 
-        // Hands each notice on in order, until the swarm, which sends them, is removed. It
-        // holds the swarm weakly, so that removing it ends this.
-        let (project, members) = (self.clone(), Arc::downgrade(&swarm));
+        self.serve_swarm(&swarm, notices);
+        swarm.settle().await;
+        self.swarm_info(&swarm).await
+    }
+
+    /// Hand on what `swarm` sends as `notices`, in order, until it is removed: each message
+    /// kept as it is written, the swarm kept as it changes, and a member told only once what
+    /// came before is kept, so that what it is told of is there to read.
+    fn serve_swarm(
+        &self,
+        swarm: &Arc<Swarm>,
+        mut notices: futures::channel::mpsc::UnboundedReceiver<Notice>,
+    ) {
+        // Holds the swarm weakly, so that removing it ends this.
+        let (project, id, served) = (self.clone(), swarm.id.clone(), Arc::downgrade(swarm));
         tokio::spawn(async move {
+            let mut told: Vec<(String, Message)> = Vec::new();
             while let Some(notice) = notices.next().await {
-                match notice {
-                    Notice::Notify { member, message } => {
-                        let Some(swarm) = members.upgrade() else {
-                            break;
-                        };
-                        let Some(to) = swarm.member(&member) else {
-                            continue;
-                        };
-                        if let Err(e) = project.enqueue(&to.agent, &to.session, message).await {
-                            log::warn!("notifying the member '{member}': {e}");
+                let Some(swarm) = served.upgrade() else {
+                    break;
+                };
+                let kept = project.swarms.lock().unwrap().contains_key(&id);
+                let tell = match notice {
+                    Notice::Keep(message) => {
+                        let appended = project.store().append_swarm_message(&id, &message);
+                        if kept && let Err(e) = appended.await {
+                            log::warn!("keeping a message of the swarm '{id}': {e:#}");
                         }
+                        None
                     }
-                    Notice::Flush(done) => drop(done.send(())),
+                    Notice::Notify { member, message } => {
+                        told.push((member, message));
+                        None
+                    }
+                    Notice::Save => {
+                        if kept && let Err(e) = project.store().put_swarm(&swarm.record()).await {
+                            log::warn!("keeping the swarm '{id}': {e:#}");
+                        }
+                        Some(None)
+                    }
+                    Notice::Flush(done) => Some(Some(done)),
+                };
+                let Some(done) = tell else {
+                    continue;
+                };
+                for (member, message) in told.drain(..) {
+                    let Some(to) = swarm.member(&member) else {
+                        continue;
+                    };
+                    if let Err(e) = project.enqueue(&to.agent, &to.session, message).await {
+                        log::warn!("notifying the member '{member}': {e}");
+                    }
+                }
+                if let Some(done) = done {
+                    let _ = done.send(());
                 }
             }
         });
-        self.swarm_info(&swarm).await
     }
 
     /// The swarm `id`: its members, and whether each is running.
@@ -1497,17 +1533,19 @@ impl Project {
             self.remove_session(&member.agent, &member.session).await?;
         }
         self.swarms.lock().unwrap().remove(id);
+        self.store().remove_swarm(id).await.map_err(Error::Store)?;
         Ok(())
     }
 
     /// Write a message to the messenger of the swarm `id`, as the app.
-    pub fn post_swarm_message(
+    pub async fn post_swarm_message(
         &self,
         id: &str,
         args: MessengerPostArgs,
     ) -> Result<SwarmMessage, Error> {
         let swarm = self.swarm(id)?;
         let posted = (swarm.messenger()).post(Author::App, args.tags, &args.text);
+        swarm.settle().await;
         posted.map_err(Error::InvalidArgs)
     }
 

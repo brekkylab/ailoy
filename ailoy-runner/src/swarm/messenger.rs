@@ -1,4 +1,7 @@
-use std::{collections::HashMap, sync::Mutex};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Mutex,
+};
 
 use ailoy_core::{
     message::{Message, Part, Role},
@@ -47,12 +50,16 @@ impl Author<'_> {
 /// Told each member a message names, with the notification for its queue.
 type Notify = Box<dyn Fn(&str, Message) + Send + Sync>;
 
+/// Told each message as it is written, in the order written.
+type Posted = Box<dyn Fn(&SwarmMessage) + Send + Sync>;
+
 /// A swarm's messenger: the messages its members and the app write, in the order written,
 /// none changed or removed, and how far each member has read. A member a message names as
 /// `@name` in its text is notified of it.
 pub struct Messenger {
     members: Vec<String>,
     notify: Notify,
+    posted: Option<Posted>,
     inner: Mutex<Inner>,
 }
 
@@ -73,8 +80,24 @@ impl Messenger {
         Messenger {
             members: members.into_iter().map(Into::into).collect(),
             notify: Box::new(notify),
+            posted: None,
             inner: Default::default(),
         }
+    }
+
+    /// Tell `posted` each message as it is written, in the order written, before any member
+    /// it names is notified.
+    pub fn on_post(mut self, posted: impl Fn(&SwarmMessage) + Send + Sync + 'static) -> Self {
+        self.posted = Some(Box::new(posted));
+        self
+    }
+
+    /// The index of the last message each member has read, by its name.
+    pub fn positions(&self) -> BTreeMap<String, u64> {
+        let inner = self.inner.lock().unwrap();
+        (inner.read.iter())
+            .map(|(member, index)| (member.clone(), *index))
+            .collect()
     }
 
     /// Write `text`, marked with `tags`, as `author`'s, and notify the members it names.
@@ -100,6 +123,10 @@ impl Messenger {
                 text: text.to_owned(),
             };
             inner.messages.push(message.clone());
+            // Under the lock, so that the messages are told in the order of their indexes.
+            if let Some(posted) = &self.posted {
+                posted(&message);
+            }
             message
         };
         for member in self.named(&message) {
