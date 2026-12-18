@@ -284,6 +284,18 @@ impl Client {
         self.inner.delete(&path).await
     }
 
+    /// Cancel the turn running in the session `id` of the agent `agent`: answers once the
+    /// session has none running, its turn's stream ended on an error of code `cancelled`.
+    pub async fn cancel_session(
+        &self,
+        agent: impl AsRef<str>,
+        id: impl AsRef<str>,
+    ) -> Result<(), Error> {
+        let (agent, id) = (segment(agent.as_ref()), segment(id.as_ref()));
+        let path = format!("/agents/{agent}/sessions/{id}/cancel");
+        self.inner.post_empty(&path, &()).await
+    }
+
     /// Run one turn of the session `id` of the agent `agent` on `query`, and stream what it
     /// produces: the model's output as it is generated, and each tool's result whole, one delta
     /// each. The server keeps the session's history once the turn ends, read or not. Sent

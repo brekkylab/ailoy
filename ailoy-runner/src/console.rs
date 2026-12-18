@@ -22,7 +22,7 @@ pub struct ExecOutput {
 }
 
 /// Run `argv` in `sandbox`, without a shell, and wait for it to end; killed after
-/// `timeout_ms`.
+/// `timeout_ms`, or as this is dropped before it ends.
 pub async fn exec<I, S>(
     sandbox: &Sandbox,
     argv: I,
@@ -34,9 +34,12 @@ where
 {
     let mut args = SandboxExecArgs::new(argv);
     args.timeout_ms = timeout_ms;
-    let mut log = sandbox.exec(&args).log();
+    let mut running = Running {
+        log: sandbox.exec(&args).log(),
+        ended: false,
+    };
     let mut out = ExecOutput::default();
-    while let Some(entry) = log.next().await {
+    while let Some(entry) = running.log.next().await {
         match entry?.entry {
             SandboxJobEntry::Stdout(line) => push_line(&mut out.stdout, &line),
             SandboxJobEntry::Stderr(line) => push_line(&mut out.stderr, &line),
@@ -45,6 +48,7 @@ where
                 out.code = end.code;
                 out.timed_out = end.reason == Some(SandboxJobEndReason::Timeout);
                 out.reason = end.reason;
+                running.ended = true;
                 return Ok(out);
             }
             // An entry of a kind newer than this client says nothing a command's output holds.
@@ -55,6 +59,24 @@ where
         Source::Transport,
         "the command's log ended before it did".into(),
     ))
+}
+
+/// A command followed by its log, killed where this is dropped before it ended.
+struct Running {
+    log: virtx::JobLog<virtx::SandboxJob, SandboxJobEntry>,
+    ended: bool,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let (false, Some(job)) = (self.ended, self.log.job()) else {
+            return;
+        };
+        let kill = job.signal("SIGKILL");
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move { drop(kill.await) });
+        }
+    }
 }
 
 /// The whole file at `path` in `sandbox`, as a command names it.

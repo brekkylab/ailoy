@@ -32,7 +32,7 @@ use serde_json::json;
 
 use crate::{
     membership::Caller,
-    project::{Error, Project, Projects},
+    project::{Cancelled, Error, Project, Projects},
 };
 
 /// What `projects` serve to an app, `ailoy_core::AppClient`: a session started of an agent a
@@ -48,6 +48,7 @@ pub fn router(projects: Arc<Projects>) -> Router {
                 .post(run_app)
                 .delete(remove_app_session),
         )
+        .route("/sessions/{id}/cancel", post(cancel_app))
         .with_state(projects)
 }
 
@@ -92,6 +93,7 @@ pub fn admin_router(projects: Arc<Projects>) -> Router {
             "/agents/{name}/sessions/{id}",
             get(get_session).post(run).delete(remove_session),
         )
+        .route("/agents/{name}/sessions/{id}/cancel", post(cancel))
         .with_state(projects)
 }
 
@@ -410,6 +412,14 @@ async fn run(
     turn(&project, &headers, &agent, &id, &body).await
 }
 
+async fn cancel(
+    project: Project,
+    Path((agent, id)): Path<(String, String)>,
+) -> Result<StatusCode, Refused> {
+    project.cancel(&agent, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn create_app_session(
     project: Project,
     headers: HeaderMap,
@@ -453,6 +463,17 @@ async fn run_app(
     turn(&project, &headers, &agent, &id, &body).await
 }
 
+async fn cancel_app(
+    project: Project,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<StatusCode, Refused> {
+    let user = project.app_user(bearer(&headers)).await?;
+    let agent = project.agent_of(&user, &id).await?;
+    project.cancel(&agent, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// The bearer token `headers` carry, if they do.
 pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
     let authorization = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
@@ -462,7 +483,7 @@ pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
 /// One turn of the session `id` of the agent `agent` on the query `body` holds, its model called
 /// with the key `headers` carry where it is the client's, answered as an event stream, one
 /// `MessageDeltaOutput` per event; a failure partway is an `error` event,
-/// `{"error": {"code", "message"}}`.
+/// `{"error": {"code", "message"}}`, its code `cancelled` for a turn that was cancelled.
 async fn turn(
     project: &Project,
     headers: &HeaderMap,
@@ -482,7 +503,11 @@ async fn turn(
                 format!("data: {data}\n\n")
             }
             Err(e) => {
-                let error = json!({"error": {"code": "turn_failed", "message": format!("{e:#}")}});
+                let code = match e.is::<Cancelled>() {
+                    true => "cancelled",
+                    false => "turn_failed",
+                };
+                let error = json!({"error": {"code": code, "message": format!("{e:#}")}});
                 format!("event: error\ndata: {error}\n\n")
             }
         };
