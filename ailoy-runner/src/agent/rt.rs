@@ -215,6 +215,12 @@ impl AgentRuntime {
         (self.on_message)(&self.state);
     }
 
+    /// Close each tool call a turn that was given up left without a result, with one saying
+    /// so.
+    pub fn close_calls(&mut self) {
+        close_dangling_calls(&mut self.state.history);
+    }
+
     /// The whole conversation so far.
     pub fn history(&self) -> &[Message] {
         &self.state.history

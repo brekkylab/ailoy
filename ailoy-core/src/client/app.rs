@@ -79,6 +79,13 @@ impl AppClient {
         self.inner().get(&self.path()).await
     }
 
+    /// Cancel the turn running in the session: answers once it has none running, its turn's
+    /// stream ended on an error of code `cancelled`.
+    pub async fn cancel(&self) -> Result<(), Error> {
+        let path = format!("{}/cancel", self.path());
+        self.inner().post_empty(&path, &()).await
+    }
+
     /// Run one turn on `query`, and stream what it produces: the model's output as it is
     /// generated, and each tool's result whole, one delta each. The server keeps the session's
     /// history once the turn ends, read or not. Sent while the session has a turn running, `query`
