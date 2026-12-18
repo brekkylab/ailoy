@@ -24,10 +24,33 @@ pub(crate) fn tool_error(id: String, reason: impl std::fmt::Display) -> Message 
 type SandboxFn =
     dyn for<'a> Fn(Value, String, &'a Sandbox) -> BoxStream<'a, MessageOutput> + Send + Sync;
 
+/// What a tool is told of the session it is called in.
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct ToolContext {
+    /// The session's id.
+    pub session: String,
+}
+
+impl ToolContext {
+    /// The session `session`.
+    pub fn new(session: impl Into<String>) -> Self {
+        ToolContext {
+            session: session.into(),
+        }
+    }
+}
+
+/// A tool body that is told its session, for as long as its stream runs.
+#[rustfmt::skip]
+type SessionFn =
+    dyn for<'a> Fn(Value, String, &'a ToolContext) -> BoxStream<'a, MessageOutput> + Send + Sync;
+
 #[derive(Clone)]
 enum ToolFuncInner {
     Pure(Arc<dyn Fn(Value, String) -> BoxStream<'static, MessageOutput> + Send + Sync>),
     WithSandbox(Arc<SandboxFn>),
+    WithSession(Arc<SessionFn>),
 }
 
 #[derive(Clone)]
@@ -66,12 +89,45 @@ impl ToolFunc {
         }
     }
 
+    /// Construct a [`ToolFunc`] from a closure that is told the session it is called in. The
+    /// returned stream's lifetime is tied to the borrow.
+    pub fn new_with_session<F>(f: F) -> Self
+    where
+        F: for<'a> Fn(Value, String, &'a ToolContext) -> BoxStream<'a, MessageOutput>
+            + Send
+            + Sync
+            + 'static,
+    {
+        Self {
+            inner: ToolFuncInner::WithSession(Arc::new(f)),
+        }
+    }
+
+    /// Whether this tool's inner closure takes the [`ToolContext`].
+    pub fn needs_session(&self) -> bool {
+        matches!(self.inner, ToolFuncInner::WithSession(_))
+    }
+
+    /// Invoke the tool in the session `cx` tells of, or `None` if it needs a sandbox.
+    pub fn call_in_session<'a>(
+        &self,
+        args: Value,
+        id: impl Into<String>,
+        cx: &'a ToolContext,
+    ) -> Option<BoxStream<'a, MessageOutput>> {
+        match &self.inner {
+            ToolFuncInner::Pure(f) => Some(f(args, id.into())),
+            ToolFuncInner::WithSession(f) => Some(f(args, id.into(), cx)),
+            ToolFuncInner::WithSandbox(_) => None,
+        }
+    }
+
     /// Whether this tool's inner closure takes the `&Sandbox`.
     pub fn needs_sandbox(&self) -> bool {
         matches!(self.inner, ToolFuncInner::WithSandbox(_))
     }
 
-    /// Invoke the tool without a sandbox, or `None` if it needs one.
+    /// Invoke the tool without a sandbox or a session, or `None` if it needs either.
     ///
     /// `None` for a sandbox tool, since a sandbox can't be fabricated.
     pub fn call_pure(
@@ -81,12 +137,14 @@ impl ToolFunc {
     ) -> Option<BoxStream<'static, MessageOutput>> {
         match &self.inner {
             ToolFuncInner::Pure(f) => Some(f(args, id.into())),
-            ToolFuncInner::WithSandbox(_) => None,
+            ToolFuncInner::WithSandbox(_) | ToolFuncInner::WithSession(_) => None,
         }
     }
 
     /// Invoke the tool. `sandbox` is always required; pure variants ignore it.
-    /// A caller with no sandbox to lend uses [`call_pure`](Self::call_pure).
+    /// A caller with no sandbox to lend uses [`call_pure`](Self::call_pure). A tool that needs
+    /// its session answers with an error: it is called with
+    /// [`call_in_session`](Self::call_in_session).
     pub fn call<'a>(
         &self,
         args: Value,
@@ -96,6 +154,10 @@ impl ToolFunc {
         match &self.inner {
             ToolFuncInner::Pure(f) => f(args, id.into()),
             ToolFuncInner::WithSandbox(f) => f(args, id.into(), sandbox),
+            ToolFuncInner::WithSession(_) => {
+                let error = tool_error(id.into(), "the tool needs the session it is called in");
+                __private::message_to_stream(error)
+            }
         }
     }
 }

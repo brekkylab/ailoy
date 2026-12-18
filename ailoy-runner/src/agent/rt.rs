@@ -23,7 +23,7 @@ use crate::{
     datatype::Value,
     message::{Delta as _, FinishReason, Message, MessageDeltaOutput, MessageOutput, Part, Role},
     model::{InferLangModel, LangModelOptions, RequestRefused},
-    tool::{BROWSER_ABIN, ToolDesc, ToolFunc, browser_tool_names, sandbox_tool_names},
+    tool::{BROWSER_ABIN, ToolContext, ToolDesc, ToolFunc, browser_tool_names, sandbox_tool_names},
 };
 
 /// The target of the events a turn reports its metrics by, as OpenTelemetry names them
@@ -73,6 +73,9 @@ pub struct AgentRuntime {
 
     /// The sandbox it works in, `state.sandbox_id`, which the sandbox tools run in.
     sandbox: Option<Sandbox>,
+
+    /// What its tools are told of the session as they are called.
+    cx: ToolContext,
 
     /// Told the state each time a turn adds a message to the history.
     on_message: Box<dyn FnMut(&AgentState) + Send + Sync>,
@@ -191,6 +194,7 @@ impl AgentRuntime {
         }
 
         Ok(Self {
+            cx: ToolContext::new(&state.id),
             model,
             options: spec.model_options.clone().unwrap_or_default(),
             tool_descs,
@@ -476,7 +480,7 @@ impl AgentRuntime {
     /// Run `calls` concurrently, yielding each result as a [`Role::Tool`] message as it
     /// finishes, one per call.
     fn call_tools(&self, calls: Vec<Part>) -> BoxStream<'static, anyhow::Result<Message>> {
-        let sandbox = self.sandbox.clone();
+        let (sandbox, cx) = (self.sandbox.clone(), self.cx.clone());
         calls
             .iter()
             .filter_map(Part::as_function)
@@ -497,6 +501,7 @@ impl AgentRuntime {
                     args.clone(),
                     tool,
                     sandbox.clone(),
+                    cx.clone(),
                 )
                 .instrument(span)
             })
@@ -656,6 +661,7 @@ async fn call_tool(
     args: Value,
     tool: Option<ToolFunc>,
     sandbox: Option<Sandbox>,
+    cx: ToolContext,
 ) -> Message {
     async fn last<T>(_: Option<T>, item: T) -> Option<T> {
         Some(item)
@@ -665,7 +671,7 @@ async fn call_tool(
         let Some(tool) = tool else {
             return Err(format!("there is no tool named '{name}'"));
         };
-        let output = match tool.call_pure(args.clone(), call_id.clone()) {
+        let output = match tool.call_in_session(args.clone(), call_id.clone(), &cx) {
             Some(stream) => stream.fold(None, last).await,
             None => {
                 let Some(sandbox) = sandbox.as_ref() else {
