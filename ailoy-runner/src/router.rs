@@ -575,6 +575,7 @@ pub(crate) mod tests {
         agent::{AgentSpec, SandboxSpec},
         message::{FinishReason, MessageDeltaOutput, MessageOutput, Part, Role, into_messages},
         model::{LangModelOptions, ModelKeyProvider, ThinkingEffort},
+        swarm::{MemberSpec, MessageTag, SwarmState},
         tool::ToolDescBuilder,
     };
     use futures::{future::BoxFuture, stream::BoxStream};
@@ -839,11 +840,13 @@ pub(crate) mod tests {
     }
 
     /// Answers `pong`, after a pause if `slow`, or fails, or calls the tool `nap`, whatever it
-    /// is asked.
+    /// is asked; or, if it `relays`, posts to the messenger what follows the first `say:` of
+    /// the message it is asked, its first `+` as `@`.
     struct Parrot {
         fails: bool,
         slow: bool,
         calls: bool,
+        relays: bool,
         /// What it answers: `pong`, unless given.
         says: Option<String>,
     }
@@ -860,22 +863,28 @@ pub(crate) mod tests {
 
         fn infer_stream(
             &self,
-            _: &[Message],
+            messages: &[Message],
             _: &[ToolDesc],
             _: &LangModelOptions,
         ) -> BoxStream<'static, anyhow::Result<MessageDeltaOutput>> {
             let slow = self.slow;
-            let output = match (self.fails, self.calls) {
-                (true, _) => Err(anyhow::anyhow!("no words today")),
-                (_, true) => Ok(MessageDeltaOutput::from(MessageOutput {
-                    message: Message::new(Role::Assistant).with_tool_calls([Part::function(
-                        "c1",
-                        "nap",
-                        crate::to_value!({}),
-                    )]),
+            let call = |name: &str, args: crate::datatype::Value| {
+                Ok(MessageDeltaOutput::from(MessageOutput {
+                    message: Message::new(Role::Assistant)
+                        .with_tool_calls([Part::function("c1", name, args)]),
                     finish_reason: FinishReason::ToolCall {},
                     usage: None,
-                })),
+                }))
+            };
+            let asked = messages.last().filter(|last| last.role == Role::User);
+            let asked = asked.and_then(|last| last.contents.first()?.as_text());
+            let relayed = asked
+                .filter(|_| self.relays)
+                .and_then(|asked| Some(asked.split_once("say:")?.1.replacen('+', "@", 1)));
+            let output = match (self.fails, self.calls, relayed) {
+                (true, ..) => Err(anyhow::anyhow!("no words today")),
+                (_, true, _) => call("nap", crate::to_value!({})),
+                (_, _, Some(text)) => call("messenger_post", crate::to_value!({"text": text})),
                 _ => Ok(MessageDeltaOutput::from(MessageOutput {
                     message: Message::new(Role::Assistant)
                         .with_contents([Part::text(self.says.as_deref().unwrap_or("pong"))]),
@@ -908,8 +917,9 @@ pub(crate) mod tests {
             |_: &str, name: Option<&str>| -> anyhow::Result<Arc<dyn InferLangModel>> {
                 Ok(Arc::new(Parrot {
                     fails: name == Some("fails"),
-                    slow: name == Some("slow"),
+                    slow: name.is_some_and(|name| name.ends_with("slow")),
                     calls: name == Some("calls"),
+                    relays: name.is_some_and(|name| name.starts_with("relay")),
                     says: None,
                 }))
             },
@@ -925,6 +935,7 @@ pub(crate) mod tests {
         ));
         // The tools a sandbox brings.
         provider.tools.set(crate::tool::Console);
+        provider.tools.set(crate::tool::SwarmTools);
         provider.virtx = virtx;
         let project = Project::new(name, Arc::new(RwLock::new(provider)))
             .with_app_authenticator(Arc::new(as_user));
@@ -1005,6 +1016,7 @@ pub(crate) mod tests {
                 fails: false,
                 slow: false,
                 calls: false,
+                relays: false,
                 says,
             };
             Box::pin(async move { Ok(Arc::new(parrot) as Arc<dyn InferLangModel>) })
@@ -1356,6 +1368,153 @@ pub(crate) mod tests {
         let roles: Vec<_> = history.iter().map(|m| m.role.clone()).collect();
         assert_eq!(roles, [Role::User, Role::Assistant, Role::Tool]);
         assert_eq!(history[2].id.as_deref(), Some("c1"));
+    }
+
+    /// A swarm of the agent `p` of [`parrots`], running `model`: the members `a` and `b`, and
+    /// the reviewer `r`.
+    async fn parrot_swarm(model: &str) -> (Client, SwarmInfo) {
+        let client = Client::embed(admin_router(one(parrots(AgentSpec::new(model), None))));
+        let member = |name: &str| MemberSpec::new(name, "p");
+        let members = vec![member("a"), member("b"), member("r").reviewer()];
+        let args = SwarmCreateArgs {
+            members,
+            guide: None,
+        };
+        let swarm = client.create_swarm(&args).await.unwrap();
+        (client, swarm)
+    }
+
+    /// The messages of the swarm `id` once it has `count`, as who each is from and its text.
+    async fn swarm_messages(client: &Client, id: &str, count: usize) -> Vec<(String, String)> {
+        let mut read = MessengerReadOutput::default();
+        for _ in 0..100 {
+            read = (client.read_swarm_messages(id, &Default::default()).await).unwrap();
+            if read.messages.len() >= count {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let said = read.messages.into_iter();
+        said.map(|message| (message.from, message.text)).collect()
+    }
+
+    /// A message of the app's that names a member starts that member's turn, and the members
+    /// go on through the messenger, each told its name and writing as itself.
+    #[tokio::test]
+    async fn test_the_members_of_a_swarm_talk_through_its_messenger() {
+        let (client, swarm) = parrot_swarm("parrot/relay").await;
+        let names: Vec<_> = (swarm.members.iter())
+            .map(|member| (member.name.as_str(), member.reviewer))
+            .collect();
+        assert_eq!(names, [("a", false), ("b", false), ("r", true)]);
+        assert_eq!(swarm.state, SwarmState::Idle);
+
+        let args = MessengerPostArgs {
+            text: "@a say:+b say:hello".to_owned(),
+            tags: Vec::new(),
+        };
+        let posted = client.post_swarm_message(&swarm.id, &args).await.unwrap();
+        assert_eq!((posted.index, posted.from.as_str()), (2, "app"));
+        let said = swarm_messages(&client, &swarm.id, 4).await;
+        let said: Vec<_> = said.iter().map(|(from, text)| (&**from, &**text)).collect();
+        let expected = [
+            ("app", "@a say:+b say:hello"),
+            ("a", "@b say:hello"),
+            ("b", "hello"),
+        ];
+        assert_eq!(said[1..], expected);
+
+        // The member was told its name, and of its messenger alone, by its system message.
+        let a = &swarm.members[0];
+        let mut history = client.get_session("p", &a.session).await.unwrap().history;
+        for _ in 0..100 {
+            if history.len() == 5 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            history = client.get_session("p", &a.session).await.unwrap().history;
+        }
+        let roles: Vec<_> = history.iter().map(|m| m.role.clone()).collect();
+        let (user, assistant) = (Role::User, Role::Assistant);
+        let expected = [Role::System, user, assistant.clone(), Role::Tool, assistant];
+        assert_eq!(roles, expected);
+        let system = history[0].contents[0].as_text().unwrap();
+        assert!(system.contains("the member `a`") && system.contains("messenger_read"));
+        let told = history[1].contents[0].as_text().unwrap();
+        assert_eq!(told, "[messenger #2 from app]\n@a say:+b say:hello");
+
+        let read = MessengerReadArgs {
+            tag: Some(MessageTag::Guide),
+            ..Default::default()
+        };
+        let guide = client.read_swarm_messages(&swarm.id, &read).await.unwrap();
+        assert_eq!(guide.messages.len(), 1);
+        // A member is reached through the messenger alone.
+        let direct: Vec<_> = client.run_stream("p", &a.session, &ping()).collect().await;
+        let error = direct[0].as_ref().err().unwrap();
+        assert_eq!(error.status(), Some(409));
+        assert_eq!(error.code(), Some("swarm_member"));
+
+        client.remove_swarm(&swarm.id).await.unwrap();
+        let gone = client.get_swarm(&swarm.id).await.err().unwrap();
+        assert_eq!(gone.status(), Some(404));
+        let gone = client.get_session("p", &a.session).await.err().unwrap();
+        assert_eq!(gone.status(), Some(404));
+    }
+
+    /// Members that make no swarm are refused, as is a message with a tag not the app's.
+    #[tokio::test]
+    async fn test_a_swarm_needs_a_reviewer_and_agents_with_a_key_of_the_project() {
+        let client = Client::embed(admin_router(one(keyed())));
+        let create = |members: Vec<MemberSpec>| {
+            let args = SwarmCreateArgs {
+                members,
+                guide: None,
+            };
+            let client = &client;
+            async move { client.create_swarm(&args).await }
+        };
+        let none = create(vec![MemberSpec::new("a", "p")]).await.err().unwrap();
+        assert_eq!(none.status(), Some(400));
+        let unknown = create(vec![MemberSpec::new("a", "none").reviewer()]);
+        assert_eq!(unknown.await.err().unwrap().status(), Some(404));
+
+        let keyed = create(vec![MemberSpec::new("a", "k").reviewer()]);
+        assert_eq!(keyed.await.err().unwrap().status(), Some(400));
+
+        let reviewers = ["r1", "r2"].map(|name| MemberSpec::new(name, "p").reviewer());
+        let swarm = create(reviewers.to_vec()).await.unwrap();
+        let args = MessengerPostArgs {
+            text: "x".to_owned(),
+            tags: vec![MessageTag::Task],
+        };
+        let refused = client.post_swarm_message(&swarm.id, &args).await;
+        assert_eq!(refused.err().unwrap().status(), Some(400));
+    }
+
+    /// A cancelled swarm has no member running, and none starts until the next input.
+    #[tokio::test]
+    async fn test_a_cancelled_swarm_starts_no_turn() {
+        let (client, swarm) = parrot_swarm("parrot/relay-slow").await;
+        let args = MessengerPostArgs {
+            text: "@all say:@all say:again".to_owned(),
+            tags: Vec::new(),
+        };
+        client.post_swarm_message(&swarm.id, &args).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let running = client.get_swarm(&swarm.id).await.unwrap();
+        assert_eq!(running.state, SwarmState::Running);
+
+        client.cancel_swarm(&swarm.id).await.unwrap();
+        let cancelled = client.get_swarm(&swarm.id).await.unwrap();
+        assert_eq!(cancelled.state, SwarmState::Idle);
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        assert_eq!(swarm_messages(&client, &swarm.id, 2).await.len(), 2);
+        for member in &swarm.members {
+            let state = client.get_session("p", &member.session).await.unwrap();
+            assert!(state.queue.is_empty());
+            assert!(state.history.iter().all(|m| m.role != Role::Assistant));
+        }
     }
 
     /// A message put in a session's queue starts a turn with no request, kept in its history.
