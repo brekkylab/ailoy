@@ -647,7 +647,7 @@ pub(crate) mod tests {
         model::{LangModelOptions, ModelKeyProvider, ThinkingEffort},
         swarm::{MemberSpec, MessageTag, SwarmEvent, SwarmState},
         tool::ToolDescBuilder,
-        webhook::{SIGNATURE_HEADER, TURN_ENDED, TURN_FAILED},
+        webhook::{SIGNATURE_HEADER, SWARM_IDLE, TURN_ENDED, TURN_FAILED},
     };
     use futures::{future::BoxFuture, stream::BoxStream};
 
@@ -2132,6 +2132,58 @@ pub(crate) mod tests {
 
         let missing = client.subscribe_swarm("none").collect::<Vec<_>>().await;
         assert_eq!(missing[0].as_ref().err().unwrap().status(), Some(404));
+    }
+
+    /// A swarm that ran and has no member running, nor a message waiting for one, tells its
+    /// webhooks and those subscribed to it that it is idle, once for each time it ran.
+    #[tokio::test]
+    async fn test_a_swarm_that_goes_idle_says_so_once() {
+        let project = parrots(AgentSpec::new("parrot/relay"), None).with_webhooks_anywhere();
+        let (client, swarm) = parrot_swarm_of(&project).await;
+        let client = Arc::new(client);
+        let (url, taken) = webhook(0).await;
+        let hook = WebhookPutArgs::new(&url, "s").events([SWARM_IDLE]);
+        client.put_webhook("ops", &hook).await.unwrap();
+        let idles = tokio::spawn({
+            let (client, id) = (client.clone(), swarm.id.clone());
+            async move {
+                let events = client.subscribe_swarm(&id);
+                let idles = events
+                    .filter(|event| futures::future::ready(matches!(event, Ok(SwarmEvent::Idle))));
+                let waited = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    idles.take(2).collect::<Vec<_>>(),
+                );
+                waited.await.unwrap().len()
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        // Two members run, one after the other: idle once both have stopped.
+        let post = |text: &str| {
+            let args = MessengerPostArgs {
+                text: text.to_owned(),
+                tags: Vec::new(),
+            };
+            let (client, id) = (client.clone(), swarm.id.clone());
+            async move { client.post_swarm_message(&id, &args).await.unwrap() }
+        };
+        post("@a say:+b say:hello").await;
+        let events = taken_by(&taken, 1, "s").await;
+        assert_eq!(events[0]["type"], SWARM_IDLE);
+        assert_eq!(events[0]["swarm"], swarm.id.as_str());
+        assert_eq!(swarm_messages(&client, &swarm.id, 4).await.len(), 4);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(taken.lock().unwrap().len(), 1);
+
+        // A message that names nobody runs nobody, and it is idle as it was.
+        post("nobody is named").await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(taken.lock().unwrap().len(), 1);
+
+        post("@b say:again").await;
+        assert_eq!(taken_by(&taken, 2, "s").await.len(), 2);
+        assert_eq!(idles.await.unwrap(), 2);
     }
 
     /// A cancelled swarm has no member running, and none starts until the next input.
