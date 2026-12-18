@@ -20,6 +20,7 @@ mod router;
 mod serve;
 pub mod swarm;
 pub mod tool;
+pub mod webhook;
 
 pub use ailoy_core::{datatype, message, to_value};
 pub use mcp::mcp_router;

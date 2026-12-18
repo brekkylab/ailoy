@@ -447,7 +447,7 @@ fn tool_factory(state: WebFetchState) -> impl Fn() -> anyhow::Result<ToolFunc> +
     }
 }
 
-mod net_guard {
+pub(crate) mod net_guard {
     //! Egress guard for host-side tools: decides whether a destination is on the
     //! public internet.
     //!

@@ -125,6 +125,7 @@ dependencies = [
  "flate2",
  "futures",
  "hex",
+ "hmac",
  "html-to-markdown-rs",
  "http-over-x 0.1.0 (git+https://github.com/ailoy-co/http-over-x?rev=f21730b)",
  "image",

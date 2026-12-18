@@ -7,7 +7,7 @@ mod browser;
 mod console;
 pub(crate) mod mcp;
 mod swarm;
-mod web;
+pub(crate) mod web;
 
 pub use browser::*;
 pub use console::*;
