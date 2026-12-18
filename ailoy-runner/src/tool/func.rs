@@ -11,6 +11,7 @@ use virtx::Sandbox;
 use crate::{
     datatype::Value,
     message::{FinishReason, Message, MessageOutput, Part, Role},
+    swarm::SwarmMember,
 };
 
 pub(crate) fn tool_error(id: String, reason: impl std::fmt::Display) -> Message {
@@ -30,6 +31,8 @@ type SandboxFn =
 pub struct ToolContext {
     /// The session's id.
     pub session: String,
+    /// The swarm the session is a member of, and as whom.
+    pub swarm: Option<SwarmMember>,
     /// What the session remembers of the files its tools read or wrote.
     pub files: crate::console::FileMemory,
 }
@@ -39,8 +42,15 @@ impl ToolContext {
     pub fn new(session: impl Into<String>) -> Self {
         ToolContext {
             session: session.into(),
+            swarm: None,
             files: Default::default(),
         }
+    }
+
+    /// The session as the member `member` of a swarm.
+    pub fn in_swarm(mut self, member: SwarmMember) -> Self {
+        self.swarm = Some(member);
+        self
     }
 }
 

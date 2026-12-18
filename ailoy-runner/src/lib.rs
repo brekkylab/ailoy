@@ -18,6 +18,7 @@ pub mod model;
 pub mod project;
 mod router;
 mod serve;
+pub mod swarm;
 pub mod tool;
 pub mod webhook;
 
