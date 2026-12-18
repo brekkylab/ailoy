@@ -15,7 +15,7 @@ use ailoy_core::{
     agent::{
         AgentListOutputItem, AgentPutArgs, AgentState, Refusal, SandboxSpec, SessionListOutputItem,
     },
-    message::{Message, MessageDeltaOutput},
+    message::{Message, MessageDeltaOutput, Role as MessageRole},
     model::{ModelKeyProvider, ModelListOutputItem, ThinkingEffort},
     project::{AppAuth, ProjectListOutputItem, ProjectMemberListOutputItem, Role, is_project_name},
     tool::{MCPServerListOutputItem, MCPServerPutArgs, ToolDesc},
@@ -386,20 +386,53 @@ struct Waiter {
     model_key: Option<String>,
 }
 
+/// Where a message that comes for a session is sent on to the turn it has running: set while
+/// one runs.
+type Steer = Arc<Mutex<Option<futures::channel::mpsc::UnboundedSender<Message>>>>;
+
+/// What a turn is stopped and steered by.
+type Handles = (Arc<Notify>, Steer);
+
+/// What a turn's keeper is told, in order.
+enum Keep {
+    /// The session's state, to keep.
+    State(AgentState),
+    /// The turn took this many messages that came while it ran: they leave the queue.
+    Steered(usize),
+}
+
 /// A session with a turn running.
 struct Running {
-    /// Those waiting for its next turn.
-    waiting: Vec<Waiter>,
+    /// Each message that came since its turn began, in order: the request that waits for the
+    /// turn that takes it, if one sent it.
+    waiting: Vec<Option<Waiter>>,
+    steer: Steer,
     /// Notified to cancel the turn.
     cancel: Arc<Notify>,
     /// Dropped with this, as the session has no turn running: what a cancel waits on.
     ended: watch::Sender<()>,
 }
 
+impl Running {
+    fn handles(&self) -> Handles {
+        (self.cancel.clone(), self.steer.clone())
+    }
+
+    /// `message` came for the session, from the request `waiter` if one sent it: it is sent
+    /// on to the turn running, which takes it where it next calls its model.
+    fn came(&mut self, message: Message, waiter: Option<Waiter>) {
+        self.waiting.push(waiter);
+        if let Some(steer) = &*self.steer.lock().unwrap() {
+            let _ = steer.unbounded_send(message);
+        }
+    }
+}
+
 impl Default for Running {
     fn default() -> Self {
         Running {
             waiting: Vec::new(),
+            steer: Default::default(),
             cancel: Default::default(),
             ended: watch::channel(()).0,
         }
@@ -766,10 +799,13 @@ impl Project {
             let mut turns = self.turns.lock().await;
             if let Some(running) = turns.get_mut(id) {
                 self.enqueue_message(agent, id, &query).await?;
-                running.waiting.push(Waiter {
-                    deltas,
-                    model_key: model_key.map(str::to_owned),
-                });
+                running.came(
+                    query,
+                    Some(Waiter {
+                        deltas,
+                        model_key: model_key.map(str::to_owned),
+                    }),
+                );
                 return Ok(stream);
             }
             let session = self.store().get_session(agent, id).await;
@@ -779,7 +815,7 @@ impl Project {
                 return Err(Refusal::NoSession(id.to_owned()).into());
             };
             let running = Running::default();
-            let cancel = running.cancel.clone();
+            let cancel = running.handles();
             turns.insert(id.to_owned(), running);
             (session, cancel)
         };
@@ -801,9 +837,12 @@ impl Project {
     pub async fn enqueue(&self, agent: &str, id: &str, message: Message) -> Result<(), Error> {
         let mut turns = self.turns.lock().await;
         self.enqueue_message(agent, id, &message).await?;
-        if !turns.contains_key(id) {
-            turns.insert(id.to_owned(), Running::default());
-            tokio::spawn(self.next_turn(agent.to_owned(), id.to_owned()));
+        match turns.get_mut(id) {
+            Some(running) => running.came(message, None),
+            None => {
+                turns.insert(id.to_owned(), Running::default());
+                tokio::spawn(self.next_turn(agent.to_owned(), id.to_owned()));
+            }
         }
         Ok(())
     }
@@ -885,8 +924,8 @@ impl Project {
         agent: &str,
         turn: Turn,
         query: Option<Message>,
-        listeners: Vec<Deltas>,
-        cancel: Arc<Notify>,
+        mut listeners: Vec<Deltas>,
+        (cancel, steer): Handles,
     ) {
         let Turn {
             mut runtime,
@@ -896,12 +935,22 @@ impl Project {
         let id = session.state.id.clone();
 
         // Each state to keep, kept in order on a task of its own, as the turn does not wait on it.
-        let (keeps, mut kept) = futures::channel::mpsc::unbounded::<AgentState>();
+        let (keeps, mut kept) = futures::channel::mpsc::unbounded::<Keep>();
         let keeper = {
             let (store, agent, id) = (self.store.clone(), agent.to_owned(), id.clone());
             let mut queued = session.state.queue.len();
             tokio::spawn(async move {
-                while let Some(state) = kept.next().await {
+                while let Some(keep) = kept.next().await {
+                    let state = match keep {
+                        Keep::State(state) => state,
+                        Keep::Steered(taken) => {
+                            let left = store.dequeue_messages(&agent, &id, taken).await;
+                            if let Err(e) = left {
+                                log::warn!("keeping the queue of the session '{id}': {e:#}");
+                            }
+                            continue;
+                        }
+                    };
                     // The queue's messages are in the history, unless the turn took them back.
                     let taken = match state.queue.is_empty() {
                         true => std::mem::take(&mut queued),
@@ -924,8 +973,11 @@ impl Project {
         };
         let noted = keeps.clone();
         runtime.on_message(move |state| {
-            let _ = noted.unbounded_send(state.clone());
+            let _ = noted.unbounded_send(Keep::State(state.clone()));
         });
+        let (steering, steered) = futures::channel::mpsc::unbounded();
+        runtime.on_steer(steered);
+        *steer.lock().unwrap() = Some(steering);
 
         let (project, agent) = (self.clone(), agent.to_owned());
         tokio::spawn(
@@ -946,19 +998,36 @@ impl Project {
                             delta = turn.next() => delta,
                         };
                         match delta {
-                            // A reader gone leaves the turn to finish.
-                            Some(Ok(delta)) => listeners.iter().for_each(|deltas| {
-                                let _ = deltas.unbounded_send(Ok(delta.clone()));
-                            }),
+                            Some(Ok(delta)) => {
+                                // A message the turn took as it ran: kept in the history by
+                                // now, it leaves the queue, and who sent it hears the rest.
+                                if delta.delta.role == Some(MessageRole::User) {
+                                    let _ = keeps.unbounded_send(Keep::Steered(1));
+                                    let mut turns = project.turns.lock().await;
+                                    let waiting = turns.get_mut(&id).map(|running| {
+                                        (!running.waiting.is_empty())
+                                            .then(|| running.waiting.remove(0))
+                                    });
+                                    if let Some(Some(Some(waiter))) = waiting {
+                                        listeners.push(waiter.deltas);
+                                    }
+                                }
+                                // A reader gone leaves the turn to finish.
+                                listeners.iter().for_each(|deltas| {
+                                    let _ = deltas.unbounded_send(Ok(delta.clone()));
+                                })
+                            }
                             Some(Err(e)) => stopped = Some(Stopped::Failed(format!("{e:#}"))),
                             None => break,
                         }
                     }
                 }
+                // What comes from now waits for the next turn.
+                *steer.lock().unwrap() = None;
                 if let Some(Stopped::Cancelled) = stopped {
                     runtime.close_calls();
                 }
-                let _ = keeps.unbounded_send(runtime.state.clone());
+                let _ = keeps.unbounded_send(Keep::State(runtime.state.clone()));
                 drop((keeps, runtime));
                 let _ = keeper.await;
                 match stopped {
@@ -994,7 +1063,8 @@ impl Project {
                 match (session, turns.get_mut(&id)) {
                     (Some(session), Some(running)) if !session.state.queue.is_empty() => {
                         let waiting = std::mem::take(&mut running.waiting);
-                        (session, waiting, running.cancel.clone())
+                        let waiting: Vec<Waiter> = waiting.into_iter().flatten().collect();
+                        (session, waiting, running.handles())
                     }
                     _ => {
                         turns.remove(&id);
@@ -1021,7 +1091,7 @@ impl Project {
     async fn stop_turns(&self, id: &str, listeners: Vec<Deltas>, why: &Stopped) {
         let running = self.turns.lock().await.remove(id);
         let waiting = running.map(|running| running.waiting).unwrap_or_default();
-        let waiting = waiting.into_iter().map(|waiter| waiter.deltas);
+        let waiting = waiting.into_iter().flatten().map(|waiter| waiter.deltas);
         for (deltas, waited) in (listeners.into_iter().map(|deltas| (deltas, false)))
             .chain(waiting.map(|deltas| (deltas, true)))
         {
