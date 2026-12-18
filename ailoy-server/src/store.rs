@@ -592,6 +592,27 @@ mod tests {
         assert!(store.find_session(&id).await.unwrap().is_none());
     }
 
+    #[tokio::test]
+    async fn test_a_webhook_is_kept_until_removed() {
+        let (_dir, store) = store();
+        let args = WebhookPutArgs::new("https://hooks.example.com/a", "s1").events(["x"]);
+        store.put_webhook("ops", &args).await.unwrap();
+        let again = WebhookPutArgs::new("https://hooks.example.com/b", "s2");
+        store.put_webhook("ops", &again).await.unwrap();
+        store.put_webhook("audit", &args).await.unwrap();
+        let kept = store.list_webhooks().await.unwrap();
+        let names: Vec<_> = kept.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["audit", "ops"]);
+        assert_eq!(
+            (kept[1].1.url.as_str(), kept[1].1.secret.as_str()),
+            (again.url.as_str(), "s2")
+        );
+
+        assert!(store.remove_webhook("ops").await.unwrap());
+        assert!(!store.remove_webhook("ops").await.unwrap());
+        assert_eq!(store.list_webhooks().await.unwrap().len(), 1);
+    }
+
     /// A session's queue is added to and dropped from on its own: keeping the session leaves it.
     #[tokio::test]
     async fn test_a_session_s_queue_is_kept_apart_from_its_state() {

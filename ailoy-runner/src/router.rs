@@ -583,10 +583,14 @@ pub(crate) mod tests {
         message::{FinishReason, MessageDeltaOutput, MessageOutput, Part, Role, into_messages},
         model::{LangModelOptions, ModelKeyProvider, ThinkingEffort},
         tool::ToolDescBuilder,
+        webhook::{SIGNATURE_HEADER, TURN_ENDED, TURN_FAILED},
     };
     use futures::{future::BoxFuture, stream::BoxStream};
 
-    use std::sync::RwLock;
+    use std::sync::{
+        Mutex, RwLock,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     use ailoy_core::agent::DEFAULT_PROJECT;
 
@@ -1353,6 +1357,150 @@ pub(crate) mod tests {
         // With no turn running it begins one, as before.
         let third = said(&run("three").await.unwrap());
         assert_eq!(third.len(), 3);
+    }
+
+    /// A webhook on the loopback, answering `503` to its first `failing` requests: its URL, and
+    /// each request it then took, as its signature and its body.
+    async fn webhook(failing: usize) -> (String, Arc<Mutex<Vec<(String, String)>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/hook", listener.local_addr().unwrap());
+        let taken = Arc::new(Mutex::new(Vec::new()));
+        let (taking, asked) = (taken.clone(), Arc::new(AtomicUsize::new(0)));
+        let take = move |headers: HeaderMap, body: String| {
+            let (taking, asked) = (taking.clone(), asked.clone());
+            async move {
+                if asked.fetch_add(1, Ordering::SeqCst) < failing {
+                    return StatusCode::SERVICE_UNAVAILABLE;
+                }
+                let signature = headers.get(SIGNATURE_HEADER).unwrap().to_str().unwrap();
+                taking.lock().unwrap().push((signature.to_owned(), body));
+                StatusCode::OK
+            }
+        };
+        let app = Router::new().route("/hook", post(take));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (url, taken)
+    }
+
+    /// What a webhook `taken` once it has `count` requests, each as its JSON, its signature
+    /// made with `secret` checked.
+    async fn taken_by(
+        taken: &Mutex<Vec<(String, String)>>,
+        count: usize,
+        secret: &str,
+    ) -> Vec<serde_json::Value> {
+        for _ in 0..100 {
+            if taken.lock().unwrap().len() >= count {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let taken = taken.lock().unwrap().clone();
+        let event = |(signature, body): &(String, String)| {
+            let (at, v1) = signature.split_once(",v1=").unwrap();
+            let at: u64 = at.strip_prefix("t=").unwrap().parse().unwrap();
+            assert_eq!(v1, crate::webhook::signed(secret, at, body));
+            serde_json::from_str(body).unwrap()
+        };
+        taken.iter().map(event).collect()
+    }
+
+    /// A project's webhook is sent each turn's end and failure, signed, the ones it takes
+    /// alone, and again where it did not take one; it is listed without its secret, and sent
+    /// nothing once removed.
+    #[tokio::test]
+    async fn test_a_webhook_is_told_of_turns_that_end_and_fail() {
+        let project = parrots(AgentSpec::new("parrot/x"), None).with_webhooks_anywhere();
+        let client = Client::embed(admin_router(one(project.clone())));
+        let failing = AgentPutArgs::new(AgentSpec::new("parrot/fails"));
+        client.put_agent("f", &failing).await.unwrap();
+        let ((url, every), (failed_url, failed)) = (webhook(2).await, webhook(0).await);
+        let put = WebhookPutArgs::new(&url, "s1");
+        let listed = client.put_webhook("ops", &put).await.unwrap();
+        assert_eq!(
+            (listed.name.as_str(), listed.url.as_str()),
+            ("ops", url.as_str())
+        );
+        let only = WebhookPutArgs::new(&failed_url, "s2").events([TURN_FAILED]);
+        client.put_webhook("failures", &only).await.unwrap();
+        let listed = client.list_webhooks().await.unwrap();
+        let names: Vec<_> = listed.iter().map(|hook| hook.name.as_str()).collect();
+        assert_eq!(names, ["failures", "ops"]);
+        assert!(!serde_json::to_string(&listed).unwrap().contains("s1"));
+
+        let args = SessionCreateArgs::new();
+        let ok = client.create_session("p", &args).await.unwrap().id;
+        let outcomes: Vec<_> = client.run_stream("p", &ok, &ping()).collect().await;
+        assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+        let bad = client.create_session("f", &args).await.unwrap().id;
+        let outcomes: Vec<_> = client.run_stream("f", &bad, &ping()).collect().await;
+        assert!(outcomes.last().unwrap().is_err());
+
+        // The first was refused twice, then taken, before the second was sent.
+        let events = taken_by(&every, 2, "s1").await;
+        let about =
+            |event: &serde_json::Value, field: &str| event[field].as_str().unwrap().to_owned();
+        assert_eq!(about(&events[0], "type"), TURN_ENDED);
+        assert_eq!(
+            (about(&events[0], "agent"), about(&events[0], "session")),
+            ("p".to_owned(), ok.clone())
+        );
+        assert_eq!(about(&events[0], "project"), DEFAULT_PROJECT);
+        assert_eq!(about(&events[1], "type"), TURN_FAILED);
+        assert_eq!(events[1]["error"]["code"], "turn_failed");
+        assert!(about(&events[0], "id").starts_with("evt_"));
+        assert_ne!(events[0]["id"], events[1]["id"]);
+        let events = taken_by(&failed, 1, "s2").await;
+        assert_eq!((events.len(), about(&events[0], "session")), (1, bad));
+
+        client.remove_webhook("ops").await.unwrap();
+        let outcomes: Vec<_> = client.run_stream("p", &ok, &ping()).collect().await;
+        assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(every.lock().unwrap().len(), 2);
+        assert_eq!(client.list_webhooks().await.unwrap().len(), 1);
+    }
+
+    /// A webhook is refused a name or a URL that makes none, and what is kept is sent its
+    /// events again by the next process.
+    #[tokio::test]
+    async fn test_a_webhook_is_refused_or_kept() {
+        let guarded = parrots(AgentSpec::new("parrot/x"), None);
+        let client = Client::embed(admin_router(one(guarded)));
+        for (name, url) in [
+            ("ops", "http://hooks.example.com/"),
+            ("ops", "https://127.0.0.1/hook"),
+            ("a b", "https://hooks.example.com/"),
+        ] {
+            let refused = client
+                .put_webhook(name, &WebhookPutArgs::new(url, "s"))
+                .await;
+            assert_eq!(refused.err().unwrap().status(), Some(400), "{name} {url}");
+        }
+
+        let before = parrots(AgentSpec::new("parrot/x"), None).with_webhooks_anywhere();
+        let client = Client::embed(admin_router(one(before.clone())));
+        let (url, taken) = webhook(0).await;
+        client
+            .put_webhook("ops", &WebhookPutArgs::new(&url, "s"))
+            .await
+            .unwrap();
+        drop(client);
+
+        let after = parrots(AgentSpec::new("parrot/x"), None)
+            .with_webhooks_anywhere()
+            .with_store(before.store().clone());
+        after.restore_webhooks().await;
+        let client = Client::embed(admin_router(one(after)));
+        assert_eq!(client.list_webhooks().await.unwrap().len(), 1);
+        let id = client
+            .create_session("p", &SessionCreateArgs::new())
+            .await
+            .unwrap()
+            .id;
+        let outcomes: Vec<_> = client.run_stream("p", &id, &ping()).collect().await;
+        assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+        assert_eq!(taken_by(&taken, 1, "s").await.len(), 1);
     }
 
     /// The names of the first `count` events of `events`, a turn's output as `output`.
