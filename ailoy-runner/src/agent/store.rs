@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use ailoy_core::{
     agent::{AgentPutArgs, AgentState},
+    message::Message,
     tool::MCPServerPutArgs,
 };
 
@@ -55,12 +56,31 @@ pub trait AgentStore: Send + Sync {
         session: &'a SessionRecord,
     ) -> BoxFuture<'a, Result<bool>>;
 
-    /// Keep `session` in place of the session of its id of the agent `agent`: `false`,
-    /// keeping nothing, where there is no such session, as one removed while its turn ran.
+    /// Keep `session` in place of the session of its id of the agent `agent`, but for its
+    /// queue, which stays as it is kept: `false`, keeping nothing, where there is no such
+    /// session, as one removed while its turn ran.
     fn update_session<'a>(
         &'a self,
         agent: &'a str,
         session: &'a SessionRecord,
+    ) -> BoxFuture<'a, Result<bool>>;
+
+    /// Add `message` to the end of the queue of the session `id` of the agent `agent`: `false`
+    /// where there is no such session.
+    fn enqueue_message<'a>(
+        &'a self,
+        agent: &'a str,
+        id: &'a str,
+        message: &'a Message,
+    ) -> BoxFuture<'a, Result<bool>>;
+
+    /// Drop the `count` oldest messages of the queue of the session `id` of the agent `agent`:
+    /// `false` where there is no such session.
+    fn dequeue_messages<'a>(
+        &'a self,
+        agent: &'a str,
+        id: &'a str,
+        count: usize,
     ) -> BoxFuture<'a, Result<bool>>;
 
     /// The session `id` of the agent `agent`.
@@ -202,11 +222,43 @@ impl AgentStore for MemoryStore {
                 (agents.get_mut(agent)).and_then(|kept| kept.sessions.get_mut(&session.state.id));
             match kept {
                 Some(kept) => {
+                    let queue = std::mem::take(&mut kept.state.queue);
                     *kept = session.clone();
+                    kept.state.queue = queue;
                     true
                 }
                 None => false,
             }
+        })
+    }
+
+    fn enqueue_message<'a>(
+        &'a self,
+        agent: &'a str,
+        id: &'a str,
+        message: &'a Message,
+    ) -> BoxFuture<'a, Result<bool>> {
+        self.with(|agents| {
+            let kept = agents
+                .get_mut(agent)
+                .and_then(|kept| kept.sessions.get_mut(id));
+            kept.map(|kept| kept.state.queue.push(message.clone()))
+                .is_some()
+        })
+    }
+
+    fn dequeue_messages<'a>(
+        &'a self,
+        agent: &'a str,
+        id: &'a str,
+        count: usize,
+    ) -> BoxFuture<'a, Result<bool>> {
+        self.with(|agents| {
+            let kept = agents
+                .get_mut(agent)
+                .and_then(|kept| kept.sessions.get_mut(id));
+            kept.map(|kept| drop(kept.state.queue.drain(..count.min(kept.state.queue.len()))))
+                .is_some()
         })
     }
 

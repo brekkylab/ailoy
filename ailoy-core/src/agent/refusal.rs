@@ -11,8 +11,6 @@ pub enum Refusal {
     NoTool(String),
     /// A spec names a model of this org, and nothing makes its models.
     NoModel(String),
-    /// The session has a turn running.
-    Busy(String),
     /// A spec's model, of this org, is to be called with the client's key, and its models are
     /// made with none.
     NoClientKey(String),
@@ -30,7 +28,6 @@ impl fmt::Display for Refusal {
             Refusal::NoClientKey(org) => {
                 write!(f, "the models of '{org}' are not made with a client's key")
             }
-            Refusal::Busy(id) => write!(f, "the session '{id}' has a turn running"),
             Refusal::NoUser => write!(
                 f,
                 "the spec's sandbox mounts a volume of its user, and the session has none"

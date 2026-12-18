@@ -81,7 +81,8 @@ impl AppClient {
 
     /// Run one turn on `query`, and stream what it produces: the model's output as it is
     /// generated, and each tool's result whole, one delta each. The server keeps the session's
-    /// history once the turn ends, read or not. Refused while the session has a turn running.
+    /// history once the turn ends, read or not. Sent while the session has a turn running, `query`
+    /// waits and what is streamed is the turn that takes it.
     pub fn run_stream<'a>(
         &'a self,
         query: &Message,

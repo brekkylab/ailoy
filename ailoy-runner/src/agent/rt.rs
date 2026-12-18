@@ -78,6 +78,15 @@ pub struct AgentRuntime {
     on_message: Box<dyn FnMut(&AgentState) + Send + Sync>,
 }
 
+/// What a turn began by adding to the end of the history.
+#[derive(Clone, Copy)]
+struct Begun {
+    /// How many messages.
+    added: usize,
+    /// How many of them, the first, were the queue's.
+    queued: usize,
+}
+
 impl AgentRuntime {
     /// Create an agent with a fresh [`AgentState`], and no sandbox.
     pub async fn try_new(spec: AgentSpec) -> anyhow::Result<Self> {
@@ -240,8 +249,9 @@ impl AgentRuntime {
 
     /// Run one turn, yielding each model message and tool result as it completes.
     ///
-    /// If the model fails before its first message of the turn, `query` is taken back out
-    /// of the history, so the agent can be run again. What the model's API refuses in a tool
+    /// The turn begins with the messages waiting in the state's queue, then `query`. If the
+    /// model fails before its first message of the turn, they are taken back out of the
+    /// history, the queue's to the queue, so the agent can be run again. What the model's API refuses in a tool
     /// result goes back to the model as an error saying so, once per batch. A reply the
     /// model's output limit cut short is yielded and then ends the turn with an error.
     pub fn run(
@@ -250,7 +260,7 @@ impl AgentRuntime {
     ) -> BoxStream<'_, anyhow::Result<MessageOutput>> {
         let query = query.into();
         Box::pin(async_stream::try_stream! {
-            self.begin_turn(query).await;
+            let begun = self.begin_turn(Some(query)).await;
             let mut committed = false;
             // The latest tool results as they were before what the API refused in them was
             // replaced, while that stands: a second refusal puts them back and ends the turn.
@@ -284,7 +294,7 @@ impl AgentRuntime {
                             continue;
                         }
                         if !committed {
-                            self.state.history.pop();
+                            self.take_back(begun);
                         }
                         Err(e)?
                     }
@@ -325,9 +335,20 @@ impl AgentRuntime {
         &mut self,
         query: impl Into<Message>,
     ) -> BoxStream<'_, anyhow::Result<MessageDeltaOutput>> {
-        let query = query.into();
+        self.turn_stream(Some(query.into()))
+    }
+
+    /// Like [`run_stream`](Self::run_stream), a turn on the queue alone.
+    pub fn run_queue_stream(&mut self) -> BoxStream<'_, anyhow::Result<MessageDeltaOutput>> {
+        self.turn_stream(None)
+    }
+
+    fn turn_stream(
+        &mut self,
+        query: Option<Message>,
+    ) -> BoxStream<'_, anyhow::Result<MessageDeltaOutput>> {
         Box::pin(async_stream::try_stream! {
-            self.begin_turn(query).await;
+            let begun = self.begin_turn(query).await;
             let mut committed = false;
             let mut refused: Option<Vec<Message>> = None;
             loop {
@@ -382,7 +403,7 @@ impl AgentRuntime {
                             continue;
                         }
                         if !committed {
-                            self.state.history.pop();
+                            self.take_back(begun);
                         }
                         Err(e)?
                     }
@@ -418,16 +439,32 @@ impl AgentRuntime {
         })
     }
 
-    /// Add `query` to the history, and truncate the history by the spec's [`TruncationPolicy`](super::TruncationPolicy).
+    /// Add the queue's messages, then `query`, to the history, and truncate the history by the
+    /// spec's [`TruncationPolicy`](super::TruncationPolicy): answers what it added.
     ///
     /// Truncation runs only here: a turn's requests send back the thinking the model has
     /// produced in it, which the Claude API can refuse once anything before it has changed, so a
     /// turn's input may grow past the limit until the next turn begins.
-    async fn begin_turn(&mut self, query: Message) {
+    async fn begin_turn(&mut self, query: Option<Message>) -> Begun {
         close_dangling_calls(&mut self.state.history);
-        let query = fit_images_off_runtime(query).await;
-        self.state.history.push(query);
+        let queued = self.state.queue.len();
+        self.state.history.append(&mut self.state.queue);
+        let mut added = queued;
+        if let Some(query) = query {
+            self.state.history.push(fit_images_off_runtime(query).await);
+            added += 1;
+        }
         truncate_history(&mut self.state, &self.spec.truncation);
+        Begun { added, queued }
+    }
+
+    /// Take what a turn began with back out of the history, the queue's messages back to the
+    /// queue.
+    fn take_back(&mut self, begun: Begun) {
+        let history = &mut self.state.history;
+        let mut added = history.split_off(history.len() - begun.added);
+        added.truncate(begun.queued);
+        self.state.queue.splice(0..0, added);
     }
 
     /// Run `calls` concurrently, yielding each result as a [`Role::Tool`] message as it
