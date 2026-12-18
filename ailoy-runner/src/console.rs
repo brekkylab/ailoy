@@ -256,6 +256,73 @@ fn push_line(into: &mut String, line: &str) {
 mod tests {
     use super::*;
 
+    /// A session's tools change a file only as the session last read or wrote it: one that is
+    /// there unread, or that another changed since, is left alone until it is read again; a
+    /// new file is made, and what a tool wrote it goes on from. With no session, a file is
+    /// written whatever it is.
+    #[tokio::test]
+    async fn test_a_file_is_changed_only_as_it_was_last_seen() {
+        let sandbox = crate::test_sandbox().await;
+        let (a, b) = (FileMemory::default(), FileMemory::default());
+        let wrote = |memory: &FileMemory, path: &'static str, content: &'static str| {
+            let (sandbox, memory) = ((*sandbox).clone(), memory.clone());
+            async move { seeing(memory, "c1".to_owned(), write(&sandbox, path, content)).await }
+        };
+        let noted = |memory: &FileMemory, path: &'static str| {
+            let (sandbox, memory) = ((*sandbox).clone(), memory.clone());
+            async move {
+                let read = seeing(memory, "r1".to_owned(), read_noting(&sandbox, path)).await;
+                String::from_utf8(read.unwrap()).unwrap()
+            }
+        };
+        const PATH: &str = "/work/shared/notes.txt";
+
+        // A new file is made, with its directory, and written on from there.
+        wrote(&a, PATH, "one").await.unwrap();
+        wrote(&a, PATH, "two").await.unwrap();
+        assert_eq!(
+            a.seen()["work/shared/notes.txt"].read_by.as_deref(),
+            Some("c1")
+        );
+
+        // Another session has not read it, then has; the first's next write finds it changed.
+        assert!(matches!(
+            wrote(&b, PATH, "x").await,
+            Err(WriteError::Unread)
+        ));
+        assert_eq!(noted(&b, PATH).await, "two");
+        wrote(&b, PATH, "three").await.unwrap();
+        assert!(matches!(
+            wrote(&a, PATH, "y").await,
+            Err(WriteError::Changed)
+        ));
+        assert!(matches!(
+            wrote(&a, PATH, "y").await,
+            Err(WriteError::Unread)
+        ));
+        assert_eq!(noted(&a, PATH).await, "three");
+        wrote(&a, PATH, "four").await.unwrap();
+        assert_eq!(read(&sandbox, PATH).await.unwrap(), b"four");
+
+        // What a command or no session's tool wrote is a change as any other's.
+        write(&sandbox, PATH, "the fifth").await.unwrap();
+        assert!(matches!(
+            wrote(&a, PATH, "z").await,
+            Err(WriteError::Changed)
+        ));
+
+        // Removing goes by the same memory, which then lets the file go.
+        let check = |memory: &FileMemory| {
+            let (sandbox, memory) = ((*sandbox).clone(), memory.clone());
+            async move { seeing(memory, "c2".to_owned(), check_seen(&sandbox, PATH)).await }
+        };
+        assert!(matches!(check(&a).await, Err(WriteError::Unread)));
+        noted(&a, PATH).await;
+        check(&a).await.unwrap();
+        assert!(a.seen().is_empty());
+        check_seen(&sandbox, PATH).await.unwrap();
+    }
+
     /// A command whose `exec` is given up is killed in the sandbox.
     #[tokio::test]
     async fn test_a_command_given_up_is_killed() {

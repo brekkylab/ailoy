@@ -1439,6 +1439,86 @@ mod tests {
         assert_eq!(text_of(&agent.history()[0]), "Be brief.");
     }
 
+    /// A session's file tools change a file only as the session read it: an edit of a file not
+    /// read is an error result, one after a read goes through, and what the session remembers
+    /// of its files is in its state, for the next turn to go by.
+    #[tokio::test]
+    async fn test_a_file_is_edited_only_after_it_is_read() {
+        let call = |id: &str, name: &str, args: Value| {
+            Ok(MessageOutput {
+                message: Message::new(Role::Assistant)
+                    .with_tool_calls([Part::function(id, name, args)]),
+                finish_reason: FinishReason::ToolCall {},
+                usage: None,
+            })
+        };
+        const PATH: &str = "/work/read-first.txt";
+        let edit = |id: &str, old: &str, new: &str| {
+            let args = to_value!({"path": PATH, "old_string": old, "new_string": new});
+            call(id, "edit", args)
+        };
+        let script = [
+            edit("c1", "one", "two"),
+            call("c2", "read", to_value!({"path": PATH})),
+            edit("c3", "one", "two"),
+            edit("c4", "two", "three"),
+            answer("done"),
+            edit("c5", "three", "four"),
+            answer("done"),
+        ];
+        let (_, spec) = scripted("test-agent-read-first", script);
+        let spec = spec.sandbox(SandboxSpec::new(virtx::Recipe::new("python:3.12-slim")));
+        let sandbox = crate::test_sandbox().await;
+        crate::console::write(&sandbox, PATH, "one\n")
+            .await
+            .unwrap();
+        let state = AgentState::new();
+        let mut agent = (AgentRuntime::try_with_state(spec.clone(), state, Some(sandbox.clone())))
+            .await
+            .unwrap();
+        let ran: Vec<_> = agent.run("go").collect().await;
+        assert!(ran.iter().all(Result::is_ok), "{ran:?}");
+
+        let result = |agent: &AgentRuntime, id: &str| {
+            let of = |m: &&Message| m.role == Role::Tool && m.id.as_deref() == Some(id);
+            let result = agent.history().iter().find(of).unwrap();
+            serde_json::to_string(&result.contents).unwrap()
+        };
+        assert!(
+            result(&agent, "c1").contains("it was not read"),
+            "{}",
+            result(&agent, "c1")
+        );
+        for id in ["c3", "c4"] {
+            assert!(
+                result(&agent, id).contains("\"ok\":true"),
+                "{}",
+                result(&agent, id)
+            );
+        }
+        let read = String::from_utf8(crate::console::read(&sandbox, PATH).await.unwrap());
+        assert_eq!(read.unwrap(), "three\n");
+        let seen = &agent.state.files["work/read-first.txt"];
+        assert_eq!(seen.read_by.as_deref(), Some("c4"));
+
+        // Another changes it; the session's next turn, from its state, finds that.
+        crate::console::write(&sandbox, PATH, "three and more\n")
+            .await
+            .unwrap();
+        let state = agent.state.clone();
+        let mut agent = (AgentRuntime::try_with_state(spec, state, Some(sandbox.clone())))
+            .await
+            .unwrap();
+        let ran: Vec<_> = agent.run("again").collect().await;
+        assert!(ran.iter().all(Result::is_ok), "{ran:?}");
+        assert!(
+            result(&agent, "c5").contains("it changed since"),
+            "{}",
+            result(&agent, "c5")
+        );
+        assert!(agent.state.files.is_empty());
+    }
+
     /// A sandbox brings its tools without the spec naming them, and the agent runs in it.
     #[tokio::test]
     async fn test_a_sandbox_is_worked_in() {
