@@ -789,10 +789,12 @@ pub(crate) mod tests {
         assert!(error.to_string().contains("of its user"), "{error}");
     }
 
-    /// Answers `pong`, after a pause if `slow`, or fails, whatever it is asked.
+    /// Answers `pong`, after a pause if `slow`, or fails, or calls the tool `nap`, whatever it
+    /// is asked.
     struct Parrot {
         fails: bool,
         slow: bool,
+        calls: bool,
         /// What it answers: `pong`, unless given.
         says: Option<String>,
     }
@@ -814,9 +816,18 @@ pub(crate) mod tests {
             _: &LangModelOptions,
         ) -> BoxStream<'static, anyhow::Result<MessageDeltaOutput>> {
             let slow = self.slow;
-            let output = match self.fails {
-                true => Err(anyhow::anyhow!("no words today")),
-                false => Ok(MessageDeltaOutput::from(MessageOutput {
+            let output = match (self.fails, self.calls) {
+                (true, _) => Err(anyhow::anyhow!("no words today")),
+                (_, true) => Ok(MessageDeltaOutput::from(MessageOutput {
+                    message: Message::new(Role::Assistant).with_tool_calls([Part::function(
+                        "c1",
+                        "nap",
+                        crate::to_value!({}),
+                    )]),
+                    finish_reason: FinishReason::ToolCall {},
+                    usage: None,
+                })),
+                _ => Ok(MessageDeltaOutput::from(MessageOutput {
                     message: Message::new(Role::Assistant)
                         .with_contents([Part::text(self.says.as_deref().unwrap_or("pong"))]),
                     finish_reason: FinishReason::Stop {},
@@ -838,7 +849,8 @@ pub(crate) mod tests {
     }
 
     /// The project `name`, whose `parrot` org's models are [`Parrot`]s, failing ones under
-    /// `parrot/fails` and slow ones under `parrot/slow`, whose agent `p` is of `spec`, whose
+    /// `parrot/fails`, slow ones under `parrot/slow` and ones that call the tool `nap`, which
+    /// does not return, under `parrot/calls`, whose agent `p` is of `spec`, whose
     /// sandboxes are made through `virtx`, and whose apps' users are [`as_user`]'s.
     fn parrot_project(name: &str, spec: AgentSpec, virtx: Option<virtx::Client>) -> Project {
         let mut provider = AgentProvider::new();
@@ -848,10 +860,20 @@ pub(crate) mod tests {
                 Ok(Arc::new(Parrot {
                     fails: name == Some("fails"),
                     slow: name == Some("slow"),
+                    calls: name == Some("calls"),
                     says: None,
                 }))
             },
         );
+        provider.tools.set((
+            ToolDescBuilder::new("nap")
+                .parameters(crate::to_value!({"type": "object", "properties": {}}))
+                .build(),
+            crate::tool_func!(async |_args: Value| -> Value {
+                std::future::pending::<()>().await;
+                crate::datatype::Value::Null
+            }),
+        ));
         // The tools a sandbox brings.
         provider.tools.set(crate::tool::Console);
         provider.virtx = virtx;
@@ -933,6 +955,7 @@ pub(crate) mod tests {
             let parrot = Parrot {
                 fails: false,
                 slow: false,
+                calls: false,
                 says,
             };
             Box::pin(async move { Ok(Arc::new(parrot) as Arc<dyn InferLangModel>) })
@@ -1192,6 +1215,98 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(said, ["ping", "pong", "wait", "pong"]);
         assert!(state.queue.is_empty());
+    }
+
+    /// A cancelled turn ends its stream, and that of who waits for the next, on `cancelled`;
+    /// what waits stays in the queue, starting no turn, and the next turn takes it.
+    #[tokio::test]
+    async fn test_a_cancelled_turn_frees_its_session_and_starts_no_other() {
+        let (client, id) = parrot_session("parrot/slow").await;
+        let client = Arc::new(client);
+        let run = |text: &'static str| {
+            let (client, id) = (client.clone(), id.clone());
+            tokio::spawn(async move {
+                let query = Message::new(Role::User).with_contents([Part::text(text)]);
+                (client.run_stream("p", &id, &query).collect::<Vec<_>>()).await
+            })
+        };
+        client.cancel_session("p", &id).await.unwrap();
+        let (first, second) = (run("one"), {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            run("two")
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        client.cancel_session("p", &id).await.unwrap();
+        for outcomes in [first.await.unwrap(), second.await.unwrap()] {
+            let error = outcomes.last().unwrap().as_ref().err().unwrap();
+            assert_eq!(error.code(), Some("cancelled"), "{error}");
+        }
+        let state = client.get_session("p", &id).await.unwrap();
+        assert_eq!((state.history.len(), state.queue.len()), (1, 1));
+
+        let outcomes = run("three").await.unwrap();
+        assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+        let state = client.get_session("p", &id).await.unwrap();
+        let said: Vec<_> = (state.history.iter())
+            .map(|message| message.contents[0].as_text().unwrap())
+            .collect();
+        assert_eq!(said, ["one", "two", "three", "pong"]);
+
+        let error = client.cancel_session("p", "none").await.err().unwrap();
+        assert_eq!(error.status(), Some(404));
+    }
+
+    /// A run that interrupts ends the turn its session has running as cancelled, and its own
+    /// turn takes that one's place; with none running it is a run like any other.
+    #[tokio::test]
+    async fn test_an_interrupting_run_takes_the_place_of_the_running_turn() {
+        let (client, id) = parrot_session("parrot/slow").await;
+        let client = Arc::new(client);
+        let query = |text| Message::new(Role::User).with_contents([Part::text(text)]);
+        let first = tokio::spawn({
+            let (client, id, query) = (client.clone(), id.clone(), query("one"));
+            async move { (client.run_stream("p", &id, &query).collect::<Vec<_>>()).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let second = client.interrupt_stream("p", &id, &query("two"));
+        let second = second.collect::<Vec<_>>().await;
+        assert!(second.iter().all(Result::is_ok), "{second:?}");
+        let first = first.await.unwrap();
+        let error = first.last().unwrap().as_ref().err().unwrap();
+        assert_eq!(error.code(), Some("cancelled"), "{error}");
+
+        let third = client.interrupt_stream("p", &id, &query("three"));
+        let third = third.collect::<Vec<_>>().await;
+        assert!(third.iter().all(Result::is_ok), "{third:?}");
+        let state = client.get_session("p", &id).await.unwrap();
+        let said: Vec<_> = (state.history.iter())
+            .map(|message| message.contents[0].as_text().unwrap())
+            .collect();
+        assert_eq!(said, ["one", "two", "pong", "three", "pong"]);
+    }
+
+    /// A turn cancelled while a tool runs gives the call up, closed with a result saying so.
+    #[tokio::test]
+    async fn test_a_cancelled_turn_closes_the_calls_it_gave_up() {
+        let spec = AgentSpec::new("parrot/calls").tools(["nap"]);
+        let client = Arc::new(Client::embed(admin_router(one(parrots(spec, None)))));
+        let args = SessionCreateArgs::new();
+        let id = client.create_session("p", &args).await.unwrap().id;
+        let turn = tokio::spawn({
+            let (client, id) = (client.clone(), id.clone());
+            async move { (client.run_stream("p", &id, &ping()).collect::<Vec<_>>()).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        client.cancel_session("p", &id).await.unwrap();
+        let outcomes = turn.await.unwrap();
+        let error = outcomes.last().unwrap().as_ref().err().unwrap();
+        assert_eq!(error.code(), Some("cancelled"), "{error}");
+
+        let history = client.get_session("p", &id).await.unwrap().history;
+        let roles: Vec<_> = history.iter().map(|m| m.role.clone()).collect();
+        assert_eq!(roles, [Role::User, Role::Assistant, Role::Tool]);
+        assert_eq!(history[2].id.as_deref(), Some("c1"));
     }
 
     /// A message put in a session's queue starts a turn with no request, kept in its history.
