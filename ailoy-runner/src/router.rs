@@ -604,7 +604,7 @@ async fn turn(
 pub(crate) mod tests {
     use ailoy_core::{
         AppClient, Client,
-        agent::{AgentSpec, SandboxSpec},
+        agent::{AgentSpec, SandboxSpec, SessionEvent},
         message::{FinishReason, MessageDeltaOutput, MessageOutput, Part, Role, into_messages},
         model::{LangModelOptions, ModelKeyProvider, ThinkingEffort},
         swarm::{MemberSpec, MessageTag, SwarmState},
@@ -1400,6 +1400,72 @@ pub(crate) mod tests {
         // With no turn running it begins one, as before.
         let third = said(&run("three").await.unwrap());
         assert_eq!(third.len(), 3);
+    }
+
+    /// The names of the first `count` events of `events`, a turn's output as `output`.
+    async fn first_events(
+        events: impl futures::Stream<Item = Result<SessionEvent, ailoy_core::Error>>,
+        count: usize,
+    ) -> Vec<&'static str> {
+        let events = events
+            .take(count)
+            .map(|event| event.unwrap().name().unwrap_or("output"));
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(5), events.collect());
+        waited.await.unwrap()
+    }
+
+    /// Each one subscribed to a session is told of its turns from then, a request's and one the
+    /// server starts alike, with what the request's own stream gets; an app's user subscribes
+    /// to their own session alone.
+    #[tokio::test]
+    async fn test_those_subscribed_to_a_session_are_told_of_its_turns() {
+        let project = parrots(AgentSpec::new("parrot/x"), None);
+        let client = Arc::new(Client::embed(admin_router(one(project.clone()))));
+        let args = SessionCreateArgs::new();
+        let id = client.create_session("p", &args).await.unwrap().id;
+        let subscribed = |count| {
+            let (client, id) = (client.clone(), id.clone());
+            tokio::spawn(
+                async move { first_events(client.subscribe_session("p", &id), count).await },
+            )
+        };
+        let (first, second) = (subscribed(6), subscribed(3));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let outcomes: Vec<_> = client.run_stream("p", &id, &ping()).collect().await;
+        assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+        // A turn the server starts, with no request to stream it to.
+        project.enqueue("p", &id, ping()).await.unwrap();
+        let turn = ["turn_started", "output", "turn_ended"];
+        assert_eq!(first.await.unwrap(), [turn, turn].concat());
+        assert_eq!(second.await.unwrap(), turn);
+
+        let missing = client
+            .subscribe_session("p", "none")
+            .collect::<Vec<_>>()
+            .await;
+        assert_eq!(missing[0].as_ref().err().unwrap().status(), Some(404));
+
+        let served = router(one(project));
+        let args = AppSessionCreateArgs::new("p");
+        let theirs: AgentState = (signed_in(served.clone(), Some("as-b"))
+            .post("/sessions/", &args))
+        .await
+        .unwrap();
+        let app = AppClient::over(signed_in(served.clone(), Some("as-a")), &args);
+        let app = Arc::new(app.await.unwrap());
+        let mine = tokio::spawn({
+            let app = app.clone();
+            async move { first_events(app.subscribe(), 3).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let outcomes: Vec<_> = app.run_stream(&ping()).collect().await;
+        assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+        assert_eq!(mine.await.unwrap(), turn);
+        let raw = signed_in(served, Some("as-a"));
+        let path = format!("/sessions/{}/events", theirs.id);
+        let refused = raw.get::<serde_json::Value>(&path).await.err().unwrap();
+        assert_eq!(refused.status(), Some(404));
     }
 
     /// A cancelled turn ends its stream, and that of who waits for the next, on `cancelled`;
