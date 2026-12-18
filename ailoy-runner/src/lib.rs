@@ -17,6 +17,7 @@ pub mod model;
 pub mod project;
 mod router;
 mod serve;
+pub mod swarm;
 pub mod tool;
 
 pub use ailoy_core::{datatype, message, to_value};

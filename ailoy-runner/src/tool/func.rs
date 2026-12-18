@@ -11,6 +11,7 @@ use virtx::Sandbox;
 use crate::{
     datatype::Value,
     message::{FinishReason, Message, MessageOutput, Part, Role},
+    swarm::SwarmMember,
 };
 
 pub(crate) fn tool_error(id: String, reason: impl std::fmt::Display) -> Message {
@@ -30,6 +31,8 @@ type SandboxFn =
 pub struct ToolContext {
     /// The session's id.
     pub session: String,
+    /// The swarm the session is a member of, and as whom.
+    pub swarm: Option<SwarmMember>,
 }
 
 impl ToolContext {
@@ -37,7 +40,14 @@ impl ToolContext {
     pub fn new(session: impl Into<String>) -> Self {
         ToolContext {
             session: session.into(),
+            swarm: None,
         }
+    }
+
+    /// The session as the member `member` of a swarm.
+    pub fn in_swarm(mut self, member: SwarmMember) -> Self {
+        self.swarm = Some(member);
+        self
     }
 }
 
