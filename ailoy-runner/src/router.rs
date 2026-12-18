@@ -580,7 +580,10 @@ pub(crate) mod tests {
     };
     use futures::{future::BoxFuture, stream::BoxStream};
 
-    use std::sync::RwLock;
+    use std::sync::{
+        RwLock,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     use ailoy_core::agent::DEFAULT_PROJECT;
 
@@ -841,7 +844,8 @@ pub(crate) mod tests {
 
     /// Answers `pong`, after a pause if `slow`, or fails, or calls the tool `nap`, whatever it
     /// is asked; or, if it `relays`, posts to the messenger what follows the first `say:` of
-    /// the message it is asked, its first `+` as `@`.
+    /// the message it is asked, its first `+` as `@`. A relaying one fails each time it is
+    /// asked a message with `boom` in it, and the first time it is asked one with `flaky` in it.
     struct Parrot {
         fails: bool,
         slow: bool,
@@ -850,6 +854,10 @@ pub(crate) mod tests {
         /// What it answers: `pong`, unless given.
         says: Option<String>,
     }
+
+    /// How many times a [`Parrot`] failed on `boom`, and on `flaky`.
+    static BOOMS: AtomicUsize = AtomicUsize::new(0);
+    static FLAKES: AtomicUsize = AtomicUsize::new(0);
 
     impl InferLangModel for Parrot {
         fn infer(
@@ -878,10 +886,14 @@ pub(crate) mod tests {
             };
             let asked = messages.last().filter(|last| last.role == Role::User);
             let asked = asked.and_then(|last| last.contents.first()?.as_text());
+            let told = |word| self.relays && asked.is_some_and(|asked| asked.contains(word));
+            let fails = self.fails
+                || (told("boom") && BOOMS.fetch_add(1, Ordering::SeqCst) < usize::MAX)
+                || (told("flaky") && FLAKES.fetch_add(1, Ordering::SeqCst) == 0);
             let relayed = asked
                 .filter(|_| self.relays)
                 .and_then(|asked| Some(asked.split_once("say:")?.1.replacen('+', "@", 1)));
-            let output = match (self.fails, self.calls, relayed) {
+            let output = match (fails, self.calls, relayed) {
                 (true, ..) => Err(anyhow::anyhow!("no words today")),
                 (_, true, _) => call("nap", crate::to_value!({})),
                 (_, _, Some(text)) => call("messenger_post", crate::to_value!({"text": text})),
@@ -1489,6 +1501,75 @@ pub(crate) mod tests {
         };
         let refused = client.post_swarm_message(&swarm.id, &args).await;
         assert_eq!(refused.err().unwrap().status(), Some(400));
+    }
+
+    /// The swarm `id` once it is idle.
+    async fn idle_swarm(client: &Client, id: &str) -> SwarmInfo {
+        let mut swarm = client.get_swarm(id).await.unwrap();
+        for _ in 0..100 {
+            if swarm.state == SwarmState::Idle {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            swarm = client.get_swarm(id).await.unwrap();
+        }
+        swarm
+    }
+
+    /// A member's turn that fails is begun again, and ends as if it had not failed.
+    #[tokio::test]
+    async fn test_a_member_s_failed_turn_is_begun_again() {
+        let (client, swarm) = parrot_swarm("parrot/relay").await;
+        let args = MessengerPostArgs {
+            text: "@a flaky say:hello".to_owned(),
+            tags: Vec::new(),
+        };
+        client.post_swarm_message(&swarm.id, &args).await.unwrap();
+        let said = swarm_messages(&client, &swarm.id, 3).await;
+        assert_eq!(said[2], ("a".to_owned(), "hello".to_owned()));
+        assert_eq!(FLAKES.load(Ordering::SeqCst), 2);
+
+        let swarm = idle_swarm(&client, &swarm.id).await;
+        assert_eq!(swarm.state, SwarmState::Idle);
+        assert!(swarm.members.iter().all(|member| member.error.is_none()));
+    }
+
+    /// A member whose turns keep failing says so on the messenger, waking nobody, and waits
+    /// with an empty queue, showing why, until it is told of something new.
+    #[tokio::test]
+    async fn test_a_member_whose_turns_fail_stops_and_says_so() {
+        let (client, swarm) = parrot_swarm("parrot/relay").await;
+        let post = |text: &str| {
+            let args = MessengerPostArgs {
+                text: text.to_owned(),
+                tags: Vec::new(),
+            };
+            let (client, id) = (&client, &swarm.id);
+            async move { client.post_swarm_message(id, &args).await.unwrap() }
+        };
+        post("@a boom").await;
+        let said = swarm_messages(&client, &swarm.id, 3).await;
+        let (from, text) = &said[2];
+        assert_eq!(from, "a");
+        assert!(
+            text.starts_with("[runner] a stopped: its turns failed: "),
+            "{text}"
+        );
+        // The turn, begun again once, and once more on the queue it took back.
+        assert_eq!(BOOMS.load(Ordering::SeqCst), 3);
+
+        let idle = idle_swarm(&client, &swarm.id).await;
+        assert_eq!(idle.state, SwarmState::Idle);
+        let a = idle.members[0].clone();
+        assert!(a.error.is_some_and(|why| why.contains("no words")));
+        let session = client.get_session("p", &a.session).await.unwrap();
+        assert!(session.queue.is_empty());
+
+        post("@a say:back").await;
+        let said = swarm_messages(&client, &swarm.id, 5).await;
+        assert_eq!(said[4], ("a".to_owned(), "back".to_owned()));
+        let idle = idle_swarm(&client, &swarm.id).await;
+        assert_eq!(idle.members[0].error, None);
     }
 
     /// A cancelled swarm has no member running, and none starts until the next input.
