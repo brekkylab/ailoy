@@ -57,3 +57,34 @@ impl SessionEvent {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::message::{FinishReason, Message, MessageOutput, Part, Role};
+
+    /// Each event is read back from the name and data it is sent as.
+    #[test]
+    fn test_an_event_is_read_back_from_what_it_is_sent_as() {
+        let output = MessageOutput {
+            message: Message::new(Role::Assistant).with_contents([Part::text("pong")]),
+            finish_reason: FinishReason::Stop {},
+            usage: None,
+        };
+        let failed = SessionEvent::TurnFailed {
+            code: "cancelled".to_owned(),
+            message: "the turn was cancelled".to_owned(),
+        };
+        let events = [
+            SessionEvent::TurnStarted,
+            SessionEvent::Output(output.into()),
+            SessionEvent::TurnEnded,
+            failed,
+        ];
+        for event in events {
+            let back = SessionEvent::of(event.name(), event.data()).unwrap();
+            assert_eq!((back.name(), back.data()), (event.name(), event.data()));
+        }
+        assert!(SessionEvent::of(Some("other"), json!({})).is_none());
+    }
+}
