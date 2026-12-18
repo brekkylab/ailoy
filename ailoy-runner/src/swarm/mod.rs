@@ -87,18 +87,54 @@ pub struct Swarm {
     quiet: Arc<AtomicBool>,
     /// Why the turns of each member that gave up on them failed, by its name.
     errors: Mutex<HashMap<String, String>>,
+    /// Whether it was cancelled, and no member has been told of anything since.
+    stopped: AtomicBool,
 }
 
 impl Swarm {
     /// The swarm `id` of `members`, its messenger started with `guide`, or the default one,
-    /// which notifies nobody; and the notices of its messenger, in the order to hand them on.
+    /// which notifies nobody; and what it hands on, in order.
     pub fn new(
         id: String,
         members: Vec<Member>,
         guide: Option<&str>,
     ) -> (Swarm, mpsc::UnboundedReceiver<Notice>) {
+        let listed: Vec<String> = (members.iter())
+            .map(|member| format!("- {}", member.name))
+            .collect();
+        let guide = match guide {
+            Some(guide) => guide.to_owned(),
+            None => GUIDE.replace("{members}", &listed.join("\n")),
+        };
+        let record = SwarmRecord {
+            id,
+            members,
+            ..Default::default()
+        };
+        let (swarm, handed) = Swarm::restore(record, Vec::new());
+        swarm.set_quiet(true);
+        (swarm
+            .messenger
+            .post(Author::App, vec![MessageTag::Guide], &guide))
+        .expect("the app's tag");
+        swarm.set_quiet(false);
+        (swarm, handed)
+    }
+
+    /// The swarm kept as `record`, its messenger holding `messages`; and what it hands on, in
+    /// order, from now.
+    pub fn restore(
+        record: SwarmRecord,
+        messages: Vec<SwarmMessage>,
+    ) -> (Swarm, mpsc::UnboundedReceiver<Notice>) {
+        let SwarmRecord {
+            id,
+            members,
+            read,
+            stopped,
+        } = record;
         let (notices, handed) = mpsc::unbounded();
-        let quiet = Arc::new(AtomicBool::new(true));
+        let quiet = Arc::new(AtomicBool::new(false));
         let messenger = {
             let (notices, quiet) = (notices.clone(), quiet.clone());
             let names = members.iter().map(|member| member.name.clone());
@@ -110,16 +146,8 @@ impl Swarm {
                 }
             })
             .on_post(move |message| drop(kept.unbounded_send(Notice::Keep(message.clone()))))
+            .restored(messages, read)
         };
-        let listed: Vec<String> = (members.iter())
-            .map(|member| format!("- {}", member.name))
-            .collect();
-        let guide = match guide {
-            Some(guide) => guide.to_owned(),
-            None => GUIDE.replace("{members}", &listed.join("\n")),
-        };
-        (messenger.post(Author::App, vec![MessageTag::Guide], &guide)).expect("the app's tag");
-        quiet.store(false, Ordering::SeqCst);
         let swarm = Swarm {
             id,
             members,
@@ -127,6 +155,7 @@ impl Swarm {
             notices,
             quiet,
             errors: Default::default(),
+            stopped: AtomicBool::new(stopped),
         };
         (swarm, handed)
     }
@@ -156,12 +185,23 @@ impl Swarm {
         };
     }
 
+    /// Whether it was cancelled, and no member has been told of anything since.
+    pub fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
+    /// It was cancelled, or, not `stopped`, a member is told of something.
+    pub fn set_stopped(&self, stopped: bool) {
+        self.stopped.store(stopped, Ordering::SeqCst);
+    }
+
     /// The swarm as it is kept, as it is now.
     pub fn record(&self) -> SwarmRecord {
         SwarmRecord {
             id: self.id.clone(),
             members: self.members.clone(),
             read: self.messenger.positions(),
+            stopped: self.stopped(),
         }
     }
 

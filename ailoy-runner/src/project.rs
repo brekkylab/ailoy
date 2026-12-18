@@ -15,7 +15,7 @@ use ailoy_core::{
     agent::{
         AgentListOutputItem, AgentPutArgs, AgentState, Refusal, SandboxSpec, SessionListOutputItem,
     },
-    message::{Message, MessageDeltaOutput},
+    message::{Message, MessageDeltaOutput, Role as MessageRole},
     model::{ModelKeyProvider, ModelListOutputItem, ThinkingEffort},
     project::{AppAuth, ProjectListOutputItem, ProjectMemberListOutputItem, Role, is_project_name},
     tool::{MCPServerListOutputItem, MCPServerPutArgs, ToolDesc},
@@ -109,6 +109,16 @@ pub struct Projects {
     maker: Box<dyn ProjectMaker>,
 }
 
+/// Its projects' swarms are let go of with it: what hands on each swarm's writes holds the
+/// project, and ends as the swarm does.
+impl Drop for Projects {
+    fn drop(&mut self) {
+        for project in self.reached.lock().unwrap().values() {
+            project.swarms.lock().unwrap().clear();
+        }
+    }
+}
+
 impl Projects {
     /// The projects `membership` has, which `maker` makes.
     pub fn new(membership: Arc<dyn Membership>, maker: impl ProjectMaker + 'static) -> Projects {
@@ -198,6 +208,9 @@ impl Projects {
     pub async fn remove(&self, caller: &Caller, name: &str) -> Result<(), Error> {
         self.record(caller, name, Role::Owner).await?;
         if let Some(project) = self.reach(name).await.map_err(Error::Store)? {
+            for swarm in project.swarm_ids() {
+                project.remove_swarm(&swarm).await?;
+            }
             for agent in project.list_agents().await? {
                 project.remove_agent(&agent.name).await?;
             }
@@ -330,9 +343,19 @@ impl Projects {
         }
     }
 
+    /// Reach every project the membership has, so that the swarms each keeps go on with no
+    /// request to wait for.
+    pub async fn reach_all(&self) -> anyhow::Result<()> {
+        for project in self.membership.projects().await? {
+            self.reach(&project.name).await?;
+        }
+        Ok(())
+    }
+
     /// The project `name`, made as it is first reached, its app auth, model keys and MCP
-    /// servers set and reached again then: none, for a name the membership has no project of. An app's
-    /// request reaches it so, its user signed in by the project.
+    /// servers set and reached again, and its swarms going on, then: none, for a name the
+    /// membership has no project of. An app's request reaches it so, its user signed in by the
+    /// project.
     pub async fn reach(&self, name: &str) -> anyhow::Result<Option<Project>> {
         if let Some(project) = self.reached.lock().unwrap().get(name) {
             return Ok(Some(project.clone()));
@@ -356,6 +379,7 @@ impl Projects {
                 log::warn!("reaching the MCP server '{server}' of the project '{name}': {e:#}");
             }
         }
+        project.restore_swarms().await;
         let mut reached = self.reached.lock().unwrap();
         reached.insert(name.to_owned(), project.clone());
         Ok(Some(project))
@@ -1258,6 +1282,9 @@ impl Project {
                         None
                     }
                     Notice::Save => {
+                        if !told.is_empty() {
+                            swarm.set_stopped(false);
+                        }
                         if kept && let Err(e) = project.store().put_swarm(&swarm.record()).await {
                             log::warn!("keeping the swarm '{id}': {e:#}");
                         }
@@ -1281,6 +1308,82 @@ impl Project {
                 }
             }
         });
+    }
+
+    /// The id of each of its swarms.
+    fn swarm_ids(&self) -> Vec<String> {
+        self.swarms.lock().unwrap().keys().cloned().collect()
+    }
+
+    /// Bring back each swarm the store keeps, to go on from where it was: a member whose turn
+    /// was cut short, or whose queue holds something, begins a turn. No member of a swarm that
+    /// was cancelled begins one. A swarm a member's session of which is gone is left out.
+    pub(crate) async fn restore_swarms(&self) {
+        let ids = self.store().list_swarms().await.unwrap_or_else(|e| {
+            log::warn!("listing the swarms of the project '{}': {e:#}", self.name);
+            Vec::new()
+        });
+        for id in ids {
+            if self.swarms.lock().unwrap().contains_key(&id) {
+                continue;
+            }
+            let (record, messages) = match self.store().get_swarm(&id).await {
+                Ok(Some(kept)) => kept,
+                Ok(None) => continue,
+                Err(e) => {
+                    log::warn!("reading the swarm '{id}': {e:#}");
+                    continue;
+                }
+            };
+            let mut sessions = Vec::with_capacity(record.members.len());
+            for member in &record.members {
+                let session = self.store().get_session(&member.agent, &member.session);
+                if let Ok(Some(session)) = session.await {
+                    sessions.push(session);
+                }
+            }
+            if sessions.len() < record.members.len() {
+                log::warn!("the swarm '{id}' is left out: a member's session is gone");
+                continue;
+            }
+
+            let (swarm, notices) = Swarm::restore(record, messages);
+            let swarm = Arc::new(swarm);
+            (self.swarms.lock().unwrap()).insert(id.clone(), swarm.clone());
+            self.serve_swarm(&swarm, notices);
+            if swarm.stopped() {
+                continue;
+            }
+            for (member, session) in swarm.members.iter().zip(sessions) {
+                self.wake_member(member, &session.state).await;
+            }
+        }
+    }
+
+    /// Begin the turn of `member`, whose session is at `state`, where the process that ran it
+    /// stopped with something for it to do.
+    async fn wake_member(&self, member: &Member, state: &AgentState) {
+        let (agent, id) = (member.agent.as_str(), member.session.as_str());
+        // A turn ends on the assistant's message that calls no tool.
+        let cut = state.history.last().is_some_and(|last| match last.role {
+            MessageRole::User | MessageRole::Tool => true,
+            MessageRole::Assistant => {
+                (last.tool_calls.as_ref()).is_some_and(|calls| !calls.is_empty())
+            }
+            _ => false,
+        });
+        if cut || !state.queue.is_empty() {
+            let mut turns = self.turns.lock().await;
+            if !turns.contains_key(id) {
+                // A turn cut short is begun again as one that failed.
+                let running = Running {
+                    failures: cut.into(),
+                    ..Default::default()
+                };
+                turns.insert(id.to_owned(), running);
+                tokio::spawn(self.next_turn(agent.to_owned(), id.to_owned(), cut));
+            }
+        }
     }
 
     /// The swarm `id`: its members, and whether each is running.
@@ -1337,6 +1440,8 @@ impl Project {
         }
         swarm.flush().await;
         swarm.set_quiet(false);
+        swarm.set_stopped(true);
+        swarm.settle().await;
         Ok(())
     }
 
