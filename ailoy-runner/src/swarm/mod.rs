@@ -185,37 +185,32 @@ mod swarm_tests {
     use super::*;
 
     #[test]
-    fn test_members_need_names_of_their_own_and_a_reviewer() {
+    fn test_members_need_names_of_their_own() {
         let member = |name: &str| MemberSpec::new(name, "agent");
-        assert!(check_members(&[member("a"), member("b").reviewer()]).is_ok());
-        assert!(check_members(&[member("a"), member("b")]).is_err());
+        assert!(check_members(&[member("a"), member("b")]).is_ok());
+        assert!(check_members(&[member("a")]).is_ok());
         assert!(check_members(&[]).is_err());
         for name in ["", "all", "app", "a b", "a@b"] {
-            assert!(check_members(&[member(name).reviewer()]).is_err(), "{name}");
+            assert!(check_members(&[member(name)]).is_err(), "{name}");
         }
-        assert!(check_members(&[member("a"), member("a").reviewer()]).is_err());
+        assert!(check_members(&[member("a"), member("a")]).is_err());
     }
 
     /// A swarm's messenger starts with the guide, its members listed, and wakes nobody by it.
     #[test]
     fn test_a_swarm_starts_with_its_guide() {
-        let member = |name: &str, reviewer| Member {
+        let member = |name: &str| Member {
             name: name.to_owned(),
             agent: "agent".to_owned(),
             session: format!("s-{name}"),
-            reviewer,
         };
-        let members = vec![member("a", false), member("r", true)];
+        let members = vec![member("a"), member("r")];
         let (swarm, mut handed) = Swarm::new("id".to_owned(), members.clone(), None);
         let read = swarm.messenger().read(None, &Default::default());
         let guide = &read.messages[0];
         assert_eq!((guide.index, guide.from.as_str()), (1, APP));
         assert_eq!(guide.tags, [MessageTag::Guide]);
-        assert!(
-            guide.text.contains("- a\n- r (reviewer)\n"),
-            "{}",
-            guide.text
-        );
+        assert!(guide.text.contains("- a\n- r\n"), "{}", guide.text);
         assert!(handed.try_recv().is_err());
 
         let (swarm, _) = Swarm::new("id".to_owned(), members, Some("Do as @all say."));
