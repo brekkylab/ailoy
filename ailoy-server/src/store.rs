@@ -716,6 +716,46 @@ mod tests {
         assert_eq!(store.list_webhooks().await.unwrap().len(), 1);
     }
 
+    /// A swarm is kept whole but for its messages, which are added one by one, until it is
+    /// removed with them; a message cut short at the end is left out.
+    #[tokio::test]
+    async fn test_a_swarm_is_kept_with_its_messages_until_removed() {
+        let (dir, store) = store();
+        let message = |index: u64| SwarmMessage {
+            index,
+            time: "2026-01-01T00:00:00Z".to_owned(),
+            from: "app".to_owned(),
+            tags: Vec::new(),
+            text: format!("message {index}\nof two lines"),
+        };
+        store.append_swarm_message("s1", &message(1)).await.unwrap();
+        assert!(store.get_swarm("s1").await.unwrap().is_none());
+        assert!(store.list_swarms().await.unwrap().is_empty());
+
+        let mut swarm = SwarmRecord {
+            id: "s1".to_owned(),
+            ..Default::default()
+        };
+        store.put_swarm(&swarm).await.unwrap();
+        store.append_swarm_message("s1", &message(2)).await.unwrap();
+        swarm.read.insert("a".to_owned(), 2);
+        store.put_swarm(&swarm).await.unwrap();
+        let (kept, messages) = store.get_swarm("s1").await.unwrap().unwrap();
+        assert_eq!(kept.read.get("a"), Some(&2));
+        assert_eq!(messages, [message(1), message(2)]);
+        assert_eq!(store.list_swarms().await.unwrap(), ["s1"]);
+
+        let path = dir.path().join("swarms/s1/messages.jsonl");
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        file.write_all(b"{\"index\": 3, \"ti").unwrap();
+        let (_, messages) = store.get_swarm("s1").await.unwrap().unwrap();
+        assert_eq!(messages.len(), 2);
+
+        assert!(store.remove_swarm("s1").await.unwrap());
+        assert!(!store.remove_swarm("s1").await.unwrap());
+        assert!(store.get_swarm("s1").await.unwrap().is_none());
+    }
+
     /// A session's queue is added to and dropped from on its own: keeping the session leaves it.
     #[tokio::test]
     async fn test_a_session_s_queue_is_kept_apart_from_its_state() {

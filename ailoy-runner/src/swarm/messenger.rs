@@ -289,6 +289,31 @@ pub(crate) mod tests {
         );
     }
 
+    /// Messages written at once get an index each, and are told as written in that order.
+    #[test]
+    fn test_messages_written_at_once_are_told_in_the_order_of_their_indexes() {
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let telling = told.clone();
+        let messenger = Messenger::new(["a", "b"], |_: &str, _: Message| {})
+            .on_post(move |message| telling.lock().unwrap().push(message.index));
+        std::thread::scope(|scope| {
+            for name in ["a", "b", "a", "b"] {
+                let messenger = &messenger;
+                scope.spawn(move || {
+                    for _ in 0..50 {
+                        (messenger.post(Author::Member(name), Vec::new(), "x")).unwrap();
+                    }
+                });
+            }
+        });
+        let all: Vec<u64> = (1..=200).collect();
+        assert_eq!(*told.lock().unwrap(), all);
+        assert_eq!(
+            indexes(&messenger.read(None, &read(None, Some(500), None))),
+            all
+        );
+    }
+
     #[test]
     fn test_a_tag_is_refused_whom_it_is_not_for() {
         let (messenger, _) = messenger();

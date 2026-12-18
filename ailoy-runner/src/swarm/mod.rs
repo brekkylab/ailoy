@@ -261,6 +261,8 @@ mod swarm_tests {
         assert_eq!((guide.index, guide.from.as_str()), (1, APP));
         assert_eq!(guide.tags, [MessageTag::Guide]);
         assert!(guide.text.contains("- a\n- r\n"), "{}", guide.text);
+        // Handed on to keep, and to notify nobody.
+        assert!(matches!(handed.try_recv(), Ok(Notice::Keep(kept)) if kept.index == 1));
         assert!(handed.try_recv().is_err());
 
         let (swarm, _) = Swarm::new("id".to_owned(), members, Some("Do as @all say."));

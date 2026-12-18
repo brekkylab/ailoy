@@ -1850,6 +1850,51 @@ pub(crate) mod tests {
         assert_eq!(refused.err().unwrap().status(), Some(400));
     }
 
+    /// What a swarm writes is kept as it happens, its messages in order; and nothing of it
+    /// once it is removed.
+    #[tokio::test]
+    async fn test_a_swarm_is_kept_as_it_changes() {
+        let project = parrots(AgentSpec::new("parrot/relay"), None);
+        let client = Client::embed(admin_router(one(project.clone())));
+        let member = |name: &str| MemberSpec::new(name, "p");
+        let args = SwarmCreateArgs {
+            members: vec![member("a"), member("r")],
+            guide: None,
+        };
+        let swarm = client.create_swarm(&args).await.unwrap();
+        let kept = || async {
+            let kept = project.store().get_swarm(&swarm.id).await.unwrap();
+            kept.unwrap()
+        };
+        let (record, messages) = kept().await;
+        assert_eq!((record.members.len(), messages.len()), (2, 1));
+        assert_eq!(record.members[0].session, swarm.members[0].session);
+
+        let args = MessengerPostArgs {
+            text: "@a say:hello".to_owned(),
+            tags: Vec::new(),
+        };
+        client.post_swarm_message(&swarm.id, &args).await.unwrap();
+        swarm_messages(&client, &swarm.id, 3).await;
+        idle_swarm(&client, &swarm.id).await;
+        let (_, messages) = kept().await;
+        let all = MessengerReadArgs::default();
+        let read = client.read_swarm_messages(&swarm.id, &all).await.unwrap();
+        assert_eq!(messages, read.messages);
+        assert_eq!(messages[2].text, "hello");
+
+        client.remove_swarm(&swarm.id).await.unwrap();
+        assert!(
+            project
+                .store()
+                .get_swarm(&swarm.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(project.store().list_swarms().await.unwrap().is_empty());
+    }
+
     /// The swarm `id` once it is idle.
     async fn idle_swarm(client: &Client, id: &str) -> SwarmInfo {
         let mut swarm = client.get_swarm(id).await.unwrap();
