@@ -67,9 +67,12 @@ const NON_LOGIN_ENV: [&str; 6] = [
 ///   results are written into it as a transcript, with images in user
 ///   messages and tool results placed where they were.
 /// - System and assistant messages are text only.
-/// - Consecutive prompts share a prefix, but the CLI does not read the earlier
-///   turns back from the prompt cache yet: its own cache breakpoint comes
-///   after the transcript, so each call writes the history to the cache again.
+/// - Consecutive prompts share a prefix. The transcript carries a cache
+///   breakpoint on its last block (see `render_prompt`), so the next call, whose
+///   transcript starts with this one, is served the shared prefix from the cache.
+///   Without it the CLI's own breakpoint only ever lands after the context it
+///   appends (the date and working directory, which differ per call), so each
+///   call rewrites the whole history and reads back only the system prompt.
 /// - The CLI adds context of its own to the request: the signed-in user's
 ///   email, the working directory and the date reach the model. The working
 ///   directory is an empty one made for the call, not the host process's.
@@ -715,6 +718,21 @@ fn render_prompt(conversation: &[&Message]) -> anyhow::Result<Vec<serde_json::Va
         }
         prompt.turn(turn, &names)?;
     }
+    // Incremental prompt caching: put a cache breakpoint on the last block of the transcript.
+    // That writes the whole transcript to the cache; the next call, whose transcript starts with
+    // this one, is served that shared prefix from the cache and writes only its new turns. Without
+    // it the CLI's own breakpoint only ever lands after the context it appends to the transcript
+    // (the date and working directory, which differ per call), so each call rewrites the whole
+    // history and reads back only the system prompt. `ttl: 1h` matches the CLI's own breakpoints,
+    // so the API's "a 1h block must not come after a 5m block" ordering rule holds.
+    if let Some(block) = prompt.blocks.last_mut()
+        && let Some(obj) = block.as_object_mut()
+    {
+        obj.insert(
+            "cache_control".to_owned(),
+            serde_json::json!({"type": "ephemeral", "ttl": "1h"}),
+        );
+    }
     Ok(prompt.blocks)
 }
 
@@ -1262,5 +1280,48 @@ mod tests {
         let model =
             ClaudeCliModel::new().with_program(dir.path().join("missing").to_str().unwrap());
         assert!(!model.logged_in());
+    }
+
+    /// The blocks that carry a `cache_control` breakpoint, with their index.
+    fn cache_points(blocks: &[serde_json::Value]) -> Vec<(usize, &serde_json::Value)> {
+        blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| b.get("cache_control").map(|c| (i, c)))
+            .collect()
+    }
+
+    #[test]
+    fn a_cache_breakpoint_sits_on_the_transcript_tail() {
+        let messages = [
+            Message::new(Role::User).with_contents([Part::text("map the site")]),
+            Message::new(Role::Assistant).with_tool_calls([Part::function(
+                "c1",
+                "shell",
+                serde_json::json!({"cmd": "curl https://example.test"}),
+            )]),
+            Message::new(Role::Tool)
+                .with_id("c1")
+                .with_contents([Part::text("<html>…</html>")]),
+            Message::new(Role::User).with_contents([Part::text("now test the login")]),
+        ];
+        let blocks = render_prompt(&messages.iter().collect::<Vec<_>>()).unwrap();
+        let points = cache_points(&blocks);
+        // Exactly one breakpoint, on the last block, so the next call reads this transcript back.
+        assert_eq!(points.len(), 1, "one cache breakpoint");
+        assert_eq!(points[0].0, blocks.len() - 1, "on the last block");
+        assert_eq!(
+            *points[0].1,
+            serde_json::json!({"type": "ephemeral", "ttl": "1h"})
+        );
+    }
+
+    #[test]
+    fn a_single_turn_gets_one_breakpoint_on_its_last_block() {
+        let messages = [Message::new(Role::User).with_contents([Part::text("hello")])];
+        let blocks = render_prompt(&messages.iter().collect::<Vec<_>>()).unwrap();
+        let points = cache_points(&blocks);
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].0, blocks.len() - 1);
     }
 }
