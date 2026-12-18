@@ -331,24 +331,24 @@ mod tests {
     async fn test_edit_missing_parameter_validation_errors() {
         let sandbox = test_sandbox().await;
         crate::console::write(&sandbox, PATH, "abc").await.unwrap();
-        for args in [
-            to_value!({ "old_string": "a", "new_string": "b" }),
-            to_value!({ "path": PATH, "new_string": "b" }),
-            to_value!({ "path": PATH, "old_string": "a" }),
+        for (missing, args) in [
+            ("path", to_value!({ "old_string": "a", "new_string": "b" })),
+            ("old_string", to_value!({ "path": PATH, "new_string": "b" })),
+            ("new_string", to_value!({ "path": PATH, "old_string": "a" })),
         ] {
             let msg = call(&sandbox, args).await;
             let result = msg.contents[0].as_value().unwrap();
             assert_eq!(
                 result.pointer("/phase").and_then(|v| v.as_str()),
-                Some("validation")
+                Some("validation"),
+                "{missing}"
             );
-            let error = result.pointer("/error").and_then(|v| v.as_str()).unwrap();
-            assert!(error.contains("missing required parameter"), "{error}");
+            assert_eq!(
+                result.pointer("/error").and_then(|v| v.as_str()),
+                Some(format!("missing required parameter: {missing}").as_str())
+            );
         }
-        assert_eq!(
-            crate::console::read(&sandbox, PATH).await.unwrap(),
-            b"abc"
-        );
+        assert_eq!(crate::console::read(&sandbox, PATH).await.unwrap(), b"abc");
     }
 
     #[tokio::test]
