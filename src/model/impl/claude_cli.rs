@@ -71,7 +71,8 @@ const NON_LOGIN_ENV: [&str; 6] = [
 ///   turns back from the prompt cache yet: its own cache breakpoint comes
 ///   after the transcript, so each call writes the history to the cache again.
 /// - The CLI adds context of its own to the request: the signed-in user's
-///   email, the working directory and the date reach the model.
+///   email, the working directory and the date reach the model. The working
+///   directory is an empty one made for the call, not the host process's.
 /// - A structured reply the CLI rejects is asked for again in the same run. The reply's
 ///   usage is that of the run's last request, whose input is what the next call carries
 ///   forward; the input and output of the requests that made the rejected attempts are not
@@ -156,7 +157,7 @@ impl ClaudeCliModel {
             Some(file.into_temp_path())
         };
 
-        let mut command = Command::new(&self.program);
+        let mut command = Command::new(super::cli_program(&self.program)?);
         command.args([
             "-p",
             "--input-format",
@@ -209,11 +210,21 @@ impl ClaudeCliModel {
             // Dropping a stream mid-reply ends the process with it.
             .kill_on_drop(true);
 
+        // Run in an empty directory of our own, not the host's: Claude Code tells the model its
+        // working directory and whether it is a git repository, and a project there becomes a
+        // competing identity ("a coding assistant for <that project>") against the system prompt.
+        let cwd = tempfile::Builder::new()
+            .prefix("ailoy-claude-cwd-")
+            .tempdir()
+            .context("failed to create a working directory for the claude CLI")?;
+        command.current_dir(cwd.path());
+
         Ok(Invocation {
             command,
             prompt,
             tools: tools.to_vec(),
             _system_file: system_file,
+            _cwd: cwd,
         })
     }
 }
@@ -451,6 +462,9 @@ struct Invocation {
     /// The file holding the system prompt, removed when dropped; kept for as long as the
     /// process runs.
     _system_file: Option<tempfile::TempPath>,
+    /// The CLI's empty working directory, removed when dropped; kept for as long as the process
+    /// runs so the model never sees the host's own directory.
+    _cwd: tempfile::TempDir,
 }
 
 impl Invocation {
@@ -905,6 +919,68 @@ mod tests {
         model
             .infer(&messages, tools, &LangModelOptions::default())
             .await
+    }
+
+    /// The CLI runs in a fresh empty directory of ours, never the host process's own working
+    /// directory — so a project sitting there can't bleed into the model's environment context.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_cli_runs_in_its_own_empty_directory_not_the_host_s() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("claude");
+        let pwd_file = dir.path().join("pwd");
+        // Record where it was started, then drain stdin as the real CLI does.
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\npwd > '{}'\nexec cat > /dev/null\n",
+                pwd_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let model = ClaudeCliModel::new().with_program(program.to_string_lossy());
+        let messages = [Message::new(Role::User).with_contents([Part::text("Weather?")])];
+        // No reply is emitted, so infer errors — all we assert is where the CLI ran, and that
+        // the directory is gone once the call returns.
+        let _ = model
+            .infer(&messages, &[], &LangModelOptions::default())
+            .await;
+
+        let ran_in = std::fs::read_to_string(&pwd_file).expect("the CLI should have started");
+        let ran_in = ran_in.trim();
+        assert!(ran_in.contains("ailoy-claude-cwd-"), "ran in {ran_in}");
+        assert_ne!(
+            std::path::Path::new(ran_in),
+            std::env::current_dir().unwrap(),
+            "ran in the host's own working directory"
+        );
+        assert!(
+            !std::path::Path::new(ran_in).exists(),
+            "{ran_in} was left behind"
+        );
+    }
+
+    /// A program path is made absolute from the host's working directory, which the CLI does
+    /// not run in; a bare name is left to the PATH.
+    #[test]
+    fn a_program_path_is_resolved_from_the_host_s_directory() {
+        let messages = [Message::new(Role::User).with_contents([Part::text("Weather?")])];
+        let program = |model: ClaudeCliModel| {
+            let invocation = model
+                .invocation(&messages, &[], &LangModelOptions::default())
+                .unwrap();
+            invocation.command.as_std().get_program().to_owned()
+        };
+        let path = std::path::Path::new("bin").join("claude");
+        assert_eq!(
+            program(ClaudeCliModel::new().with_program(path.to_string_lossy())),
+            std::env::current_dir().unwrap().join(&path)
+        );
+        assert_eq!(program(ClaudeCliModel::new()), "claude");
     }
 
     fn event(event: serde_json::Value) -> serde_json::Value {
