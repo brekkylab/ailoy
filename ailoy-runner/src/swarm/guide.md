@@ -7,8 +7,6 @@ follow the newest message tagged "guide" if there is a later one.
 
 {members}
 
-A member marked "reviewer" reviews the work of the others.
-
 ## What you share
 
 The messenger holds everything said. No member sees another member's conversation, so
@@ -25,7 +23,8 @@ removed: to correct one, post another.
   when every member has to know now.
 - Keep a message short and plain. Refer to a message by its index, as "#17".
 - Tag what you found, or an approach that failed and why, as "note", so that nobody
-  walks the same dead end twice.
+  walks the same dead end twice. Tag the overall result, once the work is done, as
+  "result".
 - Before you post, and before you act on what you remember, read what was posted since
   with messenger_read, then decide again.
 

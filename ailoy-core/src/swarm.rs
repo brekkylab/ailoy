@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 /// What making a swarm takes: `POST /swarms/`'s body.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 pub struct SwarmCreateArgs {
-    /// Its members, which stay as given. At least one is a reviewer.
+    /// Its members, which stay as given: at least one.
     pub members: Vec<MemberSpec>,
 
     /// The first message of its messenger, in place of the default guide.
@@ -24,25 +24,15 @@ pub struct MemberSpec {
 
     /// The agent it runs as, by the name it is kept under.
     pub agent: String,
-
-    /// Whether it reviews the work of the others, and takes no task.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub reviewer: bool,
 }
 
 impl MemberSpec {
-    /// The member `name`, running as the agent `agent`, no reviewer.
+    /// The member `name`, running as the agent `agent`.
     pub fn new(name: impl Into<String>, agent: impl Into<String>) -> Self {
         MemberSpec {
             name: name.into(),
             agent: agent.into(),
-            reviewer: false,
         }
-    }
-
-    pub fn reviewer(mut self) -> Self {
-        self.reviewer = true;
-        self
     }
 }
 
@@ -66,9 +56,6 @@ pub struct MemberInfo {
 
     /// The id of its session, of its agent.
     pub session: String,
-
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub reviewer: bool,
 
     pub state: SwarmState,
 }
