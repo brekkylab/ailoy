@@ -3,6 +3,9 @@
 
 mod messenger;
 
+#[cfg(test)]
+pub(crate) use messenger::tests;
+
 pub use ailoy_core::swarm::*;
 pub use messenger::{ALL, APP, Author, Messenger, is_name_char};
 
