@@ -13,7 +13,8 @@ use std::{
 
 use ailoy_core::{
     agent::{
-        AgentListOutputItem, AgentPutArgs, AgentState, Refusal, SandboxSpec, SessionListOutputItem,
+        AgentListOutputItem, AgentPutArgs, AgentState, Refusal, SandboxSpec, SessionEvent,
+        SessionListOutputItem,
     },
     message::{Message, MessageDeltaOutput, Role as MessageRole},
     model::{ModelKeyProvider, ModelListOutputItem, ThinkingEffort},
@@ -27,6 +28,7 @@ use tracing::{Instrument as _, Span, field::Empty};
 
 use crate::{
     agent::{AgentProvider, AgentRuntime, AgentStore, MemoryStore, SessionRecord},
+    events::Events,
     membership::{Caller, Membership, MemoryMembership, ProjectRecord},
     serve::{AppAuthenticator, Jwt},
     swarm::{
@@ -405,6 +407,8 @@ pub struct Project {
     sandboxes: Arc<Mutex<HashMap<String, virtx::Sandbox>>>,
     /// Its swarms, by id, kept while this process runs.
     swarms: Arc<Mutex<HashMap<String, Arc<Swarm>>>>,
+    /// What happens in its sessions, told to those subscribed to each.
+    events: Arc<Events>,
 }
 
 /// Where a turn's deltas are sent.
@@ -482,6 +486,16 @@ enum Stopped {
     Failed(String),
 }
 
+impl Stopped {
+    /// What a stream says of it: `cancelled` or `turn_failed`.
+    fn code(&self) -> &'static str {
+        match self {
+            Stopped::Cancelled => "cancelled",
+            Stopped::Failed(_) => "turn_failed",
+        }
+    }
+}
+
 /// What a turn that was cancelled ends its stream on.
 #[derive(Debug, thiserror::Error)]
 #[error("the turn was cancelled")]
@@ -506,6 +520,7 @@ impl Project {
             turns: Default::default(),
             sandboxes: Default::default(),
             swarms: Default::default(),
+            events: Default::default(),
         }
     }
 
@@ -761,7 +776,20 @@ impl Project {
         if let Some(session) = removed.map_err(Error::Store)? {
             self.remove_sandbox(&session).await;
         }
+        self.events.close(id);
         Ok(())
+    }
+
+    /// What happens in the session `id` of the agent `agent` from now, whoever begins its
+    /// turns: each turn's start, what it produces, and its end. Nothing before is sent again,
+    /// and the stream ends as the session is removed.
+    pub async fn subscribe(
+        &self,
+        agent: &str,
+        id: &str,
+    ) -> Result<impl Stream<Item = SessionEvent> + Send + use<>, Error> {
+        self.get_session(agent, id).await?;
+        Ok(self.events.subscribe(id))
     }
 
     /// The app's user `token` names, by the project's sign-in.
@@ -1022,6 +1050,7 @@ impl Project {
         tokio::spawn(
             async move {
                 let mut stopped = None;
+                project.events.publish(&id, SessionEvent::TurnStarted);
                 {
                     let mut turn = match query {
                         Some(query) => runtime.run_stream(query),
@@ -1054,7 +1083,8 @@ impl Project {
                                 // A reader gone leaves the turn to finish.
                                 listeners.iter().for_each(|deltas| {
                                     let _ = deltas.unbounded_send(Ok(delta.clone()));
-                                })
+                                });
+                                (project.events).publish(&id, SessionEvent::Output(delta))
                             }
                             Some(Err(e)) => stopped = Some(Stopped::Failed(format!("{e:#}"))),
                             None => break,
@@ -1069,6 +1099,16 @@ impl Project {
                 let _ = keeps.unbounded_send(Keep::State(runtime.state.clone()));
                 drop((keeps, runtime));
                 let _ = keeper.await;
+                project.events.publish(
+                    &id,
+                    match &stopped {
+                        None => SessionEvent::TurnEnded,
+                        Some(stopped) => SessionEvent::TurnFailed {
+                            code: stopped.code().to_owned(),
+                            message: stopped.to_string(),
+                        },
+                    },
+                );
                 if let Some(stopped) = &stopped {
                     let span = Span::current();
                     span.record("otel.status_code", "ERROR");
