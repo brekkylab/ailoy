@@ -34,8 +34,8 @@ use crate::{
     serve::{AppAuthenticator, Jwt},
     swarm::{
         Author, Member, MemberInfo, MessageTag, MessengerPostArgs, MessengerReadArgs,
-        MessengerReadOutput, Notice, Swarm, SwarmCreateArgs, SwarmHandle as _, SwarmInfo,
-        SwarmMember, SwarmMessage, SwarmState, check_members,
+        MessengerReadOutput, Notice, Swarm, SwarmCreateArgs, SwarmEvent, SwarmHandle as _,
+        SwarmInfo, SwarmMember, SwarmMessage, SwarmState, check_members,
     },
     tool::{MCPServer, MCPTransport},
     webhook::Webhooks,
@@ -1603,6 +1603,27 @@ impl Project {
                 false => SwarmState::Idle,
             },
         })
+    }
+
+    /// What happens in the sessions of the members of the swarm `id` from now, each with the
+    /// member it is of, until the swarm is removed.
+    pub fn subscribe_swarm(
+        &self,
+        id: &str,
+    ) -> Result<impl Stream<Item = SwarmEvent> + Send + use<>, Error> {
+        let swarm = self.swarm(id)?;
+        let members = swarm.members.iter().map(|member| {
+            let member = member.name.clone();
+            (self
+                .events
+                .subscribe(&swarm.member(&member).expect("a member").session))
+            .map(move |event| SwarmEvent::Member {
+                member: member.clone(),
+                event,
+            })
+            .boxed()
+        });
+        Ok(futures::stream::select_all(members))
     }
 
     /// Cancel the turn of every member of the swarm `id`, and empty their queues: no member

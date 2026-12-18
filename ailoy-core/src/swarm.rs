@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::agent::SessionEvent;
+
 /// What making a swarm takes: `POST /swarms/`'s body.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 pub struct SwarmCreateArgs {
@@ -179,4 +181,83 @@ pub struct MessengerReadOutput {
 
     /// Whether messages asked for are left after the last of these.
     pub more: bool,
+}
+
+/// What happens in a swarm, as one subscribed to it is told: over a server, an event of the
+/// stream each, [`name`](Self::name)d as its member's session's is, with [`data`](Self::data).
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum SwarmEvent {
+    /// `event` happened in the session of the member `member`.
+    Member { member: String, event: SessionEvent },
+}
+
+impl SwarmEvent {
+    /// The name of its event in the stream: none for a turn's output.
+    pub fn name(&self) -> Option<&'static str> {
+        match self {
+            SwarmEvent::Member { event, .. } => event.name(),
+        }
+    }
+
+    /// The data of its event in the stream: its member's name, and with it a turn's output as
+    /// `output`, or why a turn stopped short as `error`.
+    pub fn data(&self) -> serde_json::Value {
+        match self {
+            SwarmEvent::Member { member, event } => match event {
+                SessionEvent::Output(_) => {
+                    serde_json::json!({"member": member, "output": event.data()})
+                }
+                _ => {
+                    let mut data = event.data();
+                    data["member"] = member.as_str().into();
+                    data
+                }
+            },
+        }
+    }
+
+    /// The event of the name `name` with `data`: none for what it has no event of.
+    pub fn of(name: Option<&str>, mut data: serde_json::Value) -> Option<SwarmEvent> {
+        let member = data.get("member")?.as_str()?.to_owned();
+        let inner = match data.get_mut("output") {
+            Some(output) => output.take(),
+            None => data,
+        };
+        let event = SessionEvent::of(name, inner)?;
+        Some(SwarmEvent::Member { member, event })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::message::{FinishReason, Message, MessageOutput, Part, Role};
+
+    /// Each event is read back, with its member, from the name and data it is sent as.
+    #[test]
+    fn test_a_swarm_s_event_is_read_back_from_what_it_is_sent_as() {
+        let output = MessageOutput {
+            message: Message::new(Role::Assistant).with_contents([Part::text("pong")]),
+            finish_reason: FinishReason::Stop {},
+            usage: None,
+        };
+        let failed = SessionEvent::TurnFailed {
+            code: "turn_failed".to_owned(),
+            message: "no words".to_owned(),
+        };
+        for event in [
+            SessionEvent::TurnStarted,
+            SessionEvent::Output(output.into()),
+            SessionEvent::TurnEnded,
+            failed,
+        ] {
+            let member = "coder-1".to_owned();
+            let sent = SwarmEvent::Member { member, event };
+            assert_eq!(sent.data()["member"], "coder-1");
+            let back = SwarmEvent::of(sent.name(), sent.data()).unwrap();
+            assert_eq!((back.name(), back.data()), (sent.name(), sent.data()));
+        }
+        assert!(SwarmEvent::of(Some("turn_ended"), serde_json::json!({})).is_none());
+    }
 }

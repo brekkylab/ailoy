@@ -19,8 +19,8 @@ use crate::{
         ProjectMemberSetArgs, Role,
     },
     swarm::{
-        MessengerPostArgs, MessengerReadArgs, MessengerReadOutput, SwarmCreateArgs, SwarmInfo,
-        SwarmMessage,
+        MessengerPostArgs, MessengerReadArgs, MessengerReadOutput, SwarmCreateArgs, SwarmEvent,
+        SwarmInfo, SwarmMessage,
     },
     tool::{MCPServerListOutputItem, MCPServerPutArgs, ToolDesc},
     webhook::{WebhookListOutputItem, WebhookPutArgs},
@@ -332,6 +332,17 @@ impl Client {
     pub async fn cancel_swarm(&self, id: impl AsRef<str>) -> Result<(), Error> {
         let path = format!("/swarms/{}/cancel", segment(id.as_ref()));
         self.inner.post_empty(&path, &()).await
+    }
+
+    /// What happens in the sessions of the members of the swarm `id` from now, each with the
+    /// member it is of. Nothing before is sent again, and the stream stays open until dropped
+    /// or the swarm is removed.
+    pub fn subscribe_swarm<'a>(
+        &'a self,
+        id: impl AsRef<str>,
+    ) -> impl Stream<Item = Result<SwarmEvent, Error>> + Send + 'a {
+        let path = format!("/swarms/{}/events", segment(id.as_ref()));
+        super::swarm_events(&self.inner, path)
     }
 
     /// Write a message to the messenger of the swarm `id`, as the app: a member its text

@@ -15,6 +15,7 @@ use sse_stream::SseStream;
 use crate::{
     agent::SessionEvent,
     message::{Message, MessageDeltaOutput},
+    swarm::SwarmEvent,
 };
 
 /// Run one turn of the session at `path` on `query`, through `inner`, and stream what it
@@ -80,6 +81,19 @@ fn events<'a>(
             yield (event.event, data);
         }
     }
+}
+
+/// [`events`] of a swarm, those this client knows.
+fn swarm_events<'a>(
+    inner: &'a http_over_x::Client,
+    path: String,
+) -> impl Stream<Item = Result<SwarmEvent, Error>> + Send + 'a {
+    events(inner, path).filter_map(|event| async move {
+        match event {
+            Ok((name, data)) => SwarmEvent::of(name.as_deref(), data).map(Ok),
+            Err(e) => Some(Err(e)),
+        }
+    })
 }
 
 /// [`events`] of a session, those this client knows.
