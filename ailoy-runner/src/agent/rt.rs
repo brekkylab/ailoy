@@ -1297,6 +1297,32 @@ mod tests {
         );
     }
 
+    /// A turn begins with the queue's messages, then its query, and one that fails before the
+    /// model's first message puts the queue's back.
+    #[tokio::test]
+    async fn test_a_turn_begins_with_the_queue() {
+        let script = [Err(anyhow::anyhow!("down")), answer("up"), answer("again")];
+        let (_, spec) = scripted("test-agent-queue", script);
+        let mut agent = AgentRuntime::try_new(spec).await.unwrap();
+        agent.state.queue = vec![user("waited")];
+
+        assert!(agent.run(user("first")).next().await.unwrap().is_err());
+        assert_eq!(roles(agent.history()), [Role::System]);
+        assert_eq!(text_of(&agent.state.queue[0]), "waited");
+
+        let outputs: Vec<_> = agent.run_stream(user("second")).collect().await;
+        assert!(outputs.iter().all(Result::is_ok));
+        assert!(agent.state.queue.is_empty());
+        let texts: Vec<_> = agent.history()[1..].iter().map(text_of).collect();
+        assert_eq!(texts, ["waited", "second", "up"]);
+
+        agent.state.queue = vec![user("alone")];
+        let outputs: Vec<_> = agent.run_queue_stream().collect().await;
+        assert!(outputs.iter().all(Result::is_ok));
+        let texts: Vec<_> = agent.history()[4..].iter().map(text_of).collect();
+        assert_eq!(texts, ["alone", "again"]);
+    }
+
     #[tokio::test]
     async fn test_a_given_system_message_is_kept() {
         let name = "test-agent-system";

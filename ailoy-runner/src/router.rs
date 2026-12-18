@@ -1137,8 +1137,9 @@ pub(crate) mod tests {
         assert!(error.to_string().contains("no words today"), "{error}");
     }
 
+    /// A message sent while a turn runs waits for the next, which its request is streamed.
     #[tokio::test]
-    async fn test_a_session_runs_one_turn_at_a_time() {
+    async fn test_a_message_sent_while_a_turn_runs_is_the_next_turn() {
         let (client, id) = parrot_session("parrot/slow").await;
         let client = Arc::new(client);
         let first = tokio::spawn({
@@ -1151,11 +1152,50 @@ pub(crate) mod tests {
             }
         });
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        let outcomes: Vec<_> = client.run_stream("p", &id, &ping()).collect().await;
-        let error = outcomes[0].as_ref().err().unwrap();
-        assert_eq!(error.status(), Some(409));
-        assert_eq!(error.code(), Some("busy"));
+        let waiting = Message::new(Role::User).with_contents([Part::text("wait")]);
+        let deltas = client.run_stream("p", &id, &waiting);
+        let deltas = deltas.map(|delta| delta.map_err(anyhow::Error::from));
+        let messages: Vec<_> = into_messages(deltas).collect().await;
+        assert_eq!(messages.len(), 1, "{messages:?}");
         assert!(first.await.unwrap().iter().all(Result::is_ok));
+
+        let state = client.get_session("p", &id).await.unwrap();
+        let said: Vec<_> = (state.history.iter())
+            .map(|message| message.contents[0].as_text().unwrap())
+            .collect();
+        assert_eq!(said, ["ping", "pong", "wait", "pong"]);
+        assert!(state.queue.is_empty());
+    }
+
+    /// A message put in a session's queue starts a turn with no request, kept in its history.
+    #[tokio::test]
+    async fn test_a_queued_message_starts_a_turn_of_its_own() {
+        let project = parrots(AgentSpec::new("parrot/slow"), None);
+        let client = Client::embed(admin_router(one(project.clone())));
+        let args = SessionCreateArgs::new();
+        let id = client.create_session("p", &args).await.unwrap().id;
+        let refused = project.enqueue("p", "none", ping()).await;
+        assert!(matches!(
+            refused,
+            Err(Error::Refused(Refusal::NoSession(_)))
+        ));
+
+        // The second waits for the turn the first starts, and is the turn after it.
+        project.enqueue("p", &id, ping()).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        project.enqueue("p", &id, ping()).await.unwrap();
+        let mut state = client.get_session("p", &id).await.unwrap();
+        for _ in 0..100 {
+            if state.history.len() == 4 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            state = client.get_session("p", &id).await.unwrap();
+        }
+        let roles: Vec<_> = state.history.iter().map(|m| m.role.clone()).collect();
+        let (user, assistant) = (Role::User, Role::Assistant);
+        assert_eq!(roles, [user.clone(), assistant.clone(), user, assistant]);
+        assert!(state.queue.is_empty());
     }
 
     #[tokio::test]
