@@ -33,6 +33,8 @@ pub struct ToolContext {
     pub session: String,
     /// The swarm the session is a member of, and as whom.
     pub swarm: Option<SwarmMember>,
+    /// What the session remembers of the files its tools read or wrote.
+    pub files: crate::console::FileMemory,
 }
 
 impl ToolContext {
@@ -41,6 +43,7 @@ impl ToolContext {
         ToolContext {
             session: session.into(),
             swarm: None,
+            files: Default::default(),
         }
     }
 

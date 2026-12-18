@@ -249,6 +249,7 @@ impl AgentRuntime {
 
     /// Add `message`, the model's or a tool's, to the history.
     fn push(&mut self, message: Message) {
+        self.state.files = self.cx.files.seen();
         self.state.history.push(message);
         (self.on_message)(&self.state);
     }
@@ -506,6 +507,7 @@ impl AgentRuntime {
             added += 1;
         }
         truncate_history(&mut self.state, &self.spec.truncation);
+        self.cx.files.set(self.state.files.clone());
         Begun { added, queued }
     }
 
@@ -720,7 +722,9 @@ async fn call_tool(
                         "tool '{name}' failed: it needs a sandbox, and the agent has none"
                     ));
                 };
-                tool.call(args, call_id, sandbox).fold(None, last).await
+                // A file tool changes a file only as the session remembers it.
+                let called = tool.call(args, call_id.clone(), sandbox).fold(None, last);
+                crate::console::seeing(cx.files.clone(), call_id, called).await
             }
         };
         output.ok_or_else(|| format!("tool '{name}' produced no output"))

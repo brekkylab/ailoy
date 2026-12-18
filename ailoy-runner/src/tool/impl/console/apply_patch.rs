@@ -200,7 +200,9 @@ async fn write_creating_dirs(sandbox: &Sandbox, path: &str, bytes: Vec<u8>) -> a
     Ok(())
 }
 
+/// Remove the file at `path`, as the session last read or wrote it.
 async fn remove(sandbox: &Sandbox, path: &str) -> anyhow::Result<()> {
+    crate::console::check_seen(sandbox, path).await?;
     let result = crate::console::exec(sandbox, ["rm", "-f", path], None).await?;
     if result.code != 0 {
         anyhow::bail!("rm {path}: {}", result.stderr.trim());

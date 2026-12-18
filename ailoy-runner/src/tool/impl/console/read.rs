@@ -27,7 +27,7 @@ pub(super) async fn load_text(
     sandbox: &Sandbox,
     path: &str,
 ) -> Result<String, (String, &'static str)> {
-    let bytes = match crate::console::read(sandbox, path).await {
+    let bytes = match crate::console::read_noting(sandbox, path).await {
         Ok(bytes) => bytes,
         Err(e) => return Err((format!("read {path}: {e}"), "io")),
     };
