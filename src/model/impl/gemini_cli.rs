@@ -1,9 +1,12 @@
 //! A language model backed by the Gemini CLI in headless mode.
 //!
 //! Each call starts one `gemini` process, with no extensions (`-e none`), in
-//! a project directory of its own: an empty temporary directory under a
-//! directory private to the user ([`PROJECT_DIR`] under the user's cache
-//! directory, see [`project_dir`]), holding only `.gemini/settings.json`.
+//! the model's project directory: an empty directory under a directory private
+//! to the user ([`PROJECT_DIR`] under the user's cache directory, see
+//! [`project_dir`]), holding only `.gemini/settings.json`. The directory is
+//! made once and kept across the model's calls: the CLI tells the model its
+//! working directory, so a fresh directory per call would change the prompt's
+//! prefix every time and defeat the prompt cache.
 //! These project settings take precedence over the user's (see
 //! [`GeminiCliModel::settings`]): they keep the CLI's own tools and context
 //! files out, declare the tools through a discovery command that prints the
@@ -29,6 +32,7 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{Arc, Mutex},
 };
 
 use anyhow::Context as _;
@@ -130,6 +134,11 @@ const IMAGE_PROMPT: &str = "Reply to the message above.";
 pub struct GeminiCliModel {
     program: String,
     model: Option<String>,
+    /// The CLI's project directory, kept across this model's calls. The CLI tells the model its
+    /// working directory, so a fresh directory per call would change the prompt's prefix every
+    /// time and defeat the prompt cache; one stable directory keeps the prefix cacheable. Shared
+    /// (not cloned) so the clone each call makes points at the same directory.
+    project: Arc<Mutex<Option<tempfile::TempDir>>>,
 }
 
 impl Default for GeminiCliModel {
@@ -143,7 +152,17 @@ impl GeminiCliModel {
         Self {
             program: "gemini".to_owned(),
             model: None,
+            project: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// The path of this model's project directory, made on first use and kept afterwards.
+    fn project_path(&self) -> anyhow::Result<PathBuf> {
+        let mut project = self.project.lock().expect("project lock poisoned");
+        if project.is_none() {
+            *project = Some(project_dir()?);
+        }
+        Ok(project.as_ref().expect("just set").path().to_path_buf())
     }
 
     /// Model name for `--model` (e.g. `"gemini-3.5-flash"`); unset keeps the CLI default.
@@ -171,7 +190,9 @@ impl GeminiCliModel {
     ) -> anyhow::Result<Command> {
         let gemini_home = super::codex_cli::env_dir(gemini_home)?;
         let settings_dir = project.join(".gemini");
-        std::fs::create_dir(&settings_dir)?;
+        // `create_dir_all`, not `create_dir`: the project directory is kept across calls, so on
+        // every call after the first it is already there.
+        std::fs::create_dir_all(&settings_dir)?;
         let settings = self.settings(options, gemini_home.as_deref())?;
         std::fs::write(
             settings_dir.join("settings.json"),
@@ -435,13 +456,13 @@ impl InferLangModel for GeminiCliModel {
         let options = options.clone();
 
         Box::pin(async_stream::try_stream! {
-            let project = project_dir()?;
+            let project = this.project_path()?;
             let workdir = tempfile::tempdir()?;
             let mut child = this
                 .command(
                     &plan,
                     &options,
-                    project.path(),
+                    &project,
                     workdir.path(),
                     std::env::var_os("GEMINI_CLI_HOME"),
                 )?
@@ -1140,5 +1161,18 @@ mod tests {
             lines[3]["content"],
             serde_json::json!([{"text": "and this?"}, inline])
         );
+    }
+
+    #[test]
+    fn project_dir_is_stable_across_calls() {
+        let model = GeminiCliModel::new();
+        let first = model.project_path().unwrap();
+        let again = model.project_path().unwrap();
+        // The directory is made once and reused, so its path — which the CLI tells the model —
+        // stays the same and the prompt prefix remains cacheable.
+        assert_eq!(first, again);
+        assert!(first.join(".gemini").exists() || first.exists());
+        // A clone shares the directory (the model is cloned on every call).
+        assert_eq!(model.clone().project_path().unwrap(), first);
     }
 }
