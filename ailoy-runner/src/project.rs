@@ -30,9 +30,9 @@ use crate::{
     membership::{Caller, Membership, MemoryMembership, ProjectRecord},
     serve::{AppAuthenticator, Jwt},
     swarm::{
-        Author, Member, MemberInfo, MessengerPostArgs, MessengerReadArgs, MessengerReadOutput,
-        Notice, Swarm, SwarmCreateArgs, SwarmHandle as _, SwarmInfo, SwarmMember, SwarmMessage,
-        SwarmState, check_members,
+        Author, Member, MemberInfo, MessageTag, MessengerPostArgs, MessengerReadArgs,
+        MessengerReadOutput, Notice, Swarm, SwarmCreateArgs, SwarmHandle as _, SwarmInfo,
+        SwarmMember, SwarmMessage, SwarmState, check_members,
     },
     tool::{MCPServer, MCPTransport},
 };
@@ -401,6 +401,8 @@ struct Running {
     cancel: Arc<Notify>,
     /// Dropped with this, as the session has no turn running: what a cancel waits on.
     ended: watch::Sender<()>,
+    /// How many turns of a swarm's member failed since one ended.
+    failures: u32,
 }
 
 impl Default for Running {
@@ -409,6 +411,7 @@ impl Default for Running {
             waiting: Vec::new(),
             cancel: Default::default(),
             ended: watch::channel(()).0,
+            failures: 0,
         }
     }
 }
@@ -815,7 +818,7 @@ impl Project {
         self.enqueue_message(agent, id, &message).await?;
         if !turns.contains_key(id) {
             turns.insert(id.to_owned(), Running::default());
-            tokio::spawn(self.next_turn(agent.to_owned(), id.to_owned()));
+            tokio::spawn(self.next_turn(agent.to_owned(), id.to_owned(), false));
         }
         Ok(())
     }
@@ -973,16 +976,20 @@ impl Project {
                 let _ = keeps.unbounded_send(runtime.state.clone());
                 drop((keeps, runtime));
                 let _ = keeper.await;
+                if let Some(stopped) = &stopped {
+                    let span = Span::current();
+                    span.record("otel.status_code", "ERROR");
+                    span.record("otel.status_description", stopped.to_string());
+                }
                 match stopped {
-                    Some(stopped) => {
-                        let span = Span::current();
-                        span.record("otel.status_code", "ERROR");
-                        span.record("otel.status_description", stopped.to_string());
-                        project.stop_turns(&id, listeners, &stopped).await;
+                    Some(Stopped::Failed(why)) => {
+                        project.failed_turn(agent, id, listeners, why).await
                     }
+                    Some(stopped) => project.stop_turns(&id, listeners, &stopped).await,
                     None => {
                         drop(listeners);
-                        project.next_turn(agent, id).await;
+                        project.ended_turn(&id).await;
+                        project.next_turn(agent, id, false).await;
                     }
                 }
             }
@@ -992,8 +999,9 @@ impl Project {
 
     /// Begin the next turn of the session `id` of the agent `agent`, which has one running, on
     /// its queue, streamed to those waiting for it; with an empty queue, the session has no
-    /// turn running. A turn that cannot begin leaves the queue as it is.
-    fn next_turn(&self, agent: String, id: String) -> BoxFuture<'static, ()> {
+    /// turn running. A turn that cannot begin leaves the queue as it is. If `again`, the turn
+    /// begins on an empty queue too, going on from the history.
+    fn next_turn(&self, agent: String, id: String, again: bool) -> BoxFuture<'static, ()> {
         let project = self.clone();
         async move {
             let (session, waiting, cancel) = {
@@ -1004,7 +1012,7 @@ impl Project {
                     None
                 });
                 match (session, turns.get_mut(&id)) {
-                    (Some(session), Some(running)) if !session.state.queue.is_empty() => {
+                    (Some(session), Some(running)) if again || !session.state.queue.is_empty() => {
                         let waiting = std::mem::take(&mut running.waiting);
                         (session, waiting, running.cancel.clone())
                     }
@@ -1020,9 +1028,96 @@ impl Project {
                 Ok(turn) => project.spawn_turn(&agent, turn, None, listeners, cancel),
                 Err(e) => {
                     log::warn!("beginning a turn of the session '{id}': {e}");
-                    let stopped = Stopped::Failed(e.to_string());
-                    project.stop_turns(&id, listeners, &stopped).await;
+                    let failed = project.failed_turn(agent, id, listeners, e.to_string());
+                    failed.await;
                 }
+            }
+        }
+        .boxed()
+    }
+
+    /// A turn of the session `id` ended: its member of a swarm, if it is one's, has no failure
+    /// to show.
+    async fn ended_turn(&self, id: &str) {
+        if let Some(running) = self.turns.lock().await.get_mut(id) {
+            running.failures = 0;
+        }
+        if let Some(swarm) = self.swarm_of(id)
+            && let Some(member) = swarm.member_of(id)
+        {
+            swarm.set_error(&member.name, None);
+        }
+    }
+
+    /// A turn of the session `id` of the agent `agent` failed, for `why`. A swarm's member
+    /// begins it again: once whatever its queue holds, and once more on a queue that holds
+    /// something by then. After that it says so on the messenger, its queue is emptied, and
+    /// it runs no turn until it is told of something new. Any other session has
+    /// no turn running, as [`stop_turns`](Self::stop_turns) leaves it.
+    fn failed_turn(
+        &self,
+        agent: String,
+        id: String,
+        listeners: Vec<Deltas>,
+        why: String,
+    ) -> BoxFuture<'static, ()> {
+        let project = self.clone();
+        async move {
+            let stopped = Stopped::Failed(why.clone());
+            let swarm = project.swarm_of(&id);
+            let member = swarm
+                .as_ref()
+                .and_then(|swarm| swarm.member_of(&id).cloned());
+            let (Some(swarm), Some(member)) = (swarm, member) else {
+                return project.stop_turns(&id, listeners, &stopped).await;
+            };
+            let queued = project.store().get_session(&agent, &id).await;
+            let queued = queued.is_ok_and(|session| {
+                session.is_some_and(|session| !session.state.queue.is_empty())
+            });
+            let again = match project.turns.lock().await.get_mut(&id) {
+                Some(running) if running.failures == 0 || (running.failures == 1 && queued) => {
+                    running.failures += 1;
+                    true
+                }
+                _ => false,
+            };
+            if again {
+                log::warn!(
+                    "a turn of the member '{}' failed, begun again: {why}",
+                    member.name
+                );
+                drop(listeners);
+                return project.next_turn(agent, id, true).await;
+            }
+
+            log::warn!("the turns of the member '{}' failed: {why}", member.name);
+            // Said as the member's, naming nobody: no member is woken to fail in turn.
+            let short: String = why.chars().take(200).collect();
+            let said = format!(
+                "[runner] {} stopped: its turns failed: {short}",
+                member.name
+            );
+            let author = Author::Member(&member.name);
+            let _ = swarm
+                .messenger()
+                .post(author, vec![MessageTag::Note], &said);
+            swarm.flush().await;
+            let emptied = project.store().dequeue_messages(&agent, &id, usize::MAX);
+            if let Err(e) = emptied.await {
+                log::warn!("emptying the queue of the session '{id}': {e:#}");
+            }
+            swarm.set_error(&member.name, Some(why));
+            project.stop_turns(&id, listeners, &stopped).await;
+            // Told of something since its queue was emptied.
+            let mut turns = project.turns.lock().await;
+            let session = project.store().get_session(&agent, &id).await;
+            let told = session.is_ok_and(|session| {
+                session.is_some_and(|session| !session.state.queue.is_empty())
+            });
+            if told && !turns.contains_key(&id) {
+                turns.insert(id.clone(), Running::default());
+                tokio::spawn(project.next_turn(agent, id, false));
             }
         }
         .boxed()
@@ -1175,6 +1270,7 @@ impl Project {
                 agent: member.agent.clone(),
                 session: member.session.clone(),
                 state,
+                error: swarm.error(&member.name),
             });
         }
         let running = (members.iter()).any(|member| member.state == SwarmState::Running);

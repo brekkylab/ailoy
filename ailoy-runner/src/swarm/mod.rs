@@ -4,9 +4,12 @@
 
 mod messenger;
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 pub use ailoy_core::swarm::{
@@ -77,6 +80,8 @@ pub struct Swarm {
     notices: mpsc::UnboundedSender<Notice>,
     /// While set, a message notifies nobody: the swarm is being cancelled.
     quiet: Arc<AtomicBool>,
+    /// Why the turns of each member that gave up on them failed, by its name.
+    errors: Mutex<HashMap<String, String>>,
 }
 
 impl Swarm {
@@ -114,6 +119,7 @@ impl Swarm {
             messenger,
             notices,
             quiet,
+            errors: Default::default(),
         };
         (swarm, handed)
     }
@@ -126,6 +132,21 @@ impl Swarm {
     /// The member `name`.
     pub fn member(&self, name: &str) -> Option<&Member> {
         self.members.iter().find(|member| member.name == name)
+    }
+
+    /// Why the turns of the member `name` failed, if it gave up on them and has ended none
+    /// since.
+    pub fn error(&self, name: &str) -> Option<String> {
+        self.errors.lock().unwrap().get(name).cloned()
+    }
+
+    /// The member `name` gave up on its turns for `why`, or, with none, ended one.
+    pub fn set_error(&self, name: &str, why: Option<String>) {
+        let mut errors = self.errors.lock().unwrap();
+        match why {
+            Some(why) => errors.insert(name.to_owned(), why),
+            None => errors.remove(name),
+        };
     }
 
     /// From now on a message notifies nobody, or, not `quiet`, the members it names again.

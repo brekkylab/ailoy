@@ -58,6 +58,10 @@ pub struct MemberInfo {
     pub session: String,
 
     pub state: SwarmState,
+
+    /// Why its turns failed, if it gave up on them and has ended none since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Whether anything goes on with no further input.
