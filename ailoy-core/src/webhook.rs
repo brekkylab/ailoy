@@ -14,6 +14,9 @@ pub const TURN_ENDED: &str = "session.turn_ended";
 /// What a session's turn that stopped short is told as.
 pub const TURN_FAILED: &str = "session.turn_failed";
 
+/// What a swarm that has no member running, nor a message waiting for one, is told as.
+pub const SWARM_IDLE: &str = "swarm.idle";
+
 /// What keeping a webhook takes: `PUT /webhooks/{name}`'s body.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct WebhookPutArgs {

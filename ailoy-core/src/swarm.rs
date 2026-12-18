@@ -189,7 +189,13 @@ pub struct MessengerReadOutput {
 #[non_exhaustive]
 pub enum SwarmEvent {
     /// `event` happened in the session of the member `member`.
-    Member { member: String, event: SessionEvent },
+    Member {
+        member: String,
+        event: Box<SessionEvent>,
+    },
+    /// No member has a turn running, nor a message waiting for one: nothing goes on until the
+    /// next input. The work may or may not be done.
+    Idle,
 }
 
 impl SwarmEvent {
@@ -197,6 +203,7 @@ impl SwarmEvent {
     pub fn name(&self) -> Option<&'static str> {
         match self {
             SwarmEvent::Member { event, .. } => event.name(),
+            SwarmEvent::Idle => Some("idle"),
         }
     }
 
@@ -204,7 +211,7 @@ impl SwarmEvent {
     /// `output`, or why a turn stopped short as `error`.
     pub fn data(&self) -> serde_json::Value {
         match self {
-            SwarmEvent::Member { member, event } => match event {
+            SwarmEvent::Member { member, event } => match &**event {
                 SessionEvent::Output(_) => {
                     serde_json::json!({"member": member, "output": event.data()})
                 }
@@ -214,17 +221,21 @@ impl SwarmEvent {
                     data
                 }
             },
+            SwarmEvent::Idle => serde_json::json!({}),
         }
     }
 
     /// The event of the name `name` with `data`: none for what it has no event of.
     pub fn of(name: Option<&str>, mut data: serde_json::Value) -> Option<SwarmEvent> {
+        if name == Some("idle") {
+            return Some(SwarmEvent::Idle);
+        }
         let member = data.get("member")?.as_str()?.to_owned();
         let inner = match data.get_mut("output") {
             Some(output) => output.take(),
             None => data,
         };
-        let event = SessionEvent::of(name, inner)?;
+        let event = Box::new(SessionEvent::of(name, inner)?);
         Some(SwarmEvent::Member { member, event })
     }
 }

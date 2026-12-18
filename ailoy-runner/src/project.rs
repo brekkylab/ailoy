@@ -20,7 +20,7 @@ use ailoy_core::{
     model::{ModelKeyProvider, ModelListOutputItem, ThinkingEffort},
     project::{AppAuth, ProjectListOutputItem, ProjectMemberListOutputItem, Role, is_project_name},
     tool::{MCPServerListOutputItem, MCPServerPutArgs, ToolDesc},
-    webhook::{TURN_ENDED, TURN_FAILED, WebhookListOutputItem, WebhookPutArgs},
+    webhook::{SWARM_IDLE, TURN_ENDED, TURN_FAILED, WebhookListOutputItem, WebhookPutArgs},
 };
 use futures::{FutureExt as _, Stream, StreamExt as _, future::BoxFuture};
 use sha2::{Digest as _, Sha256};
@@ -1107,6 +1107,9 @@ impl Project {
         *steer.lock().unwrap() = Some(steering);
 
         let (project, agent) = (self.clone(), agent.to_owned());
+        if let Some(swarm) = self.swarm_of(&id) {
+            swarm.set_active();
+        }
         tokio::spawn(
             async move {
                 let mut stopped = None;
@@ -1224,6 +1227,8 @@ impl Project {
                     }
                     _ => {
                         turns.remove(&id);
+                        drop(turns);
+                        project.settled(&id).await;
                         return;
                     }
                 }
@@ -1346,6 +1351,20 @@ impl Project {
                 }
             };
             let _ = deltas.unbounded_send(Err(why));
+        }
+        self.settled(id).await;
+    }
+
+    /// The session `id` has no turn running any more: the swarm it is a member's, if no member
+    /// has one, nor a message waiting for one, is idle, which its webhooks and those
+    /// subscribed to it are told once for each time it ran.
+    async fn settled(&self, id: &str) {
+        let Some(swarm) = self.swarm_of(id) else {
+            return;
+        };
+        let idle = (self.swarm_info(&swarm).await).is_ok_and(|info| info.state == SwarmState::Idle);
+        if idle && swarm.idled() {
+            (self.webhooks).send(SWARM_IDLE, serde_json::json!({"swarm": swarm.id}));
         }
     }
 
@@ -1619,11 +1638,12 @@ impl Project {
                 .subscribe(&swarm.member(&member).expect("a member").session))
             .map(move |event| SwarmEvent::Member {
                 member: member.clone(),
-                event,
+                event: Box::new(event),
             })
             .boxed()
         });
-        Ok(futures::stream::select_all(members))
+        let idles = swarm.idles().map(|()| SwarmEvent::Idle).boxed();
+        Ok(futures::stream::select_all(members.chain([idles])))
     }
 
     /// Cancel the turn of every member of the swarm `id`, and empty their queues: no member
