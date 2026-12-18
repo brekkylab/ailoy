@@ -464,7 +464,10 @@ impl AgentStore for FileStore {
 
 #[cfg(test)]
 mod tests {
-    use ailoy_core::agent::{AgentSpec, AgentState};
+    use ailoy_core::{
+        agent::{AgentSpec, AgentState},
+        message::{Part, Role},
+    };
 
     use super::*;
 
@@ -545,5 +548,33 @@ mod tests {
         assert!(store.remove_session("a", &id).await.unwrap().is_some());
         assert!(!store.update_session("a", &session).await.unwrap());
         assert!(store.find_session(&id).await.unwrap().is_none());
+    }
+
+    /// A session's queue is added to and dropped from on its own: keeping the session leaves it.
+    #[tokio::test]
+    async fn test_a_session_s_queue_is_kept_apart_from_its_state() {
+        let (_dir, store) = store();
+        let args = AgentPutArgs::new(AgentSpec::new("openai"));
+        store.put_agent("a", &args).await.unwrap();
+        let session = SessionRecord::new(AgentState::new(), None);
+        let id = session.state.id.clone();
+        let said = |text: &str| Message::new(Role::User).with_contents([Part::text(text)]);
+        assert!(!store.enqueue_message("a", &id, &said("x")).await.unwrap());
+        assert!(!store.dequeue_messages("a", &id, 1).await.unwrap());
+
+        store.create_session("a", &session).await.unwrap();
+        for text in ["one", "two", "three"] {
+            assert!(store.enqueue_message("a", &id, &said(text)).await.unwrap());
+        }
+        assert!(store.update_session("a", &session).await.unwrap());
+        assert!(store.dequeue_messages("a", &id, 2).await.unwrap());
+        let kept = store.get_session("a", &id).await.unwrap().unwrap();
+        let queued: Vec<_> = (kept.state.queue.iter())
+            .map(|message| message.contents[0].as_text())
+            .collect();
+        assert_eq!(queued, [Some("three")]);
+        assert!(store.dequeue_messages("a", &id, 5).await.unwrap());
+        let kept = store.get_session("a", &id).await.unwrap().unwrap();
+        assert!(kept.state.queue.is_empty());
     }
 }
