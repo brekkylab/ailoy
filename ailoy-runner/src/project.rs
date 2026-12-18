@@ -32,6 +32,11 @@ use crate::{
     events::Events,
     membership::{Caller, Membership, MemoryMembership, ProjectRecord},
     serve::{AppAuthenticator, Jwt},
+    swarm::{
+        Author, Member, MemberInfo, MessengerPostArgs, MessengerReadArgs, MessengerReadOutput,
+        Notice, Swarm, SwarmCreateArgs, SwarmHandle as _, SwarmInfo, SwarmMember, SwarmMessage,
+        SwarmState, check_members,
+    },
     tool::{MCPServer, MCPTransport},
     webhook::Webhooks,
 };
@@ -379,6 +384,8 @@ pub struct Project {
     turns: Arc<tokio::sync::Mutex<HashMap<String, Running>>>,
     /// The sandboxes of the sessions reached since this process began, by session id.
     sandboxes: Arc<Mutex<HashMap<String, virtx::Sandbox>>>,
+    /// Its swarms, by id, kept while this process runs.
+    swarms: Arc<Mutex<HashMap<String, Arc<Swarm>>>>,
     /// What happens in its sessions, told to those subscribed to each.
     events: Arc<Events>,
     /// Where it is told of what happens with no one connected.
@@ -490,6 +497,7 @@ impl Project {
             app_authenticator: Default::default(),
             turns: Default::default(),
             sandboxes: Default::default(),
+            swarms: Default::default(),
             events: Default::default(),
             webhooks: Arc::new(Webhooks::new(name)),
         }
@@ -845,7 +853,8 @@ impl Project {
     /// stream is read to its end: the history is kept as each message is added to it, and once
     /// more as the turn ends. A turn that fails partway ends the stream on its error, once the
     /// session is free for the next. While the session has a turn running, `query` waits in its
-    /// queue, and what is streamed is the turn that takes it.
+    /// queue, and what is streamed is the turn that takes it. Refused for the session of a
+    /// swarm's member.
     pub async fn run_stream(
         &self,
         agent: &str,
@@ -879,6 +888,9 @@ impl Project {
         model_key: Option<&str>,
         interrupt: bool,
     ) -> Result<impl Stream<Item = anyhow::Result<MessageDeltaOutput>> + use<>, Error> {
+        if self.swarm_of(id).is_some() {
+            return Err(Refusal::SwarmMember(id.to_owned()).into());
+        }
         if interrupt {
             self.cancel(agent, id).await?;
         }
@@ -1232,8 +1244,187 @@ impl Project {
         };
         let sandbox = self.reach_sandbox(session).await?;
         let state = session.state.clone();
-        let made = AgentRuntime::try_in(&self.provider, args.spec, state, sandbox, model_key).await;
-        made.map_err(|e| Error::Unusable(format!("{e:#}")))
+        let member = self.swarm_of(&state.id).and_then(|swarm| {
+            let member = swarm.member_of(&state.id)?;
+            Some(SwarmMember {
+                name: member.name.clone(),
+                reviewer: member.reviewer,
+                swarm: swarm.clone(),
+            })
+        });
+        let made =
+            AgentRuntime::try_in(&self.provider, args.spec, state, sandbox, model_key, member);
+        made.await.map_err(|e| Error::Unusable(format!("{e:#}")))
+    }
+
+    /// The swarm the session `session` is a member's.
+    fn swarm_of(&self, session: &str) -> Option<Arc<Swarm>> {
+        let swarms = self.swarms.lock().unwrap();
+        let mut swarms = swarms.values();
+        swarms
+            .find(|swarm| swarm.member_of(session).is_some())
+            .cloned()
+    }
+
+    /// The swarm `id`.
+    fn swarm(&self, id: &str) -> Result<Arc<Swarm>, Error> {
+        let swarm = self.swarms.lock().unwrap().get(id).cloned();
+        Ok(swarm.ok_or_else(|| Refusal::NoSwarm(id.to_owned()))?)
+    }
+
+    /// Make a swarm of the members `args` names, each with a session of its agent, and a
+    /// messenger that starts with the guide. Refused for members that make no swarm, and for
+    /// an agent whose model is called with the client's key, which a turn the server starts
+    /// has none of.
+    pub async fn create_swarm(&self, args: &SwarmCreateArgs) -> Result<SwarmInfo, Error> {
+        check_members(&args.members).map_err(Error::InvalidArgs)?;
+        for member in &args.members {
+            let agent = self.get_agent(&member.agent).await?;
+            if agent.model_key_provider == ModelKeyProvider::Client {
+                let why = "is called with the client's key, which a swarm's member has none of";
+                return Err(Error::InvalidArgs(format!(
+                    "the model of the agent '{}' {why}",
+                    member.agent
+                )));
+            }
+        }
+
+        let mut members: Vec<Member> = Vec::with_capacity(args.members.len());
+        for member in &args.members {
+            match self.create_session(&member.agent, Vec::new(), None).await {
+                Ok(session) => members.push(Member {
+                    name: member.name.clone(),
+                    agent: member.agent.clone(),
+                    session: session.id,
+                    reviewer: member.reviewer,
+                }),
+                Err(e) => {
+                    for made in &members {
+                        let _ = self.remove_session(&made.agent, &made.session).await;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+
+        let id = uuid::Uuid::new_v4().to_string();
+        let (swarm, mut notices) = Swarm::new(id.clone(), members, args.guide.as_deref());
+        let swarm = Arc::new(swarm);
+        self.swarms.lock().unwrap().insert(id, swarm.clone());
+
+        // Hands each notice on in order, until the swarm, which sends them, is removed. It
+        // holds the swarm weakly, so that removing it ends this.
+        let (project, members) = (self.clone(), Arc::downgrade(&swarm));
+        tokio::spawn(async move {
+            while let Some(notice) = notices.next().await {
+                match notice {
+                    Notice::Notify { member, message } => {
+                        let Some(swarm) = members.upgrade() else {
+                            break;
+                        };
+                        let Some(to) = swarm.member(&member) else {
+                            continue;
+                        };
+                        if let Err(e) = project.enqueue(&to.agent, &to.session, message).await {
+                            log::warn!("notifying the member '{member}': {e}");
+                        }
+                    }
+                    Notice::Flush(done) => drop(done.send(())),
+                }
+            }
+        });
+        self.swarm_info(&swarm).await
+    }
+
+    /// The swarm `id`: its members, and whether each is running.
+    pub async fn get_swarm(&self, id: &str) -> Result<SwarmInfo, Error> {
+        let swarm = self.swarm(id)?;
+        self.swarm_info(&swarm).await
+    }
+
+    async fn swarm_info(&self, swarm: &Swarm) -> Result<SwarmInfo, Error> {
+        let mut members = Vec::with_capacity(swarm.members.len());
+        for member in &swarm.members {
+            let running = self.turns.lock().await.contains_key(&member.session);
+            let queued = || async {
+                let session = self.get_session(&member.agent, &member.session).await?;
+                Ok::<_, Error>(!session.state.queue.is_empty())
+            };
+            let state = match running || queued().await? {
+                true => SwarmState::Running,
+                false => SwarmState::Idle,
+            };
+            members.push(MemberInfo {
+                name: member.name.clone(),
+                agent: member.agent.clone(),
+                session: member.session.clone(),
+                reviewer: member.reviewer,
+                state,
+            });
+        }
+        let running = (members.iter()).any(|member| member.state == SwarmState::Running);
+        Ok(SwarmInfo {
+            id: swarm.id.clone(),
+            members,
+            state: match running {
+                true => SwarmState::Running,
+                false => SwarmState::Idle,
+            },
+        })
+    }
+
+    /// Cancel the turn of every member of the swarm `id`, and empty their queues: no member
+    /// runs until the next input. Its messenger stays as it is.
+    pub async fn cancel_swarm(&self, id: &str) -> Result<(), Error> {
+        let swarm = self.swarm(id)?;
+        swarm.set_quiet(true);
+        swarm.flush().await;
+        for member in &swarm.members {
+            let (agent, session) = (member.agent.as_str(), member.session.as_str());
+            let emptied = self.store().dequeue_messages(agent, session, usize::MAX);
+            emptied.await.map_err(Error::Store)?;
+            self.cancel(agent, session).await?;
+            // What its turn was sent as it was cancelled.
+            let emptied = self.store().dequeue_messages(agent, session, usize::MAX);
+            emptied.await.map_err(Error::Store)?;
+        }
+        swarm.flush().await;
+        swarm.set_quiet(false);
+        Ok(())
+    }
+
+    /// Keep the swarm `id` no longer, nor its members' sessions: their turns are cancelled
+    /// first.
+    pub async fn remove_swarm(&self, id: &str) -> Result<(), Error> {
+        let swarm = self.swarm(id)?;
+        swarm.set_quiet(true);
+        swarm.flush().await;
+        for member in &swarm.members {
+            let _ = self.cancel(&member.agent, &member.session).await;
+            self.remove_session(&member.agent, &member.session).await?;
+        }
+        self.swarms.lock().unwrap().remove(id);
+        Ok(())
+    }
+
+    /// Write a message to the messenger of the swarm `id`, as the app.
+    pub fn post_swarm_message(
+        &self,
+        id: &str,
+        args: MessengerPostArgs,
+    ) -> Result<SwarmMessage, Error> {
+        let swarm = self.swarm(id)?;
+        let posted = (swarm.messenger()).post(Author::App, args.tags, &args.text);
+        posted.map_err(Error::InvalidArgs)
+    }
+
+    /// The messages of the messenger of the swarm `id` that `args` asks for.
+    pub fn read_swarm_messages(
+        &self,
+        id: &str,
+        args: &MessengerReadArgs,
+    ) -> Result<MessengerReadOutput, Error> {
+        Ok(self.swarm(id)?.messenger().read(None, args))
     }
 
     /// Connect to the MCP server `args` describes, and provide its tools as `{name}__{tool}`, in

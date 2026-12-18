@@ -17,13 +17,16 @@ use ailoy_core::{
         AppAuth, ProjectCreateArgs, ProjectListOutputItem, ProjectMemberListOutputItem,
         ProjectMemberSetArgs, Role,
     },
+    swarm::{
+        MessengerPostArgs, MessengerReadArgs, MessengerReadOutput, SwarmCreateArgs, SwarmInfo,
+    },
     tool::{MCPServerListOutputItem, MCPServerPutArgs, ToolDesc},
     webhook::{WebhookListOutputItem, WebhookPutArgs},
 };
 use axum::{
     Json, Router,
     body::{Body, Bytes},
-    extract::{FromRequestParts, Path, State},
+    extract::{FromRequestParts, Path, Query, State},
     http::{HeaderMap, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -57,7 +60,7 @@ pub fn router(projects: Arc<Projects>) -> Router {
 /// What `projects` serve to the code that manages them, `ailoy_core::Client`, as each request's
 /// [`Caller`] may: the projects and their members, and in a project the tools and
 /// models a project is provided, the keys its models are called with, the MCP servers it is given the tools of, the agents it keeps, and their sessions, each with the sandbox
-/// made for it on the project's virtx.
+/// made for it on the project's virtx; and its swarms, each with its messenger.
 pub fn admin_router(projects: Arc<Projects>) -> Router {
     Router::new()
         .route("/projects/", get(list_projects).post(create_project))
@@ -102,6 +105,13 @@ pub fn admin_router(projects: Arc<Projects>) -> Router {
         )
         .route("/agents/{name}/sessions/{id}/cancel", post(cancel))
         .route("/agents/{name}/sessions/{id}/events", get(subscribe))
+        .route("/swarms/", post(create_swarm))
+        .route("/swarms/{id}", get(get_swarm).delete(remove_swarm))
+        .route("/swarms/{id}/cancel", post(cancel_swarm))
+        .route(
+            "/swarms/{id}/messages",
+            post(post_swarm_message).get(read_swarm_messages),
+        )
         .with_state(projects)
 }
 
@@ -132,9 +142,10 @@ impl From<Error> for Refused {
     fn from(error: Error) -> Self {
         let message = error.to_string();
         let (status, code) = match &error {
-            Error::Refused(Refusal::NoAgent(_) | Refusal::NoSession(_)) => {
+            Error::Refused(Refusal::NoAgent(_) | Refusal::NoSession(_) | Refusal::NoSwarm(_)) => {
                 (StatusCode::NOT_FOUND, "not_found")
             }
+            Error::Refused(Refusal::SwarmMember(_)) => (StatusCode::CONFLICT, "swarm_member"),
             Error::Refused(Refusal::NoTool(_)) => {
                 (StatusCode::UNPROCESSABLE_ENTITY, "unknown_tool")
             }
@@ -444,6 +455,44 @@ async fn cancel(
 ) -> Result<StatusCode, Refused> {
     project.cancel(&agent, &id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn create_swarm(project: Project, body: Bytes) -> Result<Response, Refused> {
+    let args: SwarmCreateArgs = Refused::args(&body)?;
+    let swarm = project.create_swarm(&args).await?;
+    Ok((StatusCode::CREATED, Json(swarm)).into_response())
+}
+
+async fn get_swarm(project: Project, Path(id): Path<String>) -> Result<Json<SwarmInfo>, Refused> {
+    Ok(Json(project.get_swarm(&id).await?))
+}
+
+async fn remove_swarm(project: Project, Path(id): Path<String>) -> Result<StatusCode, Refused> {
+    project.remove_swarm(&id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn cancel_swarm(project: Project, Path(id): Path<String>) -> Result<StatusCode, Refused> {
+    project.cancel_swarm(&id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn post_swarm_message(
+    project: Project,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Response, Refused> {
+    let args: MessengerPostArgs = Refused::args(&body)?;
+    let message = project.post_swarm_message(&id, args)?;
+    Ok((StatusCode::CREATED, Json(message)).into_response())
+}
+
+async fn read_swarm_messages(
+    project: Project,
+    Path(id): Path<String>,
+    Query(args): Query<MessengerReadArgs>,
+) -> Result<Json<MessengerReadOutput>, Refused> {
+    Ok(Json(project.read_swarm_messages(&id, &args)?))
 }
 
 async fn create_app_session(

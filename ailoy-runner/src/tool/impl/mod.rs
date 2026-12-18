@@ -13,6 +13,7 @@ pub use browser::*;
 pub use console::*;
 pub use mcp::{MCP_NAME_SEPARATOR, MCPConnection, MCPServer, MCPToolEntry, MCPTransport};
 pub use swarm::SwarmTools;
+pub(crate) use swarm::swarm_tool_names;
 pub use web::*;
 
 /// Binary-searches `0..=max` for the largest `n` with `fits(n)`, assuming `fits` stays

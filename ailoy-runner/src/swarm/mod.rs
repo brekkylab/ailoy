@@ -1,13 +1,28 @@
-//! What the members of a swarm share: its [`Messenger`], which its members reach through the
-//! tools of [`SwarmTools`](crate::tool::SwarmTools).
+//! A swarm: several agents on one job, each a [`Member`] with a session of its own, sharing a
+//! [`Messenger`], which they reach through the tools of [`SwarmTools`](crate::tool::SwarmTools).
+//! A [`Project`](crate::project::Project) keeps its swarms while this process runs.
 
 mod messenger;
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+pub use ailoy_core::swarm::{
+    MemberInfo, MemberSpec, MessageTag, MessengerPostArgs, MessengerReadArgs, MessengerReadOutput,
+    SwarmCreateArgs, SwarmInfo, SwarmMessage, SwarmState,
+};
+use futures::channel::{mpsc, oneshot};
 #[cfg(test)]
 pub(crate) use messenger::tests;
-
-pub use ailoy_core::swarm::*;
 pub use messenger::{ALL, APP, Author, Messenger, is_name_char};
+
+use crate::message::Message;
+
+/// The guide a swarm's messenger starts with, unless given another: `{members}` is its
+/// members, one a line.
+const GUIDE: &str = include_str!("guide.md");
 
 /// What a tool reaches of the swarm its session is a member of.
 pub trait SwarmHandle: Send + Sync {
@@ -27,7 +42,7 @@ pub struct SwarmMember {
     pub name: String,
     /// Whether it reviews the work of the others, and takes no task.
     pub reviewer: bool,
-    pub swarm: std::sync::Arc<dyn SwarmHandle>,
+    pub swarm: Arc<dyn SwarmHandle>,
 }
 
 impl std::fmt::Debug for SwarmMember {
@@ -37,4 +52,137 @@ impl std::fmt::Debug for SwarmMember {
             .field("reviewer", &self.reviewer)
             .finish_non_exhaustive()
     }
+}
+
+/// A member of a swarm, and the session it runs in.
+#[derive(Clone, Debug)]
+pub struct Member {
+    pub name: String,
+    /// The agent it runs as.
+    pub agent: String,
+    /// The id of its session.
+    pub session: String,
+    pub reviewer: bool,
+}
+
+/// What a swarm's messenger hands on to its members' queues.
+pub enum Notice {
+    /// `message`, for the queue of the member `member`.
+    Notify { member: String, message: Message },
+    /// Answered once everything before it is handed on.
+    Flush(oneshot::Sender<()>),
+}
+
+/// A swarm as it runs: its members, which stay as made, and what they share.
+pub struct Swarm {
+    pub id: String,
+    pub members: Vec<Member>,
+    messenger: Messenger,
+    notices: mpsc::UnboundedSender<Notice>,
+    /// While set, a message notifies nobody: the swarm is being cancelled.
+    quiet: Arc<AtomicBool>,
+}
+
+impl Swarm {
+    /// The swarm `id` of `members`, its messenger started with `guide`, or the default one,
+    /// which notifies nobody; and the notices of its messenger, in the order to hand them on.
+    pub fn new(
+        id: String,
+        members: Vec<Member>,
+        guide: Option<&str>,
+    ) -> (Swarm, mpsc::UnboundedReceiver<Notice>) {
+        let (notices, handed) = mpsc::unbounded();
+        let quiet = Arc::new(AtomicBool::new(true));
+        let messenger = {
+            let (notices, quiet) = (notices.clone(), quiet.clone());
+            let names = members.iter().map(|member| member.name.clone());
+            Messenger::new(names, move |member: &str, message: Message| {
+                if !quiet.load(Ordering::SeqCst) {
+                    let member = member.to_owned();
+                    let _ = notices.unbounded_send(Notice::Notify { member, message });
+                }
+            })
+        };
+        let listed: Vec<String> = (members.iter())
+            .map(|member| match member.reviewer {
+                true => format!("- {} (reviewer)", member.name),
+                false => format!("- {}", member.name),
+            })
+            .collect();
+        let guide = match guide {
+            Some(guide) => guide.to_owned(),
+            None => GUIDE.replace("{members}", &listed.join("\n")),
+        };
+        (messenger.post(Author::App, vec![MessageTag::Guide], &guide)).expect("the app's tag");
+        quiet.store(false, Ordering::SeqCst);
+        let swarm = Swarm {
+            id,
+            members,
+            messenger,
+            notices,
+            quiet,
+        };
+        (swarm, handed)
+    }
+
+    /// The member whose session is `session`.
+    pub fn member_of(&self, session: &str) -> Option<&Member> {
+        self.members.iter().find(|member| member.session == session)
+    }
+
+    /// The member `name`.
+    pub fn member(&self, name: &str) -> Option<&Member> {
+        self.members.iter().find(|member| member.name == name)
+    }
+
+    /// From now on a message notifies nobody, or, not `quiet`, the members it names again.
+    pub fn set_quiet(&self, quiet: bool) {
+        self.quiet.store(quiet, Ordering::SeqCst);
+    }
+
+    /// Wait until every notice sent so far is handed on.
+    pub async fn flush(&self) {
+        let (done, flushed) = oneshot::channel();
+        if self.notices.unbounded_send(Notice::Flush(done)).is_ok() {
+            let _ = flushed.await;
+        }
+    }
+}
+
+impl SwarmHandle for Swarm {
+    fn messenger(&self) -> &Messenger {
+        &self.messenger
+    }
+}
+
+/// Why `members` make no swarm, if they do not: a name no member may have or two have, or no
+/// reviewer among them.
+pub fn check_members(members: &[MemberSpec]) -> Result<(), String> {
+    for (at, member) in members.iter().enumerate() {
+        let name = member.name.as_str();
+        if name.is_empty() || !name.chars().all(is_name_char) || [ALL, APP].contains(&name) {
+            return Err(format!(
+                "{name:?} is no member's name: letters, digits, '-' and '_', and neither \
+                 'all' nor 'app'"
+            ));
+        }
+        if members[..at].iter().any(|other| other.name == name) {
+            return Err(format!("two members are named {name:?}"));
+        }
+    }
+    match members.iter().any(|member| member.reviewer) {
+        true => Ok(()),
+        false => Err("a swarm needs a member that is a reviewer".to_owned()),
+    }
+}
+
+/// What a member's system message says of its swarm: that it has a messenger, to read the
+/// guide first, and the member's name.
+pub fn system_note(member: &str) -> String {
+    format!(
+        "You are the member `{member}` of a swarm: several agents working on one job. The \
+         swarm has a messenger that every member and the app write to and read, with the tools \
+         `messenger_post` and `messenger_read`. Before you do anything else, read the \
+         messenger's first message, the guide, with `messenger_read`, and follow it."
+    )
 }

@@ -18,6 +18,10 @@ use crate::{
         AppAuth, ProjectCreateArgs, ProjectListOutputItem, ProjectMemberListOutputItem,
         ProjectMemberSetArgs, Role,
     },
+    swarm::{
+        MessengerPostArgs, MessengerReadArgs, MessengerReadOutput, SwarmCreateArgs, SwarmInfo,
+        SwarmMessage,
+    },
     tool::{MCPServerListOutputItem, MCPServerPutArgs, ToolDesc},
     webhook::{WebhookListOutputItem, WebhookPutArgs},
 };
@@ -305,6 +309,66 @@ impl Client {
         let (agent, id) = (segment(agent.as_ref()), segment(id.as_ref()));
         let path = format!("/agents/{agent}/sessions/{id}");
         self.inner.delete(&path).await
+    }
+
+    /// Make a swarm of the members `args` names, each with a session of its agent.
+    pub async fn create_swarm(&self, args: &SwarmCreateArgs) -> Result<SwarmInfo, Error> {
+        self.inner.post("/swarms/", args).await
+    }
+
+    /// The swarm `id`: its members, and whether each is running.
+    pub async fn get_swarm(&self, id: impl AsRef<str>) -> Result<SwarmInfo, Error> {
+        let path = format!("/swarms/{}", segment(id.as_ref()));
+        self.inner.get(&path).await
+    }
+
+    /// Remove the swarm `id` with its members' sessions.
+    pub async fn remove_swarm(&self, id: impl AsRef<str>) -> Result<(), Error> {
+        let path = format!("/swarms/{}", segment(id.as_ref()));
+        self.inner.delete(&path).await
+    }
+
+    /// Cancel the turn of every member of the swarm `id`, and empty their queues.
+    pub async fn cancel_swarm(&self, id: impl AsRef<str>) -> Result<(), Error> {
+        let path = format!("/swarms/{}/cancel", segment(id.as_ref()));
+        self.inner.post_empty(&path, &()).await
+    }
+
+    /// Write a message to the messenger of the swarm `id`, as the app: a member its text
+    /// names as `@name` is told, and starts a turn where it has none running.
+    pub async fn post_swarm_message(
+        &self,
+        id: impl AsRef<str>,
+        args: &MessengerPostArgs,
+    ) -> Result<SwarmMessage, Error> {
+        let path = format!("/swarms/{}/messages", segment(id.as_ref()));
+        self.inner.post(&path, args).await
+    }
+
+    /// The messages of the messenger of the swarm `id` that `args` asks for, in the order
+    /// written.
+    pub async fn read_swarm_messages(
+        &self,
+        id: impl AsRef<str>,
+        args: &MessengerReadArgs,
+    ) -> Result<MessengerReadOutput, Error> {
+        let mut query = Vec::new();
+        if let Some(after) = args.after {
+            query.push(format!("after={after}"));
+        }
+        if let Some(limit) = args.limit {
+            query.push(format!("limit={limit}"));
+        }
+        if let Some(tag) = &args.tag {
+            let tag = serde_json::to_value(tag).unwrap_or_default();
+            query.push(format!("tag={}", segment(tag.as_str().unwrap_or_default())));
+        }
+        let path = format!(
+            "/swarms/{}/messages?{}",
+            segment(id.as_ref()),
+            query.join("&")
+        );
+        self.inner.get(&path).await
     }
 
     /// Cancel the turn running in the session `id` of the agent `agent`: answers once the
