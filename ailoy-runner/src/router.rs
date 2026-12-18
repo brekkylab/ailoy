@@ -102,6 +102,7 @@ pub fn admin_router(projects: Arc<Projects>) -> Router {
         .route("/swarms/", post(create_swarm))
         .route("/swarms/{id}", get(get_swarm).delete(remove_swarm))
         .route("/swarms/{id}/cancel", post(cancel_swarm))
+        .route("/swarms/{id}/events", get(subscribe_swarm))
         .route(
             "/swarms/{id}/messages",
             post(post_swarm_message).get(read_swarm_messages),
@@ -518,7 +519,17 @@ async fn subscribe(
     project: Project,
     Path((agent, id)): Path<(String, String)>,
 ) -> Result<Response, Refused> {
-    Ok(event_stream(project.subscribe(&agent, &id).await?))
+    let events = project.subscribe(&agent, &id).await?;
+    Ok(event_stream(
+        events.map(|event| (event.name(), event.data())),
+    ))
+}
+
+async fn subscribe_swarm(project: Project, Path(id): Path<String>) -> Result<Response, Refused> {
+    let events = project.subscribe_swarm(&id)?;
+    Ok(event_stream(
+        events.map(|event| (event.name(), event.data())),
+    ))
 }
 
 async fn subscribe_app(
@@ -528,17 +539,20 @@ async fn subscribe_app(
 ) -> Result<Response, Refused> {
     let user = project.app_user(bearer(&headers)).await?;
     let agent = project.agent_of(&user, &id).await?;
-    Ok(event_stream(project.subscribe(&agent, &id).await?))
+    let events = project.subscribe(&agent, &id).await?;
+    Ok(event_stream(
+        events.map(|event| (event.name(), event.data())),
+    ))
 }
 
-/// `events` as an event stream, open until they end: each an event of its name, a turn's
-/// output of none, with its data.
+/// `events`, each its name and data, as an event stream, open until they end: an event with
+/// no name, a turn's output, is sent with none.
 fn event_stream(
-    events: impl futures::Stream<Item = ailoy_core::agent::SessionEvent> + Send + 'static,
+    events: impl futures::Stream<Item = (Option<&'static str>, serde_json::Value)> + Send + 'static,
 ) -> Response {
-    let events = events.map(|event| {
-        let named = (event.name()).map_or_else(String::new, |name| format!("event: {name}\n"));
-        Ok::<_, Infallible>(Bytes::from(format!("{named}data: {}\n\n", event.data())))
+    let events = events.map(|(name, data)| {
+        let named = name.map_or_else(String::new, |name| format!("event: {name}\n"));
+        Ok::<_, Infallible>(Bytes::from(format!("{named}data: {data}\n\n")))
     });
     let body = Body::from_stream(events);
     ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()

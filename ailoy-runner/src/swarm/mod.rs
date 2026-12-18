@@ -14,7 +14,8 @@ use std::{
 
 pub use ailoy_core::swarm::{
     Member, MemberInfo, MemberSpec, MessageTag, MessengerPostArgs, MessengerReadArgs,
-    MessengerReadOutput, SwarmCreateArgs, SwarmInfo, SwarmMessage, SwarmRecord, SwarmState,
+    MessengerReadOutput, SwarmCreateArgs, SwarmEvent, SwarmInfo, SwarmMessage, SwarmRecord,
+    SwarmState,
 };
 use futures::{
     FutureExt as _,
