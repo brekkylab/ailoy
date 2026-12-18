@@ -49,6 +49,7 @@ pub fn router(projects: Arc<Projects>) -> Router {
                 .delete(remove_app_session),
         )
         .route("/sessions/{id}/cancel", post(cancel_app))
+        .route("/sessions/{id}/events", get(subscribe_app))
         .with_state(projects)
 }
 
@@ -94,6 +95,7 @@ pub fn admin_router(projects: Arc<Projects>) -> Router {
             get(get_session).post(run).delete(remove_session),
         )
         .route("/agents/{name}/sessions/{id}/cancel", post(cancel))
+        .route("/agents/{name}/sessions/{id}/events", get(subscribe))
         .with_state(projects)
 }
 
@@ -461,6 +463,36 @@ async fn run_app(
     let user = project.app_user(bearer(&headers)).await?;
     let agent = project.agent_of(&user, &id).await?;
     turn(&project, &headers, &agent, &id, &body).await
+}
+
+async fn subscribe(
+    project: Project,
+    Path((agent, id)): Path<(String, String)>,
+) -> Result<Response, Refused> {
+    Ok(event_stream(project.subscribe(&agent, &id).await?))
+}
+
+async fn subscribe_app(
+    project: Project,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, Refused> {
+    let user = project.app_user(bearer(&headers)).await?;
+    let agent = project.agent_of(&user, &id).await?;
+    Ok(event_stream(project.subscribe(&agent, &id).await?))
+}
+
+/// `events` as an event stream, open until they end: each an event of its name, a turn's
+/// output of none, with its data.
+fn event_stream(
+    events: impl futures::Stream<Item = ailoy_core::agent::SessionEvent> + Send + 'static,
+) -> Response {
+    let events = events.map(|event| {
+        let named = (event.name()).map_or_else(String::new, |name| format!("event: {name}\n"));
+        Ok::<_, Infallible>(Bytes::from(format!("{named}data: {}\n\n", event.data())))
+    });
+    let body = Body::from_stream(events);
+    ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
 }
 
 async fn cancel_app(

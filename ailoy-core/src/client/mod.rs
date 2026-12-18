@@ -12,7 +12,10 @@ use futures::{Stream, StreamExt as _};
 use http_over_x::{Error, Members, full, http, refused};
 use sse_stream::SseStream;
 
-use crate::message::{Message, MessageDeltaOutput};
+use crate::{
+    agent::SessionEvent,
+    message::{Message, MessageDeltaOutput},
+};
 
 /// Run one turn of the session at `path` on `query`, through `inner`, and stream what it
 /// produces, one delta each, ending on the error a turn that fails partway ends with. If
@@ -49,6 +52,47 @@ fn run_stream<'a>(
             yield serde_json::from_str(&data).map_err(|e| Error::Client(e.to_string()))?;
         }
     }
+}
+
+/// What happens at `path`, through `inner`, from now until the stream is dropped or the server
+/// ends it: each event's name, none for a turn's output, and its data.
+fn events<'a>(
+    inner: &'a http_over_x::Client,
+    path: String,
+) -> impl Stream<Item = Result<(Option<String>, serde_json::Value), Error>> + Send + 'a {
+    async_stream::try_stream! {
+        let request = http::Request::get(&path)
+            .header(http::header::ACCEPT, "text/event-stream")
+            .body(full(Vec::new()))
+            .map_err(|e| Error::Client(format!("not a request: {e}")))?;
+        let response = inner.send(request).await?;
+        let response = match response.status().is_success() {
+            true => response,
+            false => Err(refused(response).await)?,
+        };
+        let mut events = SseStream::new(response.into_body());
+        while let Some(event) = events.next().await {
+            let event = event.map_err(|e| Error::Transport(format!("reading {path}: {e}")))?;
+            let Some(data) = event.data else {
+                continue;
+            };
+            let data = serde_json::from_str(&data).map_err(|e| Error::Client(e.to_string()))?;
+            yield (event.event, data);
+        }
+    }
+}
+
+/// [`events`] of a session, those this client knows.
+fn session_events<'a>(
+    inner: &'a http_over_x::Client,
+    path: String,
+) -> impl Stream<Item = Result<SessionEvent, Error>> + Send + 'a {
+    events(inner, path).filter_map(|event| async move {
+        match event {
+            Ok((name, data)) => SessionEvent::of(name.as_deref(), data).map(Ok),
+            Err(e) => Some(Err(e)),
+        }
+    })
 }
 
 /// The error a turn ended on partway, from its `error` event's data, the

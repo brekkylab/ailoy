@@ -10,6 +10,7 @@
 
 pub mod agent;
 pub mod console;
+pub mod events;
 mod macros;
 mod mcp;
 pub mod membership;

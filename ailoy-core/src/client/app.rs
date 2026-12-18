@@ -2,7 +2,7 @@ use futures::Stream;
 use http_over_x::{Auth, Error, http::HeaderMap, segment};
 
 use crate::{
-    agent::{AgentState, AppSessionCreateArgs},
+    agent::{AgentState, AppSessionCreateArgs, SessionEvent},
     message::{Message, MessageDeltaOutput},
 };
 
@@ -95,6 +95,13 @@ impl AppClient {
         query: &Message,
     ) -> impl Stream<Item = Result<MessageDeltaOutput, Error>> + Send + 'a {
         super::run_stream(self.inner(), self.path(), query, false)
+    }
+
+    /// What happens in the session from now, whoever begins its turns: each turn's start, what
+    /// it produces, and its end. Nothing before is sent again, and the stream stays open, with
+    /// no turn running too, until dropped or the session is removed.
+    pub fn subscribe<'a>(&'a self) -> impl Stream<Item = Result<SessionEvent, Error>> + Send + 'a {
+        super::session_events(self.inner(), format!("{}/events", self.path()))
     }
 
     /// [`run_stream`](Self::run_stream), the turn the session has running cancelled first: its

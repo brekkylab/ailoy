@@ -10,7 +10,7 @@ use http_over_x::{
 use crate::{
     agent::{
         AgentListOutputItem, AgentPutArgs, AgentState, PROJECT_HEADER, SessionCreateArgs,
-        SessionListOutputItem,
+        SessionEvent, SessionListOutputItem,
     },
     message::{Message, MessageDeltaOutput},
     model::{ModelKeyPutArgs, ModelListOutputItem},
@@ -314,6 +314,20 @@ impl Client {
             query,
             false,
         )
+    }
+
+    /// What happens in the session `id` of the agent `agent` from now, whoever begins its
+    /// turns: each turn's start, what it produces, and its end. Nothing before is sent again,
+    /// and the stream stays open, with no turn running too, until dropped or the session is
+    /// removed.
+    pub fn subscribe_session<'a>(
+        &'a self,
+        agent: impl AsRef<str>,
+        id: impl AsRef<str>,
+    ) -> impl Stream<Item = Result<SessionEvent, Error>> + Send + 'a {
+        let (agent, id) = (segment(agent.as_ref()), segment(id.as_ref()));
+        let path = format!("/agents/{agent}/sessions/{id}/events");
+        super::session_events(&self.inner, path)
     }
 
     /// [`run_stream`](Self::run_stream), the turn the session has running cancelled first: its
