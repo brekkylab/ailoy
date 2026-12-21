@@ -20,7 +20,10 @@ use ailoy_core::{
     model::{ModelKeyProvider, ModelListOutputItem, ThinkingEffort},
     project::{AppAuth, ProjectListOutputItem, ProjectMemberListOutputItem, Role, is_project_name},
     tool::{MCPServerListOutputItem, MCPServerPutArgs, ToolDesc},
-    webhook::{TURN_ENDED, TURN_FAILED, WebhookListOutputItem, WebhookPutArgs},
+    webhook::{
+        CALL_COMPLETED, CALL_WAITING, TURN_ENDED, TURN_FAILED, WebhookListOutputItem,
+        WebhookPutArgs,
+    },
 };
 use futures::{FutureExt as _, Stream, StreamExt as _, future::BoxFuture};
 use sha2::{Digest as _, Sha256};
@@ -1330,17 +1333,20 @@ impl Project {
         let made = AgentRuntime::try_in(&self.provider, args.spec, state, sandbox, model_key).await;
         let mut runtime = made.map_err(|e| Error::Unusable(format!("{e:#}")))?;
         runtime.on_detach(self.detacher(agent, &session.state.id));
-        runtime.answered_by(self.answers_of(&session.state.id));
+        runtime.answered_by(self.answers_of(agent, &session.state.id));
         Ok(runtime)
     }
 
-    /// Where the calls of the session `id` answered from outside wait, which tell its
-    /// subscribers as each begins waiting.
-    fn answers_of(&self, id: &str) -> crate::tool::Answers {
+    /// Where the calls of the session `id`, of the agent `agent`, answered from outside wait,
+    /// which tell its subscribers and the webhooks as each begins waiting.
+    fn answers_of(&self, agent: &str, id: &str) -> crate::tool::Answers {
         let mut answers = self.answers.lock().unwrap();
         let answers = answers.entry(id.to_owned()).or_insert_with(|| {
-            let (events, id) = (self.events.clone(), id.to_owned());
+            let (events, webhooks) = (self.events.clone(), self.webhooks.clone());
+            let (agent, id) = (agent.to_owned(), id.to_owned());
             crate::tool::Answers::new(move |call| {
+                let about = serde_json::json!({"agent": agent, "session": id, "calls": [call]});
+                webhooks.send(CALL_WAITING, about);
                 events.publish(&id, SessionEvent::Waiting(call.clone()));
             })
         });
@@ -1409,7 +1415,7 @@ impl Project {
                 async move {
                     let result = call.result.await;
                     let message = completion_message(&call.id, &call.name, result);
-                    project.completed(&agent, &id, message).await;
+                    project.completed(&agent, &id, &call.name, message).await;
                     let mut detached = project.detached.lock().unwrap();
                     if let Some(calls) = detached.get_mut(&id) {
                         calls.remove(&call.id);
@@ -1424,16 +1430,19 @@ impl Project {
         }
     }
 
-    /// `message`, the result of a call a turn of the session `id`, of the agent `agent`,
-    /// detached, comes to the session: it goes to the turn it has running, or waits in its queue
-    /// for the next, which begins now unless the agent's model is called with a client's key,
-    /// which only a request brings. Nothing comes to a session removed.
-    async fn completed(&self, agent: &str, id: &str, message: Message) {
+    /// `message`, the result of a call to the tool `name` a turn of the session `id`, of the
+    /// agent `agent`, detached, comes to the session: it goes to the turn it has running, or
+    /// waits in its queue for the next, which begins now unless the agent's model is called with
+    /// a client's key, which only a request brings. Nothing comes to a session removed.
+    async fn completed(&self, agent: &str, id: &str, name: &str, message: Message) {
         let mut turns = self.turns.lock().await;
         if let Err(e) = self.enqueue_message(agent, id, &message).await {
             log::debug!("a detached call of the session '{id}' ended: {e}");
             return;
         }
+        let call = serde_json::json!({"id": message.id, "name": name});
+        let about = serde_json::json!({"agent": agent, "session": id, "call": call});
+        self.webhooks.send(CALL_COMPLETED, about);
         match turns.get_mut(id) {
             Some(running) => running.came(message, None),
             None if self.begins_turns(agent, id).await => {

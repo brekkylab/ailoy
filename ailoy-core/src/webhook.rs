@@ -14,6 +14,12 @@ pub const TURN_ENDED: &str = "session.turn_ended";
 /// What a session's turn that stopped short is told as.
 pub const TURN_FAILED: &str = "session.turn_failed";
 
+/// What a session's call that begins waiting for an answer from outside is told as.
+pub const CALL_WAITING: &str = "session.waiting";
+
+/// What the completion message of a session's detached call, queued, is told as.
+pub const CALL_COMPLETED: &str = "session.completed_call";
+
 /// What keeping a webhook takes: `PUT /webhooks/{name}`'s body.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct WebhookPutArgs {
