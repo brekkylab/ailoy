@@ -1,12 +1,12 @@
 //! A language model backed by the Gemini CLI in headless mode.
 //!
 //! Each call starts one `gemini` process, with no extensions (`-e none`), in
-//! the model's project directory: an empty directory under a directory private
-//! to the user ([`PROJECT_DIR`] under the user's cache directory, see
-//! [`project_dir`]), holding only `.gemini/settings.json`. The directory is
-//! made once and kept across the model's calls: the CLI tells the model its
-//! working directory, so a fresh directory per call would change the prompt's
-//! prefix every time and defeat the prompt cache.
+//! a project directory it has to itself while it runs: an empty directory
+//! under a directory private to the user ([`PROJECT_DIR`] under the user's
+//! cache directory, see [`project_dir`]), holding only `.gemini/settings.json`.
+//! The directory is then kept for the model's later calls: the CLI tells the
+//! model its working directory, so a fresh directory per call would change the
+//! prompt's prefix every time and defeat the prompt cache.
 //! These project settings take precedence over the user's (see
 //! [`GeminiCliModel::settings`]): they keep the CLI's own tools and context
 //! files out, declare the tools through a discovery command that prints the
@@ -134,11 +134,32 @@ const IMAGE_PROMPT: &str = "Reply to the message above.";
 pub struct GeminiCliModel {
     program: String,
     model: Option<String>,
-    /// The CLI's project directory, kept across this model's calls. The CLI tells the model its
-    /// working directory, so a fresh directory per call would change the prompt's prefix every
-    /// time and defeat the prompt cache; one stable directory keeps the prefix cacheable. Shared
-    /// (not cloned) so the clone each call makes points at the same directory.
-    project: Arc<Mutex<Option<tempfile::TempDir>>>,
+    /// The project directories no call is running in, kept for this model's later calls (see
+    /// [`GeminiCliModel::project`]). Shared, not cloned, so the clone each call makes gives its
+    /// directory back to the same ones.
+    projects: Arc<Mutex<Vec<tempfile::TempDir>>>,
+}
+
+/// A project directory one call runs in, given back to the model's free ones when dropped.
+struct Project {
+    dir: Option<tempfile::TempDir>,
+    free: Arc<Mutex<Vec<tempfile::TempDir>>>,
+}
+
+impl Project {
+    fn path(&self) -> &Path {
+        self.dir.as_ref().expect("held until dropped").path()
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        if let Some(dir) = self.dir.take()
+            && let Ok(mut free) = self.free.lock()
+        {
+            free.push(dir);
+        }
+    }
 }
 
 impl Default for GeminiCliModel {
@@ -152,17 +173,23 @@ impl GeminiCliModel {
         Self {
             program: "gemini".to_owned(),
             model: None,
-            project: Arc::new(Mutex::new(None)),
+            projects: Arc::default(),
         }
     }
 
-    /// The path of this model's project directory, made on first use and kept afterwards.
-    fn project_path(&self) -> anyhow::Result<PathBuf> {
-        let mut project = self.project.lock().expect("project lock poisoned");
-        if project.is_none() {
-            *project = Some(project_dir()?);
-        }
-        Ok(project.as_ref().expect("just set").path().to_path_buf())
+    /// A project directory for one call, given back when the call ends: one an earlier call
+    /// gave back, so calls one after another run in the same directory, or a new one when
+    /// every directory is in use, so calls at the same time never share their settings.
+    fn project(&self) -> anyhow::Result<Project> {
+        let free = self.projects.lock().expect("project lock poisoned").pop();
+        let dir = match free {
+            Some(dir) => dir,
+            None => project_dir()?,
+        };
+        Ok(Project {
+            dir: Some(dir),
+            free: self.projects.clone(),
+        })
     }
 
     /// Model name for `--model` (e.g. `"gemini-3.5-flash"`); unset keeps the CLI default.
@@ -333,7 +360,7 @@ impl GeminiCliModel {
 /// A new project directory for one call, empty, in a directory private to the
 /// user (see [`private_dir`](super::codex_cli::private_dir)). Removed when dropped.
 ///
-/// Each call has its own, since the call's model config goes in its settings.
+/// A call has one to itself while it runs, since the call's model config goes in its settings.
 /// The CLI trusts it (`GEMINI_CLI_TRUST_WORKSPACE`), so loads its
 /// `.gemini/settings.json`, and looks for a `.env` file from it upwards
 /// (`.gemini/.env` or `.env` in each directory up to the root). Under the
@@ -456,13 +483,13 @@ impl InferLangModel for GeminiCliModel {
         let options = options.clone();
 
         Box::pin(async_stream::try_stream! {
-            let project = this.project_path()?;
+            let project = this.project()?;
             let workdir = tempfile::tempdir()?;
             let mut child = this
                 .command(
                     &plan,
                     &options,
-                    &project,
+                    project.path(),
                     workdir.path(),
                     std::env::var_os("GEMINI_CLI_HOME"),
                 )?
@@ -1163,16 +1190,54 @@ mod tests {
         );
     }
 
-    #[test]
-    fn project_dir_is_stable_across_calls() {
-        let model = GeminiCliModel::new();
-        let first = model.project_path().unwrap();
-        let again = model.project_path().unwrap();
-        // The directory is made once and reused, so its path — which the CLI tells the model —
-        // stays the same and the prompt prefix remains cacheable.
-        assert_eq!(first, again);
-        assert!(first.join(".gemini").exists() || first.exists());
-        // A clone shares the directory (the model is cloned on every call).
-        assert_eq!(model.clone().project_path().unwrap(), first);
+    /// Calls one after another run in the same project directory, whose path the CLI tells the
+    /// model, and calls at the same time each run on their own settings.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn calls_keep_their_directory_and_their_own_settings() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("gemini");
+        // Reads its settings a moment after it starts, then replies with where it ran and
+        // whether its settings carry an output schema.
+        std::fs::write(
+            &program,
+            "#!/bin/sh\ncat > /dev/null\nsleep 0.3\n\
+             if grep -q responseJsonSchema .gemini/settings.json; then s=schema; else s=none; fi\n\
+             printf '{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"%s %s\"}\\n' \"$(pwd)\" \"$s\"\n\
+             printf '{\"type\":\"result\",\"status\":\"success\",\"stats\":{\"input_tokens\":1,\"output_tokens\":1}}\\n'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let model = GeminiCliModel::new().with_program(program.to_string_lossy());
+        let messages = [Message::new(Role::User).with_contents([Part::text("hi")])];
+        let schema = LangModelOptions {
+            output_schema: Some(crate::to_value!({"type": "object"})),
+            ..Default::default()
+        };
+        let reply = |out: anyhow::Result<MessageOutput>| {
+            let out = out.unwrap();
+            let text = out.message.contents[0].as_text().unwrap().to_owned();
+            let (dir, settings) = text.rsplit_once(' ').unwrap();
+            (dir.to_owned(), settings.to_owned())
+        };
+
+        let (first, _) = reply(model.infer(&messages, &[], &schema).await);
+        let (again, _) = reply(
+            model
+                .clone()
+                .infer(&messages, &[], &LangModelOptions::default())
+                .await,
+        );
+        assert_eq!(first, again, "a later call ran in another directory");
+
+        let (with_schema, without) = tokio::join!(
+            model.infer(&messages, &[], &schema),
+            model.infer(&messages, &[], &LangModelOptions::default()),
+        );
+        assert_eq!(reply(with_schema).1, "schema");
+        assert_eq!(reply(without).1, "none");
     }
 }
