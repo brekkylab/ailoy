@@ -357,8 +357,9 @@ impl GeminiCliModel {
     }
 }
 
-/// A new project directory for one call, empty, in a directory private to the
-/// user (see [`private_dir`](super::codex_cli::private_dir)). Removed when dropped.
+/// A new project directory, empty, for a call that finds none free (see
+/// [`GeminiCliModel::project`]), in a directory private to the user (see
+/// [`private_dir`](super::codex_cli::private_dir)). Removed when dropped.
 ///
 /// A call has one to itself while it runs, since the call's model config goes in its settings.
 /// The CLI trusts it (`GEMINI_CLI_TRUST_WORKSPACE`), so loads its
