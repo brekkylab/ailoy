@@ -600,6 +600,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_each_version_of_an_agent_is_kept_until_it_goes() {
+        let (_dir, store) = store();
+        for (model, version) in [("openai", 1), ("google", 2)] {
+            let args = AgentPutArgs::new(AgentSpec::new(model));
+            assert_eq!(store.put_agent("a", &args).await.unwrap(), version);
+        }
+        assert_eq!(
+            store.list_agent_versions("a").await.unwrap(),
+            Some(vec![1, 2])
+        );
+        let first = store.get_agent_version("a", 1).await.unwrap().unwrap();
+        assert_eq!(first.spec.model, "openai");
+        let latest = store.get_agent("a").await.unwrap().unwrap();
+        assert_eq!(latest.spec.model, "google");
+        assert!(store.get_agent_version("a", 3).await.unwrap().is_none());
+
+        store.remove_agent("a").await.unwrap();
+        assert!(store.list_agent_versions("a").await.unwrap().is_none());
+        assert!(store.get_agent_version("a", 1).await.unwrap().is_none());
+    }
+
+    /// An agent's file written before versions were kept is its version 1, which stays as the
+    /// agent is put again.
+    #[tokio::test]
+    async fn test_an_agent_kept_with_no_version_is_its_first() {
+        let (dir, store) = store();
+        let path = dir.path().join("agents/a/agent.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let args = AgentPutArgs::new(AgentSpec::new("openai"));
+        let file = serde_json::json!({"name": "a", "created": 1, "args": args});
+        std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+        assert_eq!(store.list_agent_versions("a").await.unwrap(), Some(vec![1]));
+        let first = store.get_agent_version("a", 1).await.unwrap().unwrap();
+        assert_eq!(first.spec.model, "openai");
+
+        let args = AgentPutArgs::new(AgentSpec::new("google"));
+        assert_eq!(store.put_agent("a", &args).await.unwrap(), 2);
+        assert_eq!(
+            store.list_agent_versions("a").await.unwrap(),
+            Some(vec![1, 2])
+        );
+        let first = store.get_agent_version("a", 1).await.unwrap().unwrap();
+        assert_eq!(first.spec.model, "openai");
+    }
+
+    #[tokio::test]
     async fn test_agents_are_kept_in_the_order_first_put_and_go_with_their_sessions() {
         let (_dir, store) = store();
         for (name, model) in [("b", "openai"), ("a/../x", "anthropic"), ("b", "google")] {

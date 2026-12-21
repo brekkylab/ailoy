@@ -830,6 +830,29 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn test_each_version_of_an_agent_is_kept_until_it_goes() {
+        let client = client();
+        for model in ["anthropic", "openai"] {
+            let args = AgentPutArgs::new(AgentSpec::new(model));
+            client.put_agent("a", &args).await.unwrap();
+        }
+        let versions = client.list_agent_versions("a").await.unwrap();
+        let versions: Vec<u64> = versions.iter().map(|item| item.version).collect();
+        assert_eq!(versions, [1, 2]);
+        let first = client.get_agent_version("a", 1).await.unwrap();
+        assert_eq!(first.spec.model, "anthropic");
+        let second = client.get_agent_version("a", 2).await.unwrap();
+        assert_eq!(second.spec.model, "openai");
+
+        let error = client.get_agent_version("a", 3).await.err().unwrap();
+        assert_eq!(error.status(), Some(404));
+        assert_eq!(error.code(), Some("not_found"));
+        client.remove_agent("a").await.unwrap();
+        let error = client.list_agent_versions("a").await.err().unwrap();
+        assert_eq!(error.status(), Some(404));
+    }
+
+    #[tokio::test]
     async fn test_sessions_go_with_their_agent() {
         let client = client_with_agent().await;
         let session = client
@@ -1297,6 +1320,93 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(read.unwrap().stdout, "kept\n");
+    }
+
+    /// The outcome of a turn of the session `id` of the agent `p` on [`ping`]: its last answer's
+    /// text, or its error's code.
+    async fn ping_outcome(client: &Client, id: &str) -> String {
+        let outcomes: Vec<_> = client.run_stream("p", id, &ping()).collect().await;
+        if let Some(Err(e)) = outcomes.last() {
+            return e.code().unwrap().to_owned();
+        }
+        let deltas =
+            futures::stream::iter(outcomes).map(|delta| delta.map_err(anyhow::Error::from));
+        let messages: Vec<_> = into_messages(deltas).collect().await;
+        let last = messages.last().unwrap().as_ref().unwrap();
+        last.message.contents[0].as_text().unwrap().to_owned()
+    }
+
+    /// A session runs as the version of its agent it started with, and as another once moved to
+    /// it; the agent put again changes only the sessions started after.
+    #[tokio::test]
+    async fn test_a_session_runs_as_its_version_of_the_agent_until_moved() {
+        let (client, old) = parrot_session("parrot/x").await;
+        let state = client.get_session("p", &old).await.unwrap();
+        assert_eq!(state.agent_version, Some(1));
+        let args = AgentPutArgs::new(AgentSpec::new("parrot/fails"));
+        client.put_agent("p", &args).await.unwrap();
+
+        assert_eq!(ping_outcome(&client, &old).await, "pong");
+        let args = SessionCreateArgs::new();
+        let new = client.create_session("p", &args).await.unwrap();
+        assert_eq!(new.agent_version, Some(2));
+        assert_eq!(ping_outcome(&client, &new.id).await, "turn_failed");
+
+        let moved = client.set_session_version("p", &old, 2).await.unwrap();
+        assert_eq!(moved.agent_version, Some(2));
+        assert_eq!(moved.history.len(), 2);
+        assert_eq!(ping_outcome(&client, &old).await, "turn_failed");
+        let back = client.set_session_version("p", &new.id, 1).await.unwrap();
+        assert_eq!(back.agent_version, Some(1));
+        assert_eq!(ping_outcome(&client, &new.id).await, "pong");
+
+        let error = client
+            .set_session_version("p", &old, 3)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.status(), Some(404));
+        assert_eq!(error.code(), Some("not_found"));
+    }
+
+    #[tokio::test]
+    async fn test_a_session_is_not_moved_while_its_turn_runs() {
+        let (client, id) = parrot_session("parrot/slow").await;
+        let client = Arc::new(client);
+        let args = AgentPutArgs::new(AgentSpec::new("parrot/x"));
+        client.put_agent("p", &args).await.unwrap();
+        let running = tokio::spawn({
+            let (client, id) = (client.clone(), id.clone());
+            async move { ping_outcome(&client, &id).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let error = client.set_session_version("p", &id, 2).await.err().unwrap();
+        assert_eq!(error.status(), Some(409));
+        assert_eq!(error.code(), Some("running"));
+
+        assert_eq!(running.await.unwrap(), "pong");
+        let state = client.get_session("p", &id).await.unwrap();
+        assert_eq!(state.agent_version, Some(1));
+    }
+
+    /// A session kept with no version runs as the agent's latest as its first turn begins, and
+    /// keeps that one.
+    #[tokio::test]
+    async fn test_a_session_with_no_version_takes_the_latest_as_its_turn_begins() {
+        let project = parrots(AgentSpec::new("parrot/fails"), None);
+        let client = Client::embed(admin_router(one(project.clone())));
+        let session = crate::agent::SessionRecord::new(AgentState::new(), None);
+        assert!(project.store().create_session("p", &session).await.unwrap());
+        let args = AgentPutArgs::new(AgentSpec::new("parrot/x"));
+        client.put_agent("p", &args).await.unwrap();
+
+        let id = &session.state.id;
+        assert_eq!(ping_outcome(&client, id).await, "pong");
+        let state = client.get_session("p", id).await.unwrap();
+        assert_eq!(state.agent_version, Some(2));
+        let args = AgentPutArgs::new(AgentSpec::new("parrot/fails"));
+        client.put_agent("p", &args).await.unwrap();
+        assert_eq!(ping_outcome(&client, id).await, "pong");
     }
 
     #[tokio::test]
