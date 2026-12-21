@@ -298,8 +298,8 @@ impl Delta for PartDelta {
                 text: text.to_owned(),
             }),
             PartDelta::Function { .. } => {
-                // Error rather than panic on malformed arguments (e.g. truncated by a
-                // token limit), so the agent loop can roll the turn back.
+                // Error rather than panic on malformed arguments. `MessageDeltaOutput::finish`
+                // drops such a call when the turn was cut short and fails the turn otherwise.
                 let (id, name, arguments) = self
                     .to_parsed_function()
                     .ok_or(DeltaError::InvalidToolCallJson)?;
@@ -409,7 +409,7 @@ mod tests {
     }
 
     /// Non-empty but malformed arguments (e.g. a call truncated mid-stream by a
-    /// token limit) must return an error, not panic, so the caller can roll back.
+    /// token limit) must return an error, not panic, so the caller decides what to do.
     #[test]
     fn test_finish_function_malformed_args_errors() {
         let delta = string_args(None, "get_weather", r#"{"location":"#)
