@@ -12,6 +12,8 @@ pub enum SessionEvent {
     /// What a turn produced: the model's output as it is generated, and each tool's result and
     /// each message the turn took as it ran, whole.
     Output(MessageDeltaOutput),
+    /// A call began waiting for an answer from outside.
+    Waiting(super::OpenCall),
     /// A turn ended on the assistant's answer.
     TurnEnded,
     /// A turn stopped short: `code` is `cancelled` or `turn_failed`.
@@ -24,6 +26,7 @@ impl SessionEvent {
         match self {
             SessionEvent::TurnStarted => Some("turn_started"),
             SessionEvent::Output(_) => None,
+            SessionEvent::Waiting(_) => Some("waiting"),
             SessionEvent::TurnEnded => Some("turn_ended"),
             SessionEvent::TurnFailed { .. } => Some("error"),
         }
@@ -34,6 +37,7 @@ impl SessionEvent {
         match self {
             SessionEvent::TurnStarted | SessionEvent::TurnEnded => json!({}),
             SessionEvent::Output(delta) => serde_json::to_value(delta).unwrap_or_default(),
+            SessionEvent::Waiting(call) => json!({"call": call}),
             SessionEvent::TurnFailed { code, message } => {
                 json!({"error": {"code": code, "message": message}})
             }
@@ -45,6 +49,9 @@ impl SessionEvent {
         Some(match name {
             Some("turn_started") => SessionEvent::TurnStarted,
             None | Some("message") => SessionEvent::Output(serde_json::from_value(data).ok()?),
+            Some("waiting") => {
+                SessionEvent::Waiting(serde_json::from_value(data["call"].clone()).ok()?)
+            }
             Some("turn_ended") => SessionEvent::TurnEnded,
             Some("error") => {
                 let field = |name: &str| data.pointer(name)?.as_str().map(str::to_owned);

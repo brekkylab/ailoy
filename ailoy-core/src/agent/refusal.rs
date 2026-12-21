@@ -11,6 +11,8 @@ pub enum Refusal {
     NoSession(String),
     /// The session of this id has a turn running, which the change would cut into.
     Running(String),
+    /// No call of this id in the session waits for an answer from outside.
+    NoOpenCall(String),
     /// A spec names this tool, and nothing provides it.
     NoTool(String),
     /// A spec names a model of this org, and nothing makes its models.
@@ -31,6 +33,7 @@ impl fmt::Display for Refusal {
             }
             Refusal::NoSession(id) => write!(f, "the agent has no session '{id}'"),
             Refusal::Running(id) => write!(f, "the session '{id}' has a turn running"),
+            Refusal::NoOpenCall(id) => write!(f, "no call '{id}' waits for an answer"),
             Refusal::NoTool(name) => write!(f, "nothing provides the tool '{name}'"),
             Refusal::NoModel(org) => write!(f, "nothing makes the models of '{org}'"),
             Refusal::NoClientKey(org) => {

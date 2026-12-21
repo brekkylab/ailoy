@@ -24,7 +24,10 @@ use crate::{
     datatype::Value,
     message::{Delta as _, FinishReason, Message, MessageDeltaOutput, MessageOutput, Part, Role},
     model::{InferLangModel, LangModelOptions, RequestRefused},
-    tool::{BROWSER_ABIN, ToolContext, ToolDesc, ToolFunc, browser_tool_names, sandbox_tool_names},
+    tool::{
+        Answers, BROWSER_ABIN, ToolContext, ToolDesc, ToolFunc, answered_from_outside,
+        browser_tool_names, sandbox_tool_names,
+    },
 };
 
 /// The target of the events a turn reports its metrics by, as OpenTelemetry names them
@@ -77,6 +80,36 @@ pub fn completion_message(id: &str, name: &str, result: Message) -> Message {
     Message::new(Role::User)
         .with_contents(std::iter::once(Part::text(said)).chain(parts))
         .with_id(id)
+}
+
+/// Whether `message` is the result [`detached_result`] gives.
+fn is_detached_result(message: &Message) -> bool {
+    let value = message.contents.first().and_then(Part::as_value);
+    let detached = value
+        .and_then(Value::as_object)
+        .and_then(|value| value.get("detached"));
+    message.role == Role::Tool && detached == Some(&Value::Bool(true))
+}
+
+/// The calls in `state`'s history answered from outside that wait for their answer: with no
+/// result, or a detached one's, and no message under their id after.
+pub fn open_calls(state: &AgentState) -> Vec<ailoy_core::agent::OpenCall> {
+    let history = &state.history;
+    let answered = |id: &str| {
+        let mut later = history.iter().chain(&state.queue);
+        later.any(|m| m.id.as_deref() == Some(id) && !is_detached_result(m))
+    };
+    let calls = history.iter().filter(|m| m.role == Role::Assistant);
+    let calls = calls.flat_map(|m| m.tool_calls.iter().flatten());
+    calls
+        .filter_map(Part::as_function)
+        .filter(|(id, name, _)| answered_from_outside(name) && !answered(id))
+        .map(|(id, name, args)| ailoy_core::agent::OpenCall {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            arguments: args.clone(),
+        })
+        .collect()
 }
 
 /// The org a desc names (`"anthropic"` of `"anthropic/claude-sonnet-5-5"`) and the name
@@ -309,6 +342,11 @@ impl AgentRuntime {
             .as_object_mut()
             .and_then(|args| args.shift_remove(BACKGROUND_ARG));
         (args, matches!(asked, Some(Value::Bool(true))))
+    }
+
+    /// Let calls answered from outside wait on `answers` for their answers.
+    pub fn answered_by(&mut self, answers: Answers) {
+        self.cx.answers = answers;
     }
 
     /// The messages that came for the session since the turn last took them.
@@ -661,8 +699,9 @@ fn tool_output(message: Message) -> MessageOutput {
 
 /// Answer every call of the last assistant message that has no result yet, as when the
 /// caller dropped the stream mid-turn. Without this the
-/// next request carries calls without results, which APIs reject (Claude with a 400).
-fn close_dangling_calls(history: &mut Vec<Message>) {
+/// next request carries calls without results, which APIs reject (Claude with a 400). A call
+/// answered from outside is given [`detached_result`]'s, and still takes its answer.
+pub(crate) fn close_dangling_calls(history: &mut Vec<Message>) {
     let Some(at) = history.iter().rposition(|m| m.role == Role::Assistant) else {
         return;
     };
@@ -675,13 +714,15 @@ fn close_dangling_calls(history: &mut Vec<Message>) {
         .iter()
         .flatten()
         .filter_map(Part::as_function)
-        .map(|(id, ..)| id)
-        .filter(|id| {
+        .filter(|(id, ..)| {
             !history[at + 1..at + 1 + answered]
                 .iter()
                 .any(|m| m.id.as_deref() == Some(*id))
         })
-        .map(|id| tool_error(id.to_owned(), "the call was interrupted before it returned"))
+        .map(|(id, name, _)| match answered_from_outside(name) {
+            true => detached_result(id.to_owned()),
+            false => tool_error(id.to_owned(), "the call was interrupted before it returned"),
+        })
         .collect();
     let end = at + 1 + answered;
     history.splice(end..end, results);

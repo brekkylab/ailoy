@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::message::Message;
+use crate::{datatype::Value, message::Message};
 
 /// What an agent carries from one turn to the next, as data: a session of an agent a server
 /// keeps is one of these, kept there with it.
@@ -38,6 +38,23 @@ pub struct AgentState {
     /// latest as it started, or as its first turn began where it started before any was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_version: Option<u64>,
+
+    /// The calls in its history that wait for an answer from outside, as a server answers the
+    /// session: found in the history each time, not kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_calls: Vec<OpenCall>,
+}
+
+/// A call that waits for an answer from outside the agent, which a [`Role::Tool`] message under
+/// its id brings.
+///
+/// [`Role::Tool`]: crate::message::Role::Tool
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OpenCall {
+    pub id: String,
+    /// The tool it calls.
+    pub name: String,
+    pub arguments: Value,
 }
 
 impl Default for AgentState {
@@ -50,6 +67,7 @@ impl Default for AgentState {
             queue: Vec::new(),
             files: BTreeMap::new(),
             agent_version: None,
+            open_calls: Vec::new(),
         }
     }
 }

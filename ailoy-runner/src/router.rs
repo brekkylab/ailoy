@@ -12,7 +12,7 @@ use ailoy_core::{
         AppSessionCreateArgs, DEFAULT_PROJECT, PROJECT_HEADER, Refusal, SessionCreateArgs,
         SessionListOutputItem, SessionVersionArgs,
     },
-    message::Message,
+    message::{Message, Role as MessageRole},
     model::{INTERRUPT_HEADER, MODEL_KEY_HEADER, ModelKeyPutArgs, ModelListOutputItem},
     project::{
         AppAuth, ProjectCreateArgs, ProjectListOutputItem, ProjectMemberListOutputItem,
@@ -143,6 +143,7 @@ impl From<Error> for Refused {
                 Refusal::NoAgent(_) | Refusal::NoAgentVersion(..) | Refusal::NoSession(_),
             ) => (StatusCode::NOT_FOUND, "not_found"),
             Error::Refused(Refusal::Running(_)) => (StatusCode::CONFLICT, "running"),
+            Error::Refused(Refusal::NoOpenCall(_)) => (StatusCode::CONFLICT, "no_open_call"),
             Error::Refused(Refusal::NoTool(_)) => {
                 (StatusCode::UNPROCESSABLE_ENTITY, "unknown_tool")
             }
@@ -441,7 +442,15 @@ async fn get_session(
     project: Project,
     Path((agent, id)): Path<(String, String)>,
 ) -> Result<Json<AgentState>, Refused> {
-    Ok(Json(project.get_session(&agent, &id).await?.state))
+    Ok(Json(answered(
+        project.get_session(&agent, &id).await?.state,
+    )))
+}
+
+/// `state` as a server answers it, with its open calls.
+fn answered(mut state: AgentState) -> AgentState {
+    state.open_calls = crate::agent::open_calls(&state);
+    state
 }
 
 async fn set_session_version(
@@ -500,7 +509,9 @@ async fn get_app_session(
 ) -> Result<Json<AgentState>, Refused> {
     let user = project.app_user(bearer(&headers)).await?;
     let agent = project.agent_of(&user, &id).await?;
-    Ok(Json(project.get_session(&agent, &id).await?.state))
+    Ok(Json(answered(
+        project.get_session(&agent, &id).await?.state,
+    )))
 }
 
 async fn remove_app_session(
@@ -588,8 +599,13 @@ async fn turn(
         .get(MODEL_KEY_HEADER)
         .and_then(|key| key.to_str().ok());
     let interrupts = (headers.get(INTERRUPT_HEADER)).is_some_and(|value| value == "true");
-    let deltas = project.start_stream(agent, id, query, model_key, interrupts);
-    let deltas = deltas.await?;
+    let deltas = match query.role {
+        MessageRole::Tool => project.answer(agent, id, query, model_key).await?,
+        _ => (project
+            .start_stream(agent, id, query, model_key, interrupts)
+            .await?)
+            .boxed(),
+    };
     let events = deltas.map(|delta| {
         let event = match delta {
             Ok(delta) => {

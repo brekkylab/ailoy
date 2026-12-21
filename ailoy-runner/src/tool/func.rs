@@ -8,6 +8,8 @@ use futures::{
 
 use virtx::Sandbox;
 
+use ailoy_core::agent::OpenCall;
+
 use crate::{
     datatype::Value,
     message::{FinishReason, Message, MessageOutput, Part, Role},
@@ -32,6 +34,8 @@ pub struct ToolContext {
     pub session: String,
     /// What the session remembers of the files its tools read or wrote.
     pub files: crate::console::FileMemory,
+    /// Where its calls answered from outside wait for their answers.
+    pub answers: Answers,
 }
 
 impl ToolContext {
@@ -40,7 +44,58 @@ impl ToolContext {
         ToolContext {
             session: session.into(),
             files: Default::default(),
+            answers: Default::default(),
         }
+    }
+}
+
+/// What a session's calls answered from outside wait on: each call's answer, sent to it by its
+/// id, and who is told as one begins waiting.
+#[derive(Clone, Default)]
+pub struct Answers {
+    waiting: Arc<std::sync::Mutex<std::collections::HashMap<String, Answering>>>,
+    told: Option<Arc<Told>>,
+}
+
+type Told = dyn Fn(&OpenCall) + Send + Sync;
+
+type Answering = futures::channel::oneshot::Sender<Message>;
+
+impl std::fmt::Debug for Answers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Answers").finish_non_exhaustive()
+    }
+}
+
+impl Answers {
+    /// Answers whose calls are each told to `told` as they begin waiting.
+    pub fn new(told: impl Fn(&OpenCall) + Send + Sync + 'static) -> Self {
+        Answers {
+            waiting: Default::default(),
+            told: Some(Arc::new(told)),
+        }
+    }
+
+    /// The answer to `call` once it comes: `None` where these answers go before it does.
+    pub async fn wait(&self, call: OpenCall) -> Option<Message> {
+        let (answering, answer) = futures::channel::oneshot::channel();
+        let waiting = self
+            .waiting
+            .lock()
+            .unwrap()
+            .insert(call.id.clone(), answering);
+        drop(waiting);
+        if let Some(told) = &self.told {
+            told(&call);
+        }
+        answer.await.ok()
+    }
+
+    /// Send `answer` to the call `id` waiting for it: `false` where none does, as one whose
+    /// turn was given up.
+    pub fn answer(&self, id: &str, answer: Message) -> bool {
+        let answering = self.waiting.lock().unwrap().remove(id);
+        answering.is_some_and(|answering| answering.send(answer).is_ok())
     }
 }
 

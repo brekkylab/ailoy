@@ -30,7 +30,7 @@ use tracing::{Instrument as _, Span, field::Empty};
 use crate::{
     agent::{
         AgentProvider, AgentRuntime, AgentStore, Detached, MemoryStore, SessionRecord,
-        completion_message,
+        close_dangling_calls, completion_message, open_calls,
     },
     events::Events,
     membership::{Caller, Membership, MemoryMembership, ProjectRecord},
@@ -385,6 +385,9 @@ pub struct Project {
     /// The calls its sessions' turns detached, running while this process runs, by session id
     /// and then call id: each goes on past its turn, and ends with its session.
     detached: Arc<Mutex<HashMap<String, HashMap<String, tokio::task::AbortHandle>>>>,
+    /// Where the calls its sessions' turns wait on for an answer from outside wait, by session
+    /// id, while this process runs.
+    answers: Arc<Mutex<HashMap<String, crate::tool::Answers>>>,
     /// What happens in its sessions, told to those subscribed to each.
     events: Arc<Events>,
     /// Where it is told of what happens with no one connected.
@@ -497,6 +500,7 @@ impl Project {
             turns: Default::default(),
             sandboxes: Default::default(),
             detached: Default::default(),
+            answers: Default::default(),
             events: Default::default(),
             webhooks: Arc::new(Webhooks::new(name)),
         }
@@ -633,6 +637,7 @@ impl Project {
             .map_err(Error::Store)?;
         for session in sessions {
             self.end_detached(&session.state.id);
+            self.answers.lock().unwrap().remove(&session.state.id);
             self.remove_sandbox(&session).await;
         }
         Ok(())
@@ -866,7 +871,13 @@ impl Project {
             return Err(Refusal::Running(id.to_owned()).into());
         }
         let mut session = self.get_session(agent, id).await?;
-        self.get_agent_version(agent, version).await?;
+        let args = self.get_agent_version(agent, version).await?;
+        // An open call's answer comes to its tool, which the version has to have.
+        for call in open_calls(&session.state) {
+            if !args.spec.tools.contains(&call.name) {
+                return Err(Refusal::NoTool(call.name).into());
+            }
+        }
         session.state.agent_version = Some(version);
         let kept = self.store().update_session(agent, &session).await;
         match kept.map_err(Error::Store)? {
@@ -880,6 +891,7 @@ impl Project {
         let removed = self.store().remove_session(agent, id).await;
         if let Some(session) = removed.map_err(Error::Store)? {
             self.end_detached(id);
+            self.answers.lock().unwrap().remove(id);
             self.remove_sandbox(&session).await;
         }
         self.events.close(id);
@@ -1318,7 +1330,69 @@ impl Project {
         let made = AgentRuntime::try_in(&self.provider, args.spec, state, sandbox, model_key).await;
         let mut runtime = made.map_err(|e| Error::Unusable(format!("{e:#}")))?;
         runtime.on_detach(self.detacher(agent, &session.state.id));
+        runtime.answered_by(self.answers_of(&session.state.id));
         Ok(runtime)
+    }
+
+    /// Where the calls of the session `id` answered from outside wait, which tell its
+    /// subscribers as each begins waiting.
+    fn answers_of(&self, id: &str) -> crate::tool::Answers {
+        let mut answers = self.answers.lock().unwrap();
+        let answers = answers.entry(id.to_owned()).or_insert_with(|| {
+            let (events, id) = (self.events.clone(), id.to_owned());
+            crate::tool::Answers::new(move |call| {
+                events.publish(&id, SessionEvent::Waiting(call.clone()));
+            })
+        });
+        answers.clone()
+    }
+
+    /// Answer the call `answer`'s id names, of a turn of the session `id` of the agent `agent`,
+    /// with `answer`, a [`MessageRole::Tool`] message. A call its turn waits on takes it as its
+    /// result, and the stream answered is `None`, as the turn goes on as it was. A call open
+    /// otherwise, detached or left by a process that ended, takes it as a
+    /// [`completion_message`], sent to the session as a user's message is, whose stream is
+    /// answered. Refused where no call of that id waits for an answer.
+    pub(crate) async fn answer(
+        &self,
+        agent: &str,
+        id: &str,
+        answer: Message,
+        model_key: Option<&str>,
+    ) -> Result<futures::stream::BoxStream<'static, anyhow::Result<MessageDeltaOutput>>, Error>
+    {
+        let call = (answer.id.clone()).ok_or_else(|| {
+            Error::InvalidArgs("a tool message answers the call of its id".into())
+        })?;
+        let waiting = self.answers.lock().unwrap().get(id).cloned();
+        if let Some(waiting) = waiting
+            && waiting.answer(&call, answer.clone())
+        {
+            return Ok(futures::stream::empty().boxed());
+        }
+        let mut session = self.get_session(agent, id).await?;
+        let open = open_calls(&session.state)
+            .into_iter()
+            .find(|open| open.id == call);
+        let open = open.ok_or_else(|| Refusal::NoOpenCall(call.clone()))?;
+        {
+            // A call with no result, left as its turn waited, is given a detached one's first.
+            let turns = self.turns.lock().await;
+            let unanswered = !(session.state.history.iter())
+                .any(|m| m.role == MessageRole::Tool && m.id.as_deref() == Some(&call));
+            if unanswered && !turns.contains_key(id) {
+                close_dangling_calls(&mut session.state.history);
+                self.store()
+                    .update_session(agent, &session)
+                    .await
+                    .map_err(Error::Store)?;
+            }
+        }
+        let message = completion_message(&call, &open.name, answer);
+        let deltas = self
+            .start_stream(agent, id, message, model_key, false)
+            .await?;
+        Ok(deltas.boxed())
     }
 
     /// What runs each call a turn of the session `id`, of the agent `agent`, detaches: a task of
