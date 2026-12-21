@@ -90,7 +90,7 @@ let agent = Agent::from_spec(spec, saved_messages).await?;
 </TabItem>
 </Tabs>
 
-A spec says what sandbox the agent works in (`sandbox`): the recipe of the image it is made of, what runs in it in the background, and how it is set up. A sandbox brings the shell and file tools without the spec listing them, and one with the `browser` abin the `browser` and `browser_screenshot` tools ([Use a browser](/docs/guides/using-browser/)). A tool the spec names itself, such as its own `shell`, is used in place of the sandbox's.
+A spec says what sandbox the agent works in (`sandbox`): the recipe of the image it is made of, what runs in it in the background, and how it is set up. A sandbox brings the shell and file tools without the spec listing them, and one with the `browser` abin the browser tools, `browser_navigate` and the others ([Use a browser](/docs/guides/using-browser/)). A tool the spec names itself, such as its own `shell`, is used in place of the sandbox's.
 
 The sandbox is made on the virtx server of the client given to `set_virtx` (`setVirtx` in Node.js); [Give an agent a sandbox](/docs/guides/sandbox/) covers what it can be made of.
 

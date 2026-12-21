@@ -11,7 +11,8 @@ use crate::console::Sandbox;
 /// `description` and `location` (its `SKILL.md`). Only frontmatter is included; the agent
 /// reads the body when it uses the skill.
 ///
-/// An abin's `SKILL.md` is at `/abin/skills/{name}/`; an abin without one is left out.
+/// An abin's `SKILL.md` is at `/abin/skills/{name}/`; an abin without one is left out, as is
+/// the `browser` abin, which the browser tools drive in its place.
 ///
 /// An `<available_skills>` XML block for Claude (trained on XML-tagged prompts), a
 /// Markdown list otherwise; `org` is the spec's model org, e.g. `"anthropic"`.
@@ -30,7 +31,10 @@ pub(super) async fn render_skills(
         .iter()
         .map(|dir| (format!("{}/SKILL.md", dir.trim_end_matches('/')), true))
         .collect();
-    for abin in abins {
+    for abin in abins
+        .iter()
+        .filter(|abin| *abin != crate::tool::BROWSER_ABIN)
+    {
         let location = abin_skill(abin);
         if !locations.iter().any(|(l, _)| *l == location) {
             locations.push((location, false));

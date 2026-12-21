@@ -5,7 +5,7 @@ description: "Let an agent drive the Chromium in its sandbox."
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
 
-An agent's browser is in its [sandbox](/docs/guides/sandbox/): virtx's `browser` abin, a headless Chromium driven by [agent-browser](https://github.com/vercel-labs/agent-browser). Put that abin in the `abins` of the spec's `sandbox`, and the agent gets the `browser` and `browser_screenshot` tools. The sandbox needs a network for pages outside it, and 2 GiB or more of memory, since Chromium takes a few hundred megabytes.
+An agent's browser is in its [sandbox](/docs/guides/sandbox/): virtx's `browser` abin, a headless Chromium driven by [agent-browser](https://github.com/vercel-labs/agent-browser). Put that abin in the `abins` of the spec's `sandbox`, and the agent gets a tool for each thing it does in the browser, listed below. The sandbox needs a network for pages outside it, and 2 GiB or more of memory, since Chromium takes a few hundred megabytes.
 
 <Tabs syncKey="lang">
 
@@ -132,14 +132,24 @@ An agent whose sandbox has no `browser` abin gets no browser tools. Closing the 
 
 ## The tools
 
-| Tool | What it does |
-|---|---|
-| `browser` | Runs one of the abin's commands, given as a list of arguments: `["open", "https://example.com"]`, `["snapshot", "-i"]`, `["click", "@e3"]`, `["fill", "@e2", "text"]`. It answers as `shell` does, with the command's output and exit code. |
-| `browser_screenshot` | The current page as an image, with `full` for its whole height and `annotate` to label each element with its ref. |
+| Tool | Arguments | What it does |
+|---|---|---|
+| `browser_navigate` | `url` | Opens a URL in the current tab. |
+| `browser_navigate_back` | | Goes back to the previous page. |
+| `browser_snapshot` | | The page as an accessibility tree, with a ref such as `e3` on each element it can act on. |
+| `browser_click` | `ref` | Clicks an element. |
+| `browser_type` | `ref`, `text`, `submit` | Clears an editable element and types into it, then presses Enter if `submit`. |
+| `browser_press_key` | `key` | Presses a key, such as `Enter`, or a combination, such as `Control+a`. |
+| `browser_select_option` | `ref`, `values` | Selects options in a select element, each by its value or label. |
+| `browser_hover` | `ref` | Moves the pointer over an element. |
+| `browser_scroll` | `direction`, `amount` | Scrolls the page `up`, `down`, `left` or `right`, 300 pixels unless `amount` says. |
+| `browser_wait_for` | `text`, `url` or `time` | Waits for text to appear, for the URL to match a pattern such as `**/dashboard`, or for a number of seconds. |
+| `browser_tabs` | `action`, `tab`, `url` | Lists the tabs, opens one at `url`, switches to one or closes one, each named by an id such as `t2` that the list gives. |
+| `browser_take_screenshot` | `full`, `annotate` | The page as an image, with `full` for its whole height and `annotate` to label each element with its ref. |
 
-What the commands are is in the abin's `SKILL.md`, which Ailoy lists in the system message as it does every abin's (see [Skills](/docs/guides/skills/)). In short, the agent opens a page, takes a snapshot, the page's accessibility tree with a ref such as `@e3` on what it can act on, acts on a ref, and takes a snapshot again after the page changes.
+In short, the agent opens a page, takes a snapshot, acts on a ref, and takes a snapshot again after the page changes: a ref is good only until then, and one the page no longer has is an error. A call with arguments its tool does not take is an error, and runs nothing. The calls of one message drive the browser one after another, in the order the model made them.
 
-Every command uses the same browser, with its tabs, cookies and refs, for as long as the sandbox's machine is up. A machine nothing runs in is parked after a few minutes, and the browser goes with it: the next command answers as a new browser would. The abin's own `state save` and `--state` keep a sign-in past that.
+Every tool uses the same browser, with its tabs, cookies and refs, for as long as the sandbox's machine is up. A machine nothing runs in is parked after a few minutes, and the browser goes with it: the next call answers as a new browser would.
 
 Screenshots count toward the images the history keeps, as in [How the image cap works](/docs/guides/truncation/#how-the-image-cap-works).
 

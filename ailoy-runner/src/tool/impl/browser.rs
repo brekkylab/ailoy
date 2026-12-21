@@ -1,12 +1,15 @@
-//! The `browser` abin of the sandbox, virtx's Chromium driven by agent-browser, as two tools:
-//! `browser` runs one of its commands, and `browser_screenshot` answers with what the page
-//! looks like as an image. The abin's `SKILL.md`, listed in the system message, says what the
-//! commands are.
+//! The `browser` abin of the sandbox, virtx's Chromium driven by agent-browser, as a tool for
+//! each thing done in it: `browser_navigate`, `browser_click` and the others of
+//! [`browser_tool_names`]. Each checks its args before it runs a command, and a command that
+//! fails is an error result, as a ref a page no longer has is.
 
-use super::{exec_result, image_mime};
+use futures::StreamExt as _;
+use virtx::Sandbox;
+
+use super::image_mime;
 use crate::{
-    datatype::Bytes,
-    message::{Message, Part, Role},
+    datatype::{Bytes, Value},
+    message::{FinishReason, Message, MessageOutput, Part, Role},
     tool::{ToolDesc, ToolDescBuilder, ToolFunc, ToolSet},
     tool_func,
 };
@@ -17,18 +20,40 @@ pub const BROWSER_ABIN: &str = "browser";
 /// How long one command may take: a page that never settles should not hold the turn.
 const TIMEOUT_MS: u64 = 120_000;
 
-/// `browser` and `browser_screenshot`, over the sandbox's `browser` abin.
+/// Each sandbox's browser, held by the call that drives it, by the sandbox's id. A sandbox has
+/// one browser, and the calls of one message run at once: each takes its turn, in the order
+/// it first asks, so that a click comes after the typing asked before it.
+static DRIVING: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// The browser of `sandbox`, once the calls that asked for it before have let it go.
+async fn drive(sandbox: &Sandbox) -> tokio::sync::OwnedMutexGuard<()> {
+    let browser = {
+        let mut driving = DRIVING.lock().unwrap();
+        driving.retain(|_, browser| browser.strong_count() > 0);
+        let held = driving.get(sandbox.id()).and_then(std::sync::Weak::upgrade);
+        held.unwrap_or_else(|| {
+            let browser = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+            driving.insert(sandbox.id().to_owned(), std::sync::Arc::downgrade(&browser));
+            browser
+        })
+    };
+    browser.lock_owned().await
+}
+
+/// The tools of [`browser_tool_names`], over the sandbox's `browser` abin.
 pub struct Browser;
 
 impl ToolSet for Browser {
     fn descs(&self) -> Vec<ToolDesc> {
-        vec![get_browser_tool_desc(), get_browser_screenshot_tool_desc()]
+        browser_tool_names().into_iter().map(desc).collect()
     }
 
     fn make(&self, name: &str) -> anyhow::Result<ToolFunc> {
         Ok(match name {
-            "browser" => get_browser_tool_func(),
-            "browser_screenshot" => get_browser_screenshot_tool_func(),
+            "browser_take_screenshot" => screenshot_tool_func(),
+            _ if browser_tool_names().contains(&name) => command_tool_func(name),
             _ => anyhow::bail!("'{name}' is no browser tool"),
         })
     }
@@ -36,92 +61,391 @@ impl ToolSet for Browser {
 
 /// The tools a spec using a browser brings.
 pub(crate) fn browser_tool_names() -> Vec<&'static str> {
-    vec!["browser", "browser_screenshot"]
+    vec![
+        "browser_navigate",
+        "browser_navigate_back",
+        "browser_snapshot",
+        "browser_click",
+        "browser_type",
+        "browser_press_key",
+        "browser_select_option",
+        "browser_hover",
+        "browser_scroll",
+        "browser_wait_for",
+        "browser_tabs",
+        "browser_take_screenshot",
+    ]
 }
 
-fn error_message(id: String, msg: impl Into<String>) -> Message {
-    Message::new(Role::Tool)
-        .with_contents([Part::value(crate::to_value!({ "error": msg.into() }))])
-        .with_id(id)
-}
-
-pub fn get_browser_tool_desc() -> ToolDesc {
-    ToolDescBuilder::new("browser")
-        .description(concat!(
-            "Run one command of the sandbox's `browser` (agent-browser driving Chromium), ",
-            "as its skill describes: `[\"open\", \"https://example.com\"]`, ",
-            "`[\"snapshot\", \"-i\"]`, `[\"click\", \"@e3\"]`, `[\"fill\", \"@e2\", \"text\"]`. ",
-            "Every command uses the same browser, with its tabs, cookies and refs. ",
-            "Take a new snapshot after anything changes the page.",
-        ))
-        .parameters(crate::to_value!({
-            "type": "object",
-            "properties": {
-                "args": {
+/// The tool `name` of [`browser_tool_names`], as a model is told of it.
+fn desc(name: &str) -> ToolDesc {
+    let r#ref = crate::to_value!({
+        "type": "string",
+        "description": "The element's ref, as the latest browser_snapshot gives it: `e3`"
+    });
+    let (about, properties, required): (&str, Value, &[&str]) = match name {
+        "browser_navigate" => (
+            "Open a URL in the current tab.",
+            crate::to_value!({"url": {"type": "string", "description": "The URL to open"}}),
+            &["url"],
+        ),
+        "browser_navigate_back" => ("Go back to the previous page.", crate::to_value!({}), &[]),
+        "browser_snapshot" => (
+            "Read the current page as an accessibility tree, each element that can be acted on \
+             with its ref. Take one again after anything changes the page: a ref is good only \
+             until then.",
+            crate::to_value!({}),
+            &[],
+        ),
+        "browser_click" => (
+            "Click an element.",
+            crate::to_value!({"ref": r#ref}),
+            &["ref"],
+        ),
+        "browser_type" => (
+            "Clear an editable element and type text into it.",
+            crate::to_value!({
+                "ref": r#ref,
+                "text": {"type": "string", "description": "The text to type"},
+                "submit": {"type": "boolean", "description": "Press Enter after typing"}
+            }),
+            &["ref", "text"],
+        ),
+        "browser_press_key" => (
+            "Press a key, or a combination of keys.",
+            crate::to_value!({"key": {
+                "type": "string",
+                "description": "The key, as `Enter`, `ArrowDown` or `a`, or a combination, as `Control+a`"
+            }}),
+            &["key"],
+        ),
+        "browser_select_option" => (
+            "Select options in a select element.",
+            crate::to_value!({
+                "ref": r#ref,
+                "values": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "The command and its arguments, each one string, without `browser` itself"
+                    "description": "The options to select, each by its value or its label"
                 }
-            },
-            "required": ["args"]
+            }),
+            &["ref", "values"],
+        ),
+        "browser_hover" => (
+            "Move the pointer over an element.",
+            crate::to_value!({"ref": r#ref}),
+            &["ref"],
+        ),
+        "browser_scroll" => (
+            "Scroll the page.",
+            crate::to_value!({
+                "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
+                "amount": {"type": "integer", "minimum": 1, "description": "How far, in pixels: 300 unless given"}
+            }),
+            &["direction"],
+        ),
+        "browser_wait_for" => (
+            "Wait for text to appear on the page, or for the URL to match a pattern, or for a \
+             time: exactly one of them.",
+            crate::to_value!({
+                "text": {"type": "string", "description": "The text to wait for"},
+                "url": {"type": "string", "description": "A URL pattern to wait for, as `**/dashboard`"},
+                "time": {"type": "number", "exclusiveMinimum": 0, "description": "The seconds to wait"}
+            }),
+            &[],
+        ),
+        "browser_tabs" => (
+            "List the browser's tabs, open a new one, switch to one, or close one. A tab is \
+             named by its id, as `t2`, which the list gives.",
+            crate::to_value!({
+                "action": {"type": "string", "enum": ["list", "new", "select", "close"]},
+                "tab": {"type": "string", "description": "The tab to switch to or close: the current one to close, unless given"},
+                "url": {"type": "string", "description": "The URL a new tab opens"}
+            }),
+            &["action"],
+        ),
+        _ => (
+            "See the current page as an image. Prefer browser_snapshot, which is smaller and \
+             says what can be acted on; take a screenshot for what only shows when seen: layout, \
+             images, charts.",
+            crate::to_value!({
+                "full": {"type": "boolean", "description": "The whole height of the page rather than what is in view"},
+                "annotate": {"type": "boolean", "description": "Label each element with its ref"}
+            }),
+            &[],
+        ),
+    };
+    ToolDescBuilder::new(name)
+        .description(about)
+        .parameters(crate::to_value!({
+            "type": "object",
+            "properties": properties,
+            "required": required.iter().map(|key| Value::from(*key)).collect::<Vec<_>>(),
+            "additionalProperties": false
         }))
         .build()
 }
 
-pub fn get_browser_tool_func() -> ToolFunc {
-    tool_func!(async |args: Value, sandbox: &Sandbox| -> Value {
-        let Some(items) = args.pointer("/args").and_then(|v| v.as_array()) else {
-            return crate::to_value!({
-                "stdout": "",
-                "stderr": "missing required parameter: args",
-                "exit_code": -1,
-                "phase": "validation"
-            });
-        };
-        let mut argv = vec![BROWSER_ABIN.to_owned()];
-        for item in items {
-            match item.as_str() {
-                Some(arg) => argv.push(arg.to_owned()),
-                None => {
-                    return crate::to_value!({
-                        "stdout": "",
-                        "stderr": "every one of args has to be a string",
-                        "exit_code": -1,
-                        "phase": "validation"
-                    });
-                }
-            }
+/// A call's args, checked against what its tool takes.
+struct Args<'a>(&'a indexmap::IndexMap<String, Value>);
+
+impl<'a> Args<'a> {
+    /// `args`, an object of no field but `taken`.
+    fn of(args: &'a Value, taken: &[&str]) -> Result<Self, String> {
+        let args = args.as_object().ok_or("the args are not an object")?;
+        match args.keys().find(|key| !taken.contains(&key.as_str())) {
+            Some(key) => Err(format!("`{key}` is no argument of this tool")),
+            None => Ok(Args(args)),
         }
-        exec_result(sandbox, argv, Some(TIMEOUT_MS)).await
+    }
+
+    /// The optional arg `key`, where it is given: `null` or `""` is not, as some models send
+    /// for each arg they leave out.
+    fn given(&self, key: &str) -> Option<&'a Value> {
+        let value = self.0.get(key)?;
+        (!value.is_null() && value.as_str() != Some("")).then_some(value)
+    }
+
+    fn optional_str(&self, key: &str) -> Result<Option<&'a str>, String> {
+        match self.given(key) {
+            None => Ok(None),
+            Some(value) => value
+                .as_str()
+                .map(Some)
+                .ok_or(format!("`{key}` is not a string")),
+        }
+    }
+
+    fn str(&self, key: &str) -> Result<Option<&'a str>, String> {
+        match self.0.get(key) {
+            None => Ok(None),
+            Some(value) => value
+                .as_str()
+                .map(Some)
+                .ok_or(format!("`{key}` is not a string")),
+        }
+    }
+
+    fn needed(&self, key: &str) -> Result<&'a str, String> {
+        self.str(key)?.ok_or(format!("`{key}` is missing"))
+    }
+
+    fn bool(&self, key: &str) -> Result<bool, String> {
+        match self.given(key) {
+            None => Ok(false),
+            Some(value) => value.as_bool().ok_or(format!("`{key}` is not a boolean")),
+        }
+    }
+
+    /// The ref `key` names, as the abin takes it: `@e3`.
+    fn r#ref(&self, key: &str) -> Result<String, String> {
+        let given = self.needed(key)?;
+        let id = given.strip_prefix('@').unwrap_or(given);
+        let digits = id.strip_prefix('e').filter(|n| !n.is_empty());
+        match digits.is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())) {
+            true => Ok(format!("@{id}")),
+            false => Err(format!(
+                "`{given}` is no ref: a snapshot names each as `e3`"
+            )),
+        }
+    }
+}
+
+/// The commands of the abin a call to the tool `name` with `args` runs, in order: an `Err` says
+/// what is wrong with the args.
+fn commands(name: &str, args: &Value) -> Result<Vec<Vec<String>>, String> {
+    let own = |words: &[&str]| {
+        words
+            .iter()
+            .map(|word| word.to_string())
+            .collect::<Vec<_>>()
+    };
+    let one = |words: Vec<String>| Ok(vec![words]);
+    match name {
+        "browser_navigate" => {
+            let args = Args::of(args, &["url"])?;
+            one(own(&["open", args.needed("url")?]))
+        }
+        "browser_navigate_back" => {
+            Args::of(args, &[])?;
+            one(own(&["back"]))
+        }
+        "browser_snapshot" => {
+            Args::of(args, &[])?;
+            one(own(&["snapshot"]))
+        }
+        "browser_click" | "browser_hover" => {
+            let args = Args::of(args, &["ref"])?;
+            let verb = if name == "browser_click" {
+                "click"
+            } else {
+                "hover"
+            };
+            one(vec![verb.to_owned(), args.r#ref("ref")?])
+        }
+        "browser_type" => {
+            let args = Args::of(args, &["ref", "text", "submit"])?;
+            let (r#ref, text) = (args.r#ref("ref")?, args.needed("text")?);
+            // What follows `--` is typed as it is, even where it looks like a flag.
+            let mut commands = vec![own(&["fill", &r#ref, "--", text])];
+            if args.bool("submit")? {
+                commands.push(own(&["press", "Enter"]));
+            }
+            Ok(commands)
+        }
+        "browser_press_key" => {
+            let args = Args::of(args, &["key"])?;
+            one(own(&["press", args.needed("key")?]))
+        }
+        "browser_select_option" => {
+            let args = Args::of(args, &["ref", "values"])?;
+            let r#ref = args.r#ref("ref")?;
+            let values = (args.0.get("values").and_then(Value::as_array))
+                .ok_or("`values` is missing, or not an array")?;
+            let values: Option<Vec<&str>> = values.iter().map(Value::as_str).collect();
+            let values = values.ok_or("each of `values` has to be a string")?;
+            if values.is_empty() {
+                return Err("`values` is empty".to_owned());
+            }
+            let mut words = vec!["select".to_owned(), r#ref];
+            words.extend(values.iter().map(|value| value.to_string()));
+            one(words)
+        }
+        "browser_scroll" => {
+            let args = Args::of(args, &["direction", "amount"])?;
+            let direction = args.needed("direction")?;
+            if !["up", "down", "left", "right"].contains(&direction) {
+                return Err(format!(
+                    "`{direction}` is no direction: up, down, left or right"
+                ));
+            }
+            let mut words = own(&["scroll", direction]);
+            if let Some(amount) = args.given("amount") {
+                let amount = (amount.as_unsigned().filter(|n| *n > 0))
+                    .ok_or("`amount` is not a positive integer")?;
+                words.push(amount.to_string());
+            }
+            one(words)
+        }
+        "browser_wait_for" => {
+            let args = Args::of(args, &["text", "url", "time"])?;
+            let words = match (
+                args.optional_str("text")?,
+                args.optional_str("url")?,
+                args.given("time"),
+            ) {
+                (Some(text), None, None) => own(&["wait", "--text", text]),
+                (None, Some(url), None) => own(&["wait", "--url", url]),
+                (None, None, Some(time)) => {
+                    let seconds = (time.as_float().filter(|s| *s > 0.0))
+                        .ok_or("`time` is not a positive number")?;
+                    own(&["wait", &((seconds * 1000.0).round() as u64).to_string()])
+                }
+                _ => return Err("give exactly one of `text`, `url` and `time`".to_owned()),
+            };
+            one(words)
+        }
+        "browser_tabs" => {
+            let args = Args::of(args, &["action", "tab", "url"])?;
+            let (tab, url) = (args.optional_str("tab")?, args.optional_str("url")?);
+            let words = match (args.needed("action")?, tab, url) {
+                ("list", None, None) => own(&["tab"]),
+                ("new", None, url) => own(&["tab", "new"])
+                    .into_iter()
+                    .chain(url.map(str::to_owned))
+                    .collect(),
+                ("select", Some(tab), None) => own(&["tab", tab]),
+                ("close", tab, None) => own(&["tab", "close"])
+                    .into_iter()
+                    .chain(tab.map(str::to_owned))
+                    .collect(),
+                ("list" | "new" | "select" | "close", ..) => {
+                    return Err("`select` takes a `tab`, `close` may, `new` may take a `url`, and `list` takes neither".to_owned());
+                }
+                (action, ..) => {
+                    return Err(format!(
+                        "`{action}` is no action: list, new, select or close"
+                    ));
+                }
+            };
+            one(words)
+        }
+        _ => Err(format!("'{name}' is no browser tool")),
+    }
+}
+
+/// The tool `name`, whose call runs the [`commands`] its args make, one after another, its
+/// result what the last printed: an error result where its args are wrong, which runs nothing,
+/// or where a command fails, which runs none after it.
+fn command_tool_func(name: &str) -> ToolFunc {
+    let name = name.to_owned();
+    ToolFunc::new_with_sandbox(move |args, id, sandbox| {
+        let commands = commands(&name, &args);
+        futures::stream::once(async move {
+            let message = match run(commands, sandbox).await {
+                Ok(text) => Message::new(Role::Tool).with_contents([Part::text(text)]),
+                Err(e) => {
+                    Message::new(Role::Tool).with_contents([Part::text(format!("error: {e}"))])
+                }
+            };
+            MessageOutput {
+                message: message.with_id(id),
+                finish_reason: FinishReason::Stop {},
+                usage: None,
+            }
+        })
+        .boxed()
     })
 }
 
-pub fn get_browser_screenshot_tool_desc() -> ToolDesc {
-    ToolDescBuilder::new("browser_screenshot")
-        .description(concat!(
-            "See the browser's current page as an image. ",
-            "Prefer `browser snapshot`, which is smaller and says what can be clicked; ",
-            "take a screenshot for what only shows when seen: layout, images, charts.",
-        ))
-        .parameters(crate::to_value!({
-            "type": "object",
-            "properties": {
-                "full": {
-                    "type": "boolean",
-                    "description": "The whole height of the page rather than what is in view"
-                },
-                "annotate": {
-                    "type": "boolean",
-                    "description": "Label each element with its ref, as `browser snapshot` names them"
-                }
-            }
-        }))
-        .build()
+/// Run `commands` of the abin in `sandbox`, answering what the last printed.
+async fn run(
+    commands: Result<Vec<Vec<String>>, String>,
+    sandbox: &Sandbox,
+) -> Result<String, String> {
+    let commands = commands?;
+    let _browser = drive(sandbox).await;
+    let mut printed = String::new();
+    for words in commands {
+        let argv = std::iter::once(BROWSER_ABIN.to_owned()).chain(words);
+        let out = crate::console::exec(sandbox, argv, Some(TIMEOUT_MS)).await;
+        let out = out.map_err(|e| e.to_string())?;
+        if out.timed_out {
+            return Err("the browser did not answer in time".to_owned());
+        }
+        if out.code != 0 {
+            let why = if out.stderr.trim().is_empty() {
+                &out.stdout
+            } else {
+                &out.stderr
+            };
+            return Err(why.trim().trim_start_matches('✗').trim().to_owned());
+        }
+        printed = out.stdout.trim().trim_start_matches('✓').trim().to_owned();
+    }
+    Ok(if printed.is_empty() {
+        "done".to_owned()
+    } else {
+        printed
+    })
 }
 
-pub fn get_browser_screenshot_tool_func() -> ToolFunc {
+fn error_message(id: String, msg: impl std::fmt::Display) -> Message {
+    Message::new(Role::Tool)
+        .with_contents([Part::text(format!("error: {msg}"))])
+        .with_id(id)
+}
+
+/// `browser_take_screenshot`: the page as an image, with the legend of its labels where asked.
+fn screenshot_tool_func() -> ToolFunc {
     tool_func!(
         async |args: Value, id: String, sandbox: &Sandbox| -> Message {
+            if let Err(e) = Args::of(&args, &["full", "annotate"])
+                .and_then(|a| a.bool("full").and(a.bool("annotate")))
+            {
+                return error_message(id, e);
+            }
+            let _browser = drive(sandbox).await;
             let path = format!("/tmp/ailoy-screenshot-{}.png", uuid::Uuid::new_v4());
             let mut argv = vec![BROWSER_ABIN.to_owned(), "screenshot".into(), path.clone()];
             for flag in ["full", "annotate"] {
@@ -206,47 +530,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_browser_passes_each_arg_as_it_is() {
-        let sandbox = sandbox_with_fake_browser().await;
-        let args = to_value!({ "args": ["fill", "@e2", "two words; $HOME"] });
-        let out = get_browser_tool_func()
-            .call(args, "1", &sandbox)
-            .next()
-            .await
-            .unwrap()
-            .message;
-        let value = out.contents[0].as_value().unwrap();
-        assert_eq!(
-            value.pointer("/stdout").and_then(|v| v.as_str()),
-            Some("fill\n@e2\ntwo words; $HOME\n")
-        );
-        assert_eq!(
-            value.pointer("/exit_code").and_then(|v| v.as_integer()),
-            Some(0)
-        );
-    }
-
-    #[tokio::test]
-    async fn test_browser_without_args_is_refused() {
-        let sandbox = test_sandbox().await;
-        let out = get_browser_tool_func()
-            .call(to_value!({}), "1", &sandbox)
-            .next()
-            .await
-            .unwrap()
-            .message;
-        let value = out.contents[0].as_value().unwrap();
-        assert_eq!(
-            value.pointer("/phase").and_then(|v| v.as_str()),
-            Some("validation")
-        );
-    }
-
-    #[tokio::test]
     async fn test_screenshot_is_an_image_with_its_legend() {
         let sandbox = sandbox_with_fake_browser().await;
         let args = to_value!({ "annotate": true });
-        let out = get_browser_screenshot_tool_func()
+        let out = screenshot_tool_func()
             .call(args, "1", &sandbox)
             .next()
             .await

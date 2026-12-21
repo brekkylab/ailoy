@@ -40,8 +40,8 @@ pub struct AgentSpec {
 
     /// The sandbox each of the agent's sessions works in; none, for an agent without one. It
     /// brings a shell and file tools there, in the style of the model's org, but for any `tools`
-    /// names itself; and with virtx's `browser` abin among its `abins`, the `browser` and
-    /// `browser_screenshot` tools.
+    /// names itself; and with virtx's `browser` abin among its `abins`, the browser tools:
+    /// `browser_navigate`, `browser_click` and the others.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<serde_json::Value>")]
     pub sandbox: Option<SandboxSpec>,
