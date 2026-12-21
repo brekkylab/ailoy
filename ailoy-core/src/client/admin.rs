@@ -9,8 +9,8 @@ use http_over_x::{
 
 use crate::{
     agent::{
-        AgentListOutputItem, AgentPutArgs, AgentState, PROJECT_HEADER, SessionCreateArgs,
-        SessionEvent, SessionListOutputItem,
+        AgentListOutputItem, AgentPutArgs, AgentState, AgentVersionListOutputItem, PROJECT_HEADER,
+        SessionCreateArgs, SessionEvent, SessionListOutputItem, SessionVersionArgs,
     },
     message::{Message, MessageDeltaOutput},
     model::{ModelKeyPutArgs, ModelListOutputItem},
@@ -257,6 +257,25 @@ impl Client {
         self.inner.get(&path).await
     }
 
+    /// Every version kept of the agent `name`, oldest first.
+    pub async fn list_agent_versions(
+        &self,
+        name: impl AsRef<str>,
+    ) -> Result<Vec<AgentVersionListOutputItem>, Error> {
+        let path = format!("/agents/{}/versions/", segment(name.as_ref()));
+        self.inner.get(&path).await
+    }
+
+    /// The agent `name` as its version `version` is.
+    pub async fn get_agent_version(
+        &self,
+        name: impl AsRef<str>,
+        version: u64,
+    ) -> Result<AgentListOutputItem, Error> {
+        let path = format!("/agents/{}/versions/{version}", segment(name.as_ref()));
+        self.inner.get(&path).await
+    }
+
     /// Keep the agent `name` no longer, nor its sessions and their sandboxes.
     pub async fn remove_agent(&self, name: impl AsRef<str>) -> Result<(), Error> {
         let path = format!("/agents/{}", segment(name.as_ref()));
@@ -294,6 +313,21 @@ impl Client {
         let (agent, id) = (segment(agent.as_ref()), segment(id.as_ref()));
         let path = format!("/agents/{agent}/sessions/{id}");
         self.inner.get(&path).await
+    }
+
+    /// Run the session `id` of the agent `agent` as the agent's version `version` from its next
+    /// turn on, its sandbox kept. Refused while it has a turn running.
+    pub async fn set_session_version(
+        &self,
+        agent: impl AsRef<str>,
+        id: impl AsRef<str>,
+        version: u64,
+    ) -> Result<AgentState, Error> {
+        let (agent, id) = (segment(agent.as_ref()), segment(id.as_ref()));
+        let path = format!("/agents/{agent}/sessions/{id}/version");
+        self.inner
+            .post(&path, &SessionVersionArgs { version })
+            .await
     }
 
     /// Keep the session `id` of the agent `agent` no longer, nor its sandbox.

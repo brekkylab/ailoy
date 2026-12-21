@@ -33,6 +33,11 @@ pub struct AgentState {
     /// then: a tool changes a file only as this remembers it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub files: BTreeMap<String, SeenFile>,
+
+    /// The version of its agent its turns run as, on a server that keeps versions: the
+    /// latest as it started, or as its first turn began where it started before any was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_version: Option<u64>,
 }
 
 impl Default for AgentState {
@@ -44,6 +49,7 @@ impl Default for AgentState {
             sandbox_id: None,
             queue: Vec::new(),
             files: BTreeMap::new(),
+            agent_version: None,
         }
     }
 }
@@ -99,6 +105,14 @@ impl SessionCreateArgs {
         self.user = Some(user.into());
         self
     }
+}
+
+/// What moving a session to another version of its agent takes:
+/// `POST /agents/{name}/sessions/{id}/version`'s body.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SessionVersionArgs {
+    /// The version its turns run as from its next.
+    pub version: u64,
 }
 
 /// What an app starting a session takes: `POST /sessions/`'s body.

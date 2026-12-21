@@ -234,6 +234,13 @@ impl AgentListOutputItem {
     }
 }
 
+/// A version of an agent, as the server lists it: one is kept each time the agent is put.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct AgentVersionListOutputItem {
+    /// Its number, from 1, one more than the version before it.
+    pub version: u64,
+}
+
 /// The sandbox each of an agent's sessions works in: the image it is made of, what runs in it
 /// in the background, and the rest of what virtx's `POST /sandboxes/` takes, but a name, which
 /// one session's sandbox alone could have.

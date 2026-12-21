@@ -13,8 +13,8 @@ use std::{
 
 use ailoy_core::{
     agent::{
-        AgentListOutputItem, AgentPutArgs, AgentState, Refusal, SandboxSpec, SessionEvent,
-        SessionListOutputItem,
+        AgentListOutputItem, AgentPutArgs, AgentState, AgentVersionListOutputItem, Refusal,
+        SandboxSpec, SessionEvent, SessionListOutputItem,
     },
     message::{Message, MessageDeltaOutput, Role as MessageRole},
     model::{ModelKeyProvider, ModelListOutputItem, ThinkingEffort},
@@ -548,9 +548,10 @@ impl Project {
             .collect())
     }
 
-    /// Keep the agent `args` describes under `name`: refused where it names a model or a tool
-    /// this project is not provided, or a thinking effort this version does not know.
-    pub async fn put_agent(&self, name: &str, args: &AgentPutArgs) -> Result<(), Error> {
+    /// Keep the agent `args` describes under `name` as its next version, answered: refused where
+    /// it names a model or a tool this project is not provided, or a thinking effort this
+    /// version does not know.
+    pub async fn put_agent(&self, name: &str, args: &AgentPutArgs) -> Result<u64, Error> {
         let options = args.spec.model_options.as_ref();
         if let Some(ThinkingEffort::Other(effort)) =
             options.and_then(|o| o.thinking_effort.as_ref())
@@ -571,7 +572,52 @@ impl Project {
         Ok(args.ok_or_else(|| Refusal::NoAgent(name.to_owned()))?)
     }
 
-    /// Keep the agent `name` no longer, nor its sessions, removing their sandboxes.
+    /// Every version kept of the agent `name`, oldest first.
+    pub async fn list_agent_versions(
+        &self,
+        name: &str,
+    ) -> Result<Vec<AgentVersionListOutputItem>, Error> {
+        let versions = self.store().list_agent_versions(name).await;
+        let versions = versions.map_err(Error::Store)?;
+        let versions = versions.ok_or_else(|| Refusal::NoAgent(name.to_owned()))?;
+        let versions = versions.into_iter();
+        Ok(versions
+            .map(|version| AgentVersionListOutputItem { version })
+            .collect())
+    }
+
+    /// The agent `name` as its version `version` is.
+    pub async fn get_agent_version(&self, name: &str, version: u64) -> Result<AgentPutArgs, Error> {
+        let args = self.store().get_agent_version(name, version).await;
+        match args.map_err(Error::Store)? {
+            Some(args) => Ok(args),
+            None => {
+                self.get_agent(name).await?;
+                Err(Refusal::NoAgentVersion(name.to_owned(), version).into())
+            }
+        }
+    }
+
+    /// The agent `name` as its version `version` is, or its latest with none: with the number of
+    /// the version answered.
+    async fn agent_as(
+        &self,
+        name: &str,
+        version: Option<u64>,
+    ) -> Result<(u64, AgentPutArgs), Error> {
+        let version = match version {
+            Some(version) => version,
+            None => {
+                let versions = self.store().list_agent_versions(name).await;
+                let versions = versions.map_err(Error::Store)?.unwrap_or_default();
+                let latest = versions.last().copied();
+                latest.ok_or_else(|| Refusal::NoAgent(name.to_owned()))?
+            }
+        };
+        Ok((version, self.get_agent_version(name, version).await?))
+    }
+
+    /// Keep the agent `name` no longer, nor its versions and sessions, removing their sandboxes.
     pub async fn remove_agent(&self, name: &str) -> Result<(), Error> {
         let sessions = self
             .store()
@@ -741,22 +787,24 @@ impl Project {
         Ok(())
     }
 
-    /// Start a session of the agent `agent`, of `user`, with `history`, working in the sandbox
-    /// its spec names, made as [`make_sandbox`](Self::make_sandbox) makes it.
+    /// Start a session of the agent `agent`, of `user`, with `history`, its turns run as the
+    /// agent's latest version, working in the sandbox its spec names, made as
+    /// [`make_sandbox`](Self::make_sandbox) makes it.
     pub async fn create_session(
         &self,
         agent: &str,
         history: Vec<Message>,
         user: Option<String>,
     ) -> Result<AgentState, Error> {
-        let spec = self.get_agent(agent).await?.spec;
-        let sandbox = match spec.sandbox_of(&self.name, user.as_deref())? {
+        let (version, args) = self.agent_as(agent, None).await?;
+        let sandbox = match args.spec.sandbox_of(&self.name, user.as_deref())? {
             Some(sandbox) => Some(self.make_sandbox(&sandbox).await?),
             None => None,
         };
 
         let mut state = AgentState::new().with_history(history);
         state.sandbox_id = sandbox.as_ref().map(|sandbox| sandbox.id().to_owned());
+        state.agent_version = Some(version);
         let session = SessionRecord::new(state, user);
         let kept = self.store().create_session(agent, &session).await;
         match (&kept, sandbox) {
@@ -793,6 +841,30 @@ impl Project {
             .await
             .map_err(Error::Store)?;
         Ok(session.ok_or_else(|| Refusal::NoSession(id.to_owned()))?)
+    }
+
+    /// Run the session `id` of the agent `agent` as the agent's version `version` from its next
+    /// turn on, answering its state: refused while it has a turn running. Its sandbox stays as
+    /// it was made.
+    pub async fn set_session_version(
+        &self,
+        agent: &str,
+        id: &str,
+        version: u64,
+    ) -> Result<AgentState, Error> {
+        // Held so that no turn begins as the session's version is changed.
+        let turns = self.turns.lock().await;
+        if turns.contains_key(id) {
+            return Err(Refusal::Running(id.to_owned()).into());
+        }
+        let mut session = self.get_session(agent, id).await?;
+        self.get_agent_version(agent, version).await?;
+        session.state.agent_version = Some(version);
+        let kept = self.store().update_session(agent, &session).await;
+        match kept.map_err(Error::Store)? {
+            true => Ok(session.state),
+            false => Err(Refusal::NoSession(id.to_owned()).into()),
+        }
     }
 
     /// Keep the session `id` of the agent `agent` no longer, and remove its sandbox.
@@ -966,7 +1038,7 @@ impl Project {
     async fn begin_turn(
         &self,
         agent: &str,
-        session: SessionRecord,
+        mut session: SessionRecord,
         model_key: Option<&str>,
     ) -> Result<Turn, Error> {
         // The turn's span, its sandbox reached and its runtime made in it, then its model's
@@ -986,7 +1058,7 @@ impl Project {
             span.record("enduser.id", user.as_str());
         }
         let made = self
-            .runtime(agent, &session, model_key)
+            .runtime(agent, &mut session, model_key)
             .instrument(span.clone())
             .await;
         match made {
@@ -1218,14 +1290,16 @@ impl Project {
         }
     }
 
-    /// The runtime of a turn of `session`, of the agent `agent`.
+    /// The runtime of a turn of `session`, of the agent `agent`, as the version the session
+    /// runs as: the latest, kept as the session's, where it has none.
     async fn runtime(
         &self,
         agent: &str,
-        session: &SessionRecord,
+        session: &mut SessionRecord,
         model_key: Option<&str>,
     ) -> Result<AgentRuntime, Error> {
-        let args = self.get_agent(agent).await?;
+        let (version, args) = self.agent_as(agent, session.state.agent_version).await?;
+        session.state.agent_version = Some(version);
         let model_key = match args.model_key_provider {
             ModelKeyProvider::Project => None,
             ModelKeyProvider::Client => Some(model_key.ok_or(Error::NoModelKey)?),

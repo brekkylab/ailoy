@@ -35,17 +35,29 @@ impl SessionRecord {
 /// the server chooses. An `Err` is the store's own failure, not a refusal: what is not there is
 /// `None`, or `false`.
 pub trait AgentStore: Send + Sync {
-    /// Keep the agent `args` describes under `name`, in place of one already there, whose
-    /// sessions stay.
-    fn put_agent<'a>(&'a self, name: &'a str, args: &'a AgentPutArgs) -> BoxFuture<'a, Result<()>>;
+    /// Keep the agent `args` describes under `name` as its next version, answered: 1 for a
+    /// new name, one more than its latest otherwise. Its sessions and earlier versions stay.
+    fn put_agent<'a>(&'a self, name: &'a str, args: &'a AgentPutArgs)
+    -> BoxFuture<'a, Result<u64>>;
 
-    /// The agent kept under `name`.
+    /// The agent kept under `name`, as its latest version is.
     fn get_agent<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Option<AgentPutArgs>>>;
+
+    /// The number of every version kept of the agent `name`, oldest first: `None` where there is
+    /// no such agent.
+    fn list_agent_versions<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Option<Vec<u64>>>>;
+
+    /// The version `version` of the agent `name`.
+    fn get_agent_version<'a>(
+        &'a self,
+        name: &'a str,
+        version: u64,
+    ) -> BoxFuture<'a, Result<Option<AgentPutArgs>>>;
 
     /// Every agent kept, in the order each name was first put.
     fn list_agents(&self) -> BoxFuture<'_, Result<Vec<(String, AgentPutArgs)>>>;
 
-    /// Keep the agent `name` no longer, nor its sessions, which are answered, for their
+    /// Keep the agent `name` no longer, nor its versions and sessions, which are answered, for their
     /// sandboxes to be removed.
     fn remove_agent<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Vec<SessionRecord>>>;
 
@@ -159,10 +171,18 @@ pub struct MemoryStore {
     webhooks: Mutex<IndexMap<String, WebhookPutArgs>>,
 }
 
-/// An agent kept in memory, and its sessions by id.
+/// An agent kept in memory: its versions, version `n` at `n - 1`, and its sessions by id.
 struct Kept {
-    args: AgentPutArgs,
+    versions: Vec<AgentPutArgs>,
     sessions: IndexMap<String, SessionRecord>,
+}
+
+impl Kept {
+    fn latest(&self) -> &AgentPutArgs {
+        self.versions
+            .last()
+            .expect("an agent has a version once put")
+    }
 }
 
 impl MemoryStore {
@@ -177,30 +197,44 @@ impl MemoryStore {
 }
 
 impl AgentStore for MemoryStore {
-    fn put_agent<'a>(&'a self, name: &'a str, args: &'a AgentPutArgs) -> BoxFuture<'a, Result<()>> {
-        self.with(|agents| match agents.get_mut(name) {
-            Some(kept) => kept.args = args.clone(),
-            None => {
-                let sessions = IndexMap::new();
-                agents.insert(
-                    name.to_owned(),
-                    Kept {
-                        args: args.clone(),
-                        sessions,
-                    },
-                );
-            }
+    fn put_agent<'a>(
+        &'a self,
+        name: &'a str,
+        args: &'a AgentPutArgs,
+    ) -> BoxFuture<'a, Result<u64>> {
+        self.with(|agents| {
+            let kept = agents.entry(name.to_owned()).or_insert_with(|| Kept {
+                versions: Vec::new(),
+                sessions: IndexMap::new(),
+            });
+            kept.versions.push(args.clone());
+            kept.versions.len() as u64
         })
     }
 
     fn get_agent<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Option<AgentPutArgs>>> {
-        self.with(|agents| agents.get(name).map(|kept| kept.args.clone()))
+        self.with(|agents| agents.get(name).map(|kept| kept.latest().clone()))
+    }
+
+    fn list_agent_versions<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Option<Vec<u64>>>> {
+        self.with(|agents| Some((1..=agents.get(name)?.versions.len() as u64).collect()))
+    }
+
+    fn get_agent_version<'a>(
+        &'a self,
+        name: &'a str,
+        version: u64,
+    ) -> BoxFuture<'a, Result<Option<AgentPutArgs>>> {
+        self.with(|agents| {
+            let at = usize::try_from(version.checked_sub(1)?).ok()?;
+            agents.get(name)?.versions.get(at).cloned()
+        })
     }
 
     fn list_agents(&self) -> BoxFuture<'_, Result<Vec<(String, AgentPutArgs)>>> {
         self.with(|agents| {
             (agents.iter())
-                .map(|(name, kept)| (name.clone(), kept.args.clone()))
+                .map(|(name, kept)| (name.clone(), kept.latest().clone()))
                 .collect()
         })
     }

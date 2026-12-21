@@ -5,8 +5,12 @@ use std::fmt;
 pub enum Refusal {
     /// No agent is kept under this name.
     NoAgent(String),
+    /// The agent of this name keeps no version of this number.
+    NoAgentVersion(String, u64),
     /// The agent has no session of this id.
     NoSession(String),
+    /// The session of this id has a turn running, which the change would cut into.
+    Running(String),
     /// A spec names this tool, and nothing provides it.
     NoTool(String),
     /// A spec names a model of this org, and nothing makes its models.
@@ -22,7 +26,11 @@ impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Refusal::NoAgent(name) => write!(f, "there is no agent '{name}'"),
+            Refusal::NoAgentVersion(name, version) => {
+                write!(f, "the agent '{name}' has no version {version}")
+            }
             Refusal::NoSession(id) => write!(f, "the agent has no session '{id}'"),
+            Refusal::Running(id) => write!(f, "the session '{id}' has a turn running"),
             Refusal::NoTool(name) => write!(f, "nothing provides the tool '{name}'"),
             Refusal::NoModel(org) => write!(f, "nothing makes the models of '{org}'"),
             Refusal::NoClientKey(org) => {

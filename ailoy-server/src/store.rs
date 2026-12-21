@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! <root>/agents/<name>/agent.json
+//! <root>/agents/<name>/versions/<n>.json
 //! <root>/agents/<name>/sessions/<id>.json
 //! <root>/mcp-servers/<name>.json
 //! <root>/model-keys/<org>.json
@@ -35,12 +36,29 @@ pub struct FileStore {
     writing: Mutex<()>,
 }
 
-/// An agent as its file holds it.
+/// An agent as its file holds it, as its latest version is.
 #[derive(Serialize, Deserialize)]
 struct AgentFile {
     name: String,
     /// When it was first put, in nanoseconds since the Unix epoch: the agents are listed so.
     created: u128,
+    args: AgentPutArgs,
+    /// The number of its latest version; 0 in a file written before versions were kept, whose
+    /// `args` are then its version 1, with no file of its own.
+    #[serde(default)]
+    version: u64,
+}
+
+impl AgentFile {
+    fn version(&self) -> u64 {
+        self.version.max(1)
+    }
+}
+
+/// A version of an agent as its file holds it.
+#[derive(Serialize, Deserialize)]
+struct AgentVersionFile {
+    version: u64,
     args: AgentPutArgs,
 }
 
@@ -120,6 +138,12 @@ fn agent_dir(root: &Path, name: &str) -> PathBuf {
 
 fn agent_path(root: &Path, name: &str) -> PathBuf {
     agent_dir(root, name).join("agent.json")
+}
+
+fn version_path(root: &Path, name: &str, version: u64) -> PathBuf {
+    agent_dir(root, name)
+        .join("versions")
+        .join(format!("{version}.json"))
 }
 
 fn sessions_dir(root: &Path, agent: &str) -> PathBuf {
@@ -237,19 +261,39 @@ impl AgentStore for FileStore {
         &'a self,
         name: &'a str,
         args: &'a AgentPutArgs,
-    ) -> BoxFuture<'a, anyhow::Result<()>> {
+    ) -> BoxFuture<'a, anyhow::Result<u64>> {
         let (name, args) = (name.to_owned(), args.clone());
         self.run(true, move |root| {
             let path = agent_path(root, &name);
-            let created = read::<AgentFile>(&path)?.map_or_else(now, |kept| kept.created);
+            let (created, version) = match read::<AgentFile>(&path)? {
+                Some(kept) => {
+                    let next = (kept.created, kept.version() + 1);
+                    if kept.version == 0 {
+                        let first = AgentVersionFile {
+                            version: 1,
+                            args: kept.args,
+                        };
+                        write(&version_path(root, &name, 1), &first)?;
+                    }
+                    next
+                }
+                None => (now(), 1),
+            };
+            let file = AgentVersionFile {
+                version,
+                args: args.clone(),
+            };
+            write(&version_path(root, &name, version), &file)?;
             write(
                 &path,
                 &AgentFile {
                     name,
                     created,
                     args,
+                    version,
                 },
-            )
+            )?;
+            Ok(version)
         })
     }
 
@@ -261,6 +305,42 @@ impl AgentStore for FileStore {
         self.run(false, move |root| {
             let kept = read::<AgentFile>(&agent_path(root, &name))?;
             Ok(kept.map(|kept| kept.args))
+        })
+    }
+
+    fn list_agent_versions<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> BoxFuture<'a, anyhow::Result<Option<Vec<u64>>>> {
+        let name = name.to_owned();
+        self.run(false, move |root| {
+            let Some(kept) = read::<AgentFile>(&agent_path(root, &name))? else {
+                return Ok(None);
+            };
+            if kept.version == 0 {
+                return Ok(Some(vec![1]));
+            }
+            let files: Vec<AgentVersionFile> = read_all(&agent_dir(root, &name).join("versions"))?;
+            let mut versions: Vec<u64> = files.into_iter().map(|file| file.version).collect();
+            versions.sort_unstable();
+            Ok(Some(versions))
+        })
+    }
+
+    fn get_agent_version<'a>(
+        &'a self,
+        name: &'a str,
+        version: u64,
+    ) -> BoxFuture<'a, anyhow::Result<Option<AgentPutArgs>>> {
+        let name = name.to_owned();
+        self.run(false, move |root| {
+            if let Some(file) = read::<AgentVersionFile>(&version_path(root, &name, version))? {
+                return Ok(Some(file.args));
+            }
+            let kept = read::<AgentFile>(&agent_path(root, &name))?;
+            Ok(kept
+                .filter(|kept| kept.version == 0 && version == 1)
+                .map(|kept| kept.args))
         })
     }
 

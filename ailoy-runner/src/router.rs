@@ -8,8 +8,9 @@ use std::{convert::Infallible, sync::Arc};
 
 use ailoy_core::{
     agent::{
-        AgentListOutputItem, AgentPutArgs, AgentState, AppSessionCreateArgs, DEFAULT_PROJECT,
-        PROJECT_HEADER, Refusal, SessionCreateArgs, SessionListOutputItem,
+        AgentListOutputItem, AgentPutArgs, AgentState, AgentVersionListOutputItem,
+        AppSessionCreateArgs, DEFAULT_PROJECT, PROJECT_HEADER, Refusal, SessionCreateArgs,
+        SessionListOutputItem, SessionVersionArgs,
     },
     message::Message,
     model::{INTERRUPT_HEADER, MODEL_KEY_HEADER, ModelKeyPutArgs, ModelListOutputItem},
@@ -92,6 +93,8 @@ pub fn admin_router(projects: Arc<Projects>) -> Router {
             "/agents/{name}",
             get(get_agent).put(put_agent).delete(remove_agent),
         )
+        .route("/agents/{name}/versions/", get(list_agent_versions))
+        .route("/agents/{name}/versions/{version}", get(get_agent_version))
         .route(
             "/agents/{name}/sessions/",
             post(create_session).get(list_sessions),
@@ -102,6 +105,10 @@ pub fn admin_router(projects: Arc<Projects>) -> Router {
         )
         .route("/agents/{name}/sessions/{id}/cancel", post(cancel))
         .route("/agents/{name}/sessions/{id}/events", get(subscribe))
+        .route(
+            "/agents/{name}/sessions/{id}/version",
+            post(set_session_version),
+        )
         .with_state(projects)
 }
 
@@ -132,9 +139,10 @@ impl From<Error> for Refused {
     fn from(error: Error) -> Self {
         let message = error.to_string();
         let (status, code) = match &error {
-            Error::Refused(Refusal::NoAgent(_) | Refusal::NoSession(_)) => {
-                (StatusCode::NOT_FOUND, "not_found")
-            }
+            Error::Refused(
+                Refusal::NoAgent(_) | Refusal::NoAgentVersion(..) | Refusal::NoSession(_),
+            ) => (StatusCode::NOT_FOUND, "not_found"),
+            Error::Refused(Refusal::Running(_)) => (StatusCode::CONFLICT, "running"),
             Error::Refused(Refusal::NoTool(_)) => {
                 (StatusCode::UNPROCESSABLE_ENTITY, "unknown_tool")
             }
@@ -390,6 +398,21 @@ async fn get_agent(
     Ok(Json(AgentListOutputItem::new(name, args)))
 }
 
+async fn list_agent_versions(
+    project: Project,
+    Path(name): Path<String>,
+) -> Result<Json<Vec<AgentVersionListOutputItem>>, Refused> {
+    Ok(Json(project.list_agent_versions(&name).await?))
+}
+
+async fn get_agent_version(
+    project: Project,
+    Path((name, version)): Path<(String, u64)>,
+) -> Result<Json<AgentListOutputItem>, Refused> {
+    let args = project.get_agent_version(&name, version).await?;
+    Ok(Json(AgentListOutputItem::new(name, args)))
+}
+
 async fn remove_agent(project: Project, Path(name): Path<String>) -> Result<StatusCode, Refused> {
     project.remove_agent(&name).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -419,6 +442,19 @@ async fn get_session(
     Path((agent, id)): Path<(String, String)>,
 ) -> Result<Json<AgentState>, Refused> {
     Ok(Json(project.get_session(&agent, &id).await?.state))
+}
+
+async fn set_session_version(
+    project: Project,
+    Path((agent, id)): Path<(String, String)>,
+    body: Bytes,
+) -> Result<Json<AgentState>, Refused> {
+    let args: SessionVersionArgs = Refused::args(&body)?;
+    Ok(Json(
+        project
+            .set_session_version(&agent, &id, args.version)
+            .await?,
+    ))
 }
 
 async fn remove_session(
