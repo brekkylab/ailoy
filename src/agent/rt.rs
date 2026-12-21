@@ -166,21 +166,32 @@ impl Agent {
         }
     }
 
-    /// Commit the model's `output` to the history, noting its input size for
-    /// [`manage_context`](Self::manage_context).
-    fn commit(&mut self, output: &MessageOutput) {
+    /// Commit the model's `output` to the history and return whether it was added, noting its
+    /// input size for [`manage_context`](Self::manage_context) either way. A reply with nothing
+    /// in it (a refusal, or a cut-off inside its only tool call) is left out, so no backend is
+    /// asked to send an empty assistant message on the next call.
+    fn commit(&mut self, output: &MessageOutput) -> bool {
         if let Some(usage) = &output.usage {
             self.state.last_input_tokens = Some(usage.input_tokens);
         }
-        self.state.history.push(output.message.clone());
+        let message = &output.message;
+        let empty = message.contents.is_empty()
+            && message.tool_calls.as_ref().is_none_or(Vec::is_empty)
+            && message.thinking.as_ref().is_none_or(String::is_empty)
+            && message.signature.is_none();
+        if !empty {
+            self.state.history.push(message.clone());
+        }
+        !empty
     }
 
     /// Run one turn, yielding each model message and tool result as it completes.
     ///
-    /// If the model fails before its first message of the turn, `query` is taken back out
-    /// of the history, so the agent can be run again. What the model's API refuses in a tool
-    /// result goes back to the model as an error saying so, once per batch. A reply the
-    /// model's output limit cut short is yielded and then ends the turn with an error.
+    /// If the model fails before its first message of the turn, or that message has nothing
+    /// in it, `query` is taken back out of the history, so the agent can be run again. What
+    /// the model's API refuses in a tool result goes back to the model as an error saying so,
+    /// once per batch. A reply the model's output limit cut short is yielded and then ends the
+    /// turn with an error.
     pub fn run(
         &mut self,
         query: impl Into<Message>,
@@ -213,8 +224,12 @@ impl Agent {
                     }
                 };
                 refused = None;
-                self.commit(&output);
-                committed = true;
+                if self.commit(&output) {
+                    committed = true;
+                } else if !committed {
+                    // Nothing of the turn reached the history: take the query back out too.
+                    self.state.history.pop();
+                }
 
                 let calls = tool_calls(&output);
                 let cut_off = matches!(output.finish_reason, FinishReason::Length {});
@@ -284,8 +299,12 @@ impl Agent {
                     }
                 };
                 refused = None;
-                self.commit(&output);
-                committed = true;
+                if self.commit(&output) {
+                    committed = true;
+                } else if !committed {
+                    // Nothing of the turn reached the history: take the query back out too.
+                    self.state.history.pop();
+                }
                 if matches!(output.finish_reason, FinishReason::Length {}) {
                     Err(anyhow::anyhow!(CUT_OFF))?;
                 }
@@ -1142,6 +1161,89 @@ mod tests {
         let deltas: Vec<_> = agent.run_stream(user("go on")).collect().await;
         assert!(deltas.iter().all(Result::is_ok));
         assert_eq!(text_of(agent.history().last().unwrap()), "rest");
+    }
+
+    fn empty(finish_reason: FinishReason) -> anyhow::Result<MessageOutput> {
+        Ok(MessageOutput {
+            message: Message::new(Role::Assistant),
+            finish_reason,
+            usage: None,
+        })
+    }
+
+    /// A reply with nothing in it, as when a refusal or the output limit cuts the model off
+    /// inside its only tool call, stays out of the history, and so does the query it answered.
+    #[tokio::test]
+    async fn test_an_empty_reply_is_left_out_of_the_history() {
+        let refusal = FinishReason::Refusal {
+            reason: "refusal".into(),
+        };
+        let (_, spec) = scripted("test-agent-empty-refusal", [empty(refusal.clone())]);
+        let mut agent = Agent::try_new(spec).await.unwrap();
+        let outputs: Vec<_> = agent.run(user("hi")).collect().await;
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs[0].as_ref().unwrap().finish_reason, refusal);
+        assert_eq!(roles(agent.history()), [Role::System]);
+
+        let (_, spec) = scripted("test-agent-empty-cut-off", [empty(FinishReason::Length {})]);
+        let mut agent = Agent::try_new(spec).await.unwrap();
+        let deltas: Vec<_> = agent.run_stream(user("hi")).collect().await;
+        assert!(deltas.last().unwrap().is_err());
+        assert_eq!(roles(agent.history()), [Role::System]);
+    }
+
+    /// An empty reply after tool results leaves the turn's earlier messages in place.
+    #[tokio::test]
+    async fn test_an_empty_reply_after_tool_results_keeps_the_turn() {
+        let refusal = FinishReason::Refusal {
+            reason: "refusal".into(),
+        };
+        let (_, spec) = scripted(
+            "test-agent-empty-after-tools",
+            [calls(&[("c1", "echo")]), empty(refusal)],
+        );
+        let mut agent = Agent::try_new(spec).await.unwrap();
+        let deltas: Vec<_> = agent.run_stream(user("hi")).collect().await;
+        assert!(deltas.iter().all(Result::is_ok));
+        assert_eq!(
+            roles(agent.history()),
+            [Role::System, Role::User, Role::Assistant, Role::Tool]
+        );
+    }
+
+    /// A reply that holds only thinking is kept, whether the thinking text came back or only
+    /// its signature did.
+    #[tokio::test]
+    async fn test_a_reply_with_only_thinking_is_kept() {
+        let refusal = FinishReason::Refusal {
+            reason: "refusal".into(),
+        };
+        let replies = [
+            (
+                "test-agent-thinking-only",
+                Message::new(Role::Assistant).with_thinking("hmm"),
+            ),
+            (
+                "test-agent-signed-thinking-only",
+                Message::new(Role::Assistant).with_signatured_thinking("", "sig"),
+            ),
+        ];
+        for (name, message) in replies {
+            let output = MessageOutput {
+                message,
+                finish_reason: refusal.clone(),
+                usage: None,
+            };
+            let (_, spec) = scripted(name, [Ok(output)]);
+            let mut agent = Agent::try_new(spec).await.unwrap();
+            let outputs: Vec<_> = agent.run(user("hi")).collect().await;
+            assert!(outputs.iter().all(Result::is_ok), "{name}");
+            assert_eq!(
+                roles(agent.history()),
+                [Role::System, Role::User, Role::Assistant],
+                "{name}"
+            );
+        }
     }
 
     #[tokio::test]
