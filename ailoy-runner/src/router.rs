@@ -635,7 +635,7 @@ pub(crate) mod tests {
         message::{FinishReason, MessageDeltaOutput, MessageOutput, Part, Role, into_messages},
         model::{LangModelOptions, ModelKeyProvider, ThinkingEffort},
         tool::ToolDescBuilder,
-        webhook::{SIGNATURE_HEADER, TURN_ENDED, TURN_FAILED},
+        webhook::{CALL_COMPLETED, CALL_WAITING, SIGNATURE_HEADER, TURN_ENDED, TURN_FAILED},
     };
     use futures::{future::BoxFuture, stream::BoxStream};
 
@@ -1655,6 +1655,89 @@ pub(crate) mod tests {
         let tail = [Role::Tool, Role::User, Role::Assistant];
         assert_eq!(roles[2..], tail);
         assert!(state.open_calls.is_empty());
+    }
+
+    /// A message sent as a turn waits on its question leaves the question open, and goes to
+    /// the model after the answer, with it.
+    #[tokio::test]
+    async fn test_a_message_sent_as_a_question_waits_goes_to_the_model_after_its_answer() {
+        let project = parrots(AgentSpec::new("parrot/asks").tool("ask_user"), None);
+        let client = Arc::new(Client::embed(admin_router(one(project))));
+        let id = (client.create_session("p", &SessionCreateArgs::new()).await)
+            .unwrap()
+            .id;
+        let turn = tokio::spawn({
+            let (client, id) = (client.clone(), id.clone());
+            async move { ping_outcome(&client, &id).await }
+        });
+        state_once(&client, &id, |state| !state.open_calls.is_empty()).await;
+        let aside = tokio::spawn({
+            let (client, id) = (client.clone(), id.clone());
+            async move {
+                let hi = Message::new(Role::User).with_contents([Part::text("hi")]);
+                client.run_stream("p", &id, &hi).collect::<Vec<_>>().await
+            }
+        });
+        let state = state_once(&client, &id, |state| !state.queue.is_empty()).await;
+        assert_eq!(state.open_calls[0].id, "c1");
+        assert_eq!(state.history.len(), 2);
+
+        let answered: Vec<_> = client
+            .run_stream("p", &id, &answer("staging"))
+            .collect()
+            .await;
+        assert!(answered.is_empty(), "{answered:?}");
+        assert_eq!(turn.await.unwrap(), "pong");
+        assert!(aside.await.unwrap().iter().all(Result::is_ok));
+        let state = client.get_session("p", &id).await.unwrap();
+        let roles: Vec<Role> = state.history.iter().map(|m| m.role.clone()).collect();
+        let tail = [Role::Tool, Role::User, Role::Assistant];
+        assert_eq!(roles[2..], tail);
+        assert_eq!(state.history[2].contents[0].as_text(), Some("staging"));
+        assert_eq!(state.history[3].contents[0].as_text(), Some("hi"));
+        assert!(state.queue.is_empty() && state.open_calls.is_empty());
+    }
+
+    /// A webhook is told of a question as it begins waiting, with the call, and of the
+    /// completion message of a call detached, as it is queued.
+    #[tokio::test]
+    async fn test_a_webhook_is_told_of_a_waiting_call_and_a_completed_one() {
+        let spec = AgentSpec::new("parrot/asks-aside").tool("ask_user");
+        let project = parrots(spec, None).with_webhooks_anywhere();
+        let client = Client::embed(admin_router(one(project)));
+        let (url, taken) = webhook(0).await;
+        let put = WebhookPutArgs::new(&url, "s").events([CALL_WAITING, CALL_COMPLETED]);
+        client.put_webhook("calls", &put).await.unwrap();
+        let id = (client.create_session("p", &SessionCreateArgs::new()).await)
+            .unwrap()
+            .id;
+        assert_eq!(ping_outcome(&client, &id).await, "pong");
+        let events = taken_by(&taken, 1, "s").await;
+        assert_eq!(events[0]["type"], CALL_WAITING);
+        assert_eq!(
+            (&events[0]["agent"], &events[0]["session"]),
+            (&"p".into(), &id.clone().into())
+        );
+        let call = &events[0]["calls"][0];
+        assert_eq!(
+            (&call["id"], &call["name"]),
+            (&"c1".into(), &"ask_user".into())
+        );
+        assert_eq!(call["arguments"]["question"], "where?");
+
+        client
+            .run_stream("p", &id, &answer("staging"))
+            .collect::<Vec<_>>()
+            .await;
+        let events = taken_by(&taken, 2, "s").await;
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1]["type"], CALL_COMPLETED);
+        assert_eq!(events[1]["session"], id.as_str());
+        let call = &events[1]["call"];
+        assert_eq!(
+            (&call["id"], &call["name"]),
+            (&"c1".into(), &"ask_user".into())
+        );
     }
 
     #[tokio::test]
