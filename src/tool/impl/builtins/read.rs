@@ -31,20 +31,23 @@ pub(super) async fn load_text(
         Ok(bytes) => bytes,
         Err(e) => return Err((format!("read {path}: {e}"), "io")),
     };
+    decode_text(&bytes).map_err(|e| (e, "validation"))
+}
 
-    check_text(&bytes).map_err(|e| (e, "validation"))?;
+/// `bytes` as text, or why they cannot be read as text. The size limit applies
+/// to the whole file, whatever range the call asks for, so the error points at
+/// `shell`, which every default tool set has beside `read` or `read_file`.
+fn decode_text(bytes: &[u8]) -> Result<String, String> {
+    check_text(bytes)?;
 
     if bytes.len() > MAX_FILE_BYTES {
-        return Err((
-            format!(
-                "file too large: {} bytes (limit: {}); read it in chunks",
-                bytes.len(),
-                MAX_FILE_BYTES
-            ),
-            "validation",
+        return Err(format!(
+            "file too large: {} bytes (limit: {}); use the shell tool (head, tail, sed -n) to read part of it",
+            bytes.len(),
+            MAX_FILE_BYTES
         ));
     }
-    let (cow, _, _) = encoding_rs::UTF_8.decode(&bytes);
+    let (cow, _, _) = encoding_rs::UTF_8.decode(bytes);
     Ok(cow.into_owned())
 }
 
@@ -158,6 +161,54 @@ mod tests {
     async fn call(sandbox: &Sandbox, args: Value) -> Message {
         let f = get_read_tool_func();
         f.call(args, "1", sandbox).next().await.unwrap().message
+    }
+
+    #[test]
+    fn test_file_over_the_limit_points_at_shell() {
+        let err = decode_text(&vec![b'a'; MAX_FILE_BYTES + 1]).unwrap_err();
+        assert_eq!(
+            err,
+            format!(
+                "file too large: {} bytes (limit: {MAX_FILE_BYTES}); use the shell tool (head, tail, sed -n) to read part of it",
+                MAX_FILE_BYTES + 1
+            )
+        );
+        assert_eq!(
+            decode_text(&vec![b'a'; MAX_FILE_BYTES]).unwrap().len(),
+            MAX_FILE_BYTES
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_ranged_read_over_the_limit_points_at_shell() {
+        let sandbox = test_sandbox().await;
+        crate::console::write(&sandbox, PATH, "x\n".repeat(MAX_FILE_BYTES / 2 + 1))
+            .await
+            .unwrap();
+        let read = call(
+            &sandbox,
+            to_value!({ "path": PATH, "offset": 1, "limit": 1 }),
+        )
+        .await;
+        let read_file = super::super::get_read_file_tool_func()
+            .call(
+                to_value!({ "file_path": PATH, "start_line": 1, "end_line": 1 }),
+                "1",
+                &sandbox,
+            )
+            .next()
+            .await
+            .unwrap()
+            .message;
+        for msg in [read, read_file] {
+            let err = msg.contents[0]
+                .as_value()
+                .unwrap()
+                .pointer("/error")
+                .and_then(|v| v.as_str())
+                .unwrap();
+            assert!(err.contains("use the shell tool"), "got: {err}");
+        }
     }
 
     #[tokio::test]

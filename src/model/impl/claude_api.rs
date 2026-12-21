@@ -563,6 +563,7 @@ fn closed_schema(schema: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::datatype::Bytes;
 
     /// The counts of a call that read its history from the prompt cache, measured on
     /// 2026-10-22 with `claude-haiku-4-5`.
@@ -608,5 +609,393 @@ mod tests {
             "additionalProperties": false,
         });
         assert_eq!(closed_schema(&schema), expected);
+    }
+
+    fn json(value: Value) -> serde_json::Value {
+        value.into()
+    }
+
+    fn accumulate(events: &[&str]) -> anyhow::Result<MessageOutput> {
+        let mut acc = MessageDeltaOutput::new();
+        for event in events {
+            if let Some(out) = parse_event(event)? {
+                acc = acc.accumulate(out)?;
+            }
+        }
+        acc.finish()
+    }
+
+    // ---- parse_event ----
+
+    #[test]
+    fn parse_event_ignores_empty_ping_stop_and_unknown_events() {
+        for event in [
+            "",
+            r#"{"type":"ping"}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"message_stop"}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"citations_delta"}}"#,
+            r#"{"type":"some_future_event"}"#,
+        ] {
+            assert!(parse_event(event).unwrap().is_none(), "{event}");
+        }
+    }
+
+    #[test]
+    fn parse_event_rejects_invalid_json() {
+        assert!(parse_event("{not valid json").is_err());
+    }
+
+    #[test]
+    fn parse_event_message_start_sets_role_and_usage() {
+        let out = parse_event(
+            r#"{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"claude-sonnet-5-5","stop_reason":null,"usage":{"input_tokens":25,"cache_creation_input_tokens":3,"cache_read_input_tokens":100,"output_tokens":1}}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(out.delta.role, Some(Role::Assistant));
+        assert!(out.delta.contents.is_empty());
+        assert!(out.finish_reason.is_none());
+        assert_eq!(
+            out.usage,
+            Some(TokenUsage {
+                input_tokens: 128,
+                output_tokens: 1,
+                cache_creation_input_tokens: Some(3),
+                cache_read_input_tokens: Some(100),
+            })
+        );
+    }
+
+    #[test]
+    fn parse_event_extracts_text_thinking_and_signature_deltas() {
+        let text = parse_event(
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Hello"}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(text.delta.role, None);
+        assert_eq!(
+            text.delta.contents,
+            vec![PartDelta::Text {
+                text: "Hello".into()
+            }]
+        );
+        assert_eq!(text.delta.thinking, None);
+        assert!(text.delta.tool_calls.is_empty());
+        assert!(text.finish_reason.is_none());
+        assert_eq!(text.usage, None);
+
+        let thinking = parse_event(
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Let me think"}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(thinking.delta.role, None);
+        assert!(thinking.delta.contents.is_empty());
+        assert_eq!(thinking.delta.thinking.as_deref(), Some("Let me think"));
+        assert_eq!(thinking.delta.signature, None);
+        assert!(thinking.delta.tool_calls.is_empty());
+        assert!(thinking.finish_reason.is_none());
+        assert_eq!(thinking.usage, None);
+
+        let signature = parse_event(
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"EqQBCgIYAhIM"}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(signature.delta.role, None);
+        assert!(signature.delta.contents.is_empty());
+        assert_eq!(signature.delta.thinking, None);
+        assert_eq!(signature.delta.signature.as_deref(), Some("EqQBCgIYAhIM"));
+        assert!(signature.delta.tool_calls.is_empty());
+        assert!(signature.finish_reason.is_none());
+        assert_eq!(signature.usage, None);
+    }
+
+    #[test]
+    fn parse_event_message_delta_sets_finish_reason_and_usage() {
+        let out = parse_event(
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":15}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(out.delta.role, None);
+        assert_eq!(out.finish_reason, Some(FinishReason::Stop {}));
+        assert_eq!(
+            out.usage,
+            Some(TokenUsage {
+                input_tokens: 0,
+                output_tokens: 15,
+                cache_creation_input_tokens: None,
+                cache_read_input_tokens: None,
+            })
+        );
+    }
+
+    #[test]
+    fn parse_event_error_fails_with_type_and_message() {
+        let err = parse_event(
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Anthropic stream error (overloaded_error): Overloaded"
+        );
+
+        let bare = parse_event(r#"{"type":"error"}"#).unwrap_err();
+        assert_eq!(
+            bare.to_string(),
+            "Anthropic stream error (unknown): (no message)"
+        );
+    }
+
+    // ---- stream accumulation ----
+
+    #[test]
+    fn stream_accumulates_thinking_text_and_a_tool_call() {
+        let out = accumulate(&[
+            r#"{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"usage":{"input_tokens":10,"output_tokens":1}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Need the "}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"weather."}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_1"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Checking."}}"#,
+            r#"{"type":"content_block_stop","index":1}"#,
+            r#"{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_01","name":"get_weather","input":{}}}"#,
+            r#"{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":""}}"#,
+            r#"{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"city\":"}}"#,
+            r#"{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"\"Seoul\"}"}}"#,
+            r#"{"type":"content_block_stop","index":2}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":42}}"#,
+            r#"{"type":"message_stop"}"#,
+        ])
+        .unwrap();
+        assert_eq!(out.message.role, Role::Assistant);
+        assert_eq!(out.message.thinking.as_deref(), Some("Need the weather."));
+        assert_eq!(out.message.signature.as_deref(), Some("sig_1"));
+        assert_eq!(out.message.contents, vec![Part::text("Checking.")]);
+        assert_eq!(
+            out.message.tool_calls,
+            Some(vec![Part::function(
+                "toolu_01",
+                "get_weather",
+                to_value!({"city": "Seoul"})
+            )])
+        );
+        assert_eq!(out.finish_reason, FinishReason::ToolCall {});
+        assert_eq!(
+            out.usage,
+            Some(TokenUsage {
+                input_tokens: 10,
+                output_tokens: 42,
+                cache_creation_input_tokens: None,
+                cache_read_input_tokens: None,
+            })
+        );
+    }
+
+    // ---- parse_finish_reason ----
+
+    #[test]
+    fn parse_finish_reason_maps_every_stop_reason() {
+        for (reason, expected) in [
+            ("end_turn", FinishReason::Stop {}),
+            ("pause_turn", FinishReason::Stop {}),
+            ("stop_sequence", FinishReason::Stop {}),
+            ("max_tokens", FinishReason::Length {}),
+            ("model_context_window_exceeded", FinishReason::Length {}),
+            ("tool_use", FinishReason::ToolCall {}),
+            (
+                "refusal",
+                FinishReason::Refusal {
+                    reason: "reason: refusal".into(),
+                },
+            ),
+            (
+                "some_future_reason",
+                FinishReason::Refusal {
+                    reason: "reason: some_future_reason".into(),
+                },
+            ),
+        ] {
+            assert_eq!(parse_finish_reason(reason), expected, "{reason}");
+        }
+    }
+
+    // ---- marshal_messages ----
+
+    #[test]
+    fn marshal_messages_omits_system_messages() {
+        let messages = [
+            Message::new(Role::System).with_contents([Part::text("Be brief.")]),
+            Message::new(Role::User).with_contents([Part::text("hi")]),
+        ];
+        assert_eq!(
+            json(marshal_messages(&messages)),
+            serde_json::json!([
+                {"role": "user", "content": [{"type": "text", "text": "hi"}]}
+            ])
+        );
+    }
+
+    #[test]
+    fn marshal_messages_sends_thinking_only_after_the_last_user_message() {
+        let messages = [
+            Message::new(Role::User).with_contents([Part::text("q1")]),
+            Message::new(Role::Assistant)
+                .with_signatured_thinking("old thought", "sig_old")
+                .with_contents([Part::text("a1")]),
+            Message::new(Role::User).with_contents([Part::text("q2")]),
+            Message::new(Role::Assistant)
+                .with_signatured_thinking("new thought", "sig_new")
+                .with_contents([Part::text("a2")]),
+        ];
+        assert_eq!(
+            json(marshal_messages(&messages)),
+            serde_json::json!([
+                {"role": "user", "content": [{"type": "text", "text": "q1"}]},
+                {"role": "assistant", "content": [{"type": "text", "text": "a1"}]},
+                {"role": "user", "content": [{"type": "text", "text": "q2"}]},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "new thought", "signature": "sig_new"},
+                    {"type": "text", "text": "a2"}
+                ]}
+            ])
+        );
+    }
+
+    #[test]
+    fn marshal_messages_sends_a_tool_result_as_a_user_turn() {
+        let messages = [
+            Message::new(Role::User).with_contents([Part::text("Weather in Seoul?")]),
+            Message::new(Role::Assistant).with_tool_calls([Part::function(
+                "toolu_1",
+                "get_weather",
+                to_value!({"city": "Seoul"}),
+            )]),
+            Message::new(Role::Tool).with_id("toolu_1").with_contents([
+                Part::text("sunny"),
+                Part::value("plain"),
+                Part::value(to_value!({"temp_c": 21})),
+                Part::image_url("https://example.com/sky.png".into()).unwrap(),
+            ]),
+        ];
+        assert_eq!(
+            json(marshal_messages(&messages)),
+            serde_json::json!([
+                {"role": "user", "content": [{"type": "text", "text": "Weather in Seoul?"}]},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Seoul"}}
+                ]},
+                {"role": "user", "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_1",
+                    "content": [
+                        {"type": "text", "text": "sunny"},
+                        {"type": "text", "text": "plain"},
+                        {"type": "text", "text": r#"{"temp_c":21}"#},
+                        {"type": "image", "source": {"type": "url", "url": "https://example.com/sky.png"}}
+                    ]
+                }]}
+            ])
+        );
+    }
+
+    #[test]
+    fn marshal_messages_keeps_thinking_across_a_tool_loop() {
+        let messages = [
+            Message::new(Role::User).with_contents([Part::text("Weather in Seoul?")]),
+            Message::new(Role::Assistant)
+                .with_signatured_thinking("I should call the tool.", "sig_1")
+                .with_contents([Part::text("Checking the weather.")])
+                .with_tool_calls([Part::function(
+                    "toolu_1",
+                    "get_weather",
+                    to_value!({"city": "Seoul"}),
+                )]),
+            Message::new(Role::Tool)
+                .with_id("toolu_1")
+                .with_contents([Part::text("sunny")]),
+            Message::new(Role::Assistant)
+                .with_signatured_thinking("The tool says sunny.", "sig_2")
+                .with_contents([Part::text("It is sunny.")]),
+        ];
+        assert_eq!(
+            json(marshal_messages(&messages)),
+            serde_json::json!([
+                {"role": "user", "content": [{"type": "text", "text": "Weather in Seoul?"}]},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "I should call the tool.", "signature": "sig_1"},
+                    {"type": "text", "text": "Checking the weather."},
+                    {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Seoul"}}
+                ]},
+                {"role": "user", "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_1",
+                    "content": [{"type": "text", "text": "sunny"}]
+                }]},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "The tool says sunny.", "signature": "sig_2"},
+                    {"type": "text", "text": "It is sunny."}
+                ]}
+            ])
+        );
+    }
+
+    #[test]
+    fn marshal_messages_sends_signed_thinking_with_empty_text() {
+        let messages = [
+            Message::new(Role::User).with_contents([Part::text("hi")]),
+            Message::new(Role::Assistant)
+                .with_signatured_thinking("", "sig")
+                .with_contents([Part::text("hello")]),
+        ];
+        assert_eq!(
+            json(marshal_messages(&messages)),
+            serde_json::json!([
+                {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "", "signature": "sig"},
+                    {"type": "text", "text": "hello"}
+                ]}
+            ])
+        );
+    }
+
+    // ---- image_block ----
+
+    #[test]
+    fn image_block_sends_a_url_as_a_url_source() {
+        let image = PartImage::Url {
+            url: "https://example.com/a.png".into(),
+        };
+        assert_eq!(
+            json(image_block(&image)),
+            serde_json::json!({
+                "type": "image",
+                "source": {"type": "url", "url": "https://example.com/a.png"}
+            })
+        );
+    }
+
+    #[test]
+    fn image_block_sends_embedded_bytes_as_base64() {
+        let image = PartImage::Embedded {
+            mime_type: "image/png".into(),
+            data: Bytes::from(b"abc".to_vec()),
+        };
+        assert_eq!(
+            json(image_block(&image)),
+            serde_json::json!({
+                "type": "image",
+                "source": {"type": "base64", "media_type": "image/png", "data": "YWJj"}
+            })
+        );
     }
 }

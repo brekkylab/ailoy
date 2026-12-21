@@ -10,7 +10,7 @@ pub fn get_edit_tool_desc() -> ToolDesc {
             "When matching text from read tool output, preserve indentation exactly as it appears after the line number prefix; never include the line number prefix itself in old_string or new_string. ",
             "The edit fails if old_string is not unique in the file; provide more surrounding context to disambiguate, or pass replace_all=true to change every occurrence. ",
             "Use replace_all to rename a symbol across the file. ",
-            "old_string and new_string must differ. ",
+            "old_string must not be empty and must differ from new_string; use write to create or replace a whole file. ",
             "Binary or non-UTF-8 files return an error.",
         ))
         .parameters(crate::to_value!({
@@ -59,6 +59,12 @@ pub fn get_edit_tool_func() -> ToolFunc {
                 "phase": "validation",
             });
         };
+        if old.is_empty() {
+            return crate::to_value!({
+                "error": "old_string must not be empty; use write to create or replace a whole file",
+                "phase": "validation",
+            });
+        }
         if old == new {
             return crate::to_value!({
                 "error": "old_string and new_string must differ",
@@ -248,6 +254,56 @@ mod tests {
             .and_then(|v| v.as_str())
             .unwrap();
         assert_eq!(phase, "no_match");
+    }
+
+    #[tokio::test]
+    async fn test_edit_empty_old_string_rejected() {
+        let sandbox = test_sandbox().await;
+        // An empty `old_string` matches four times in "abc" and once in an empty file.
+        for (content, replace_all) in [("abc", true), ("abc", false), ("", false)] {
+            crate::console::write(&sandbox, PATH, content)
+                .await
+                .unwrap();
+            let msg = call(
+                &sandbox,
+                to_value!({
+                    "path": PATH,
+                    "old_string": "",
+                    "new_string": "X",
+                    "replace_all": replace_all,
+                }),
+            )
+            .await;
+            let result = msg.contents[0].as_value().unwrap();
+            let case = format!("{content:?}, replace_all {replace_all}");
+            assert_eq!(
+                result.pointer("/phase").and_then(|v| v.as_str()),
+                Some("validation"),
+                "{case}"
+            );
+            let error = result.pointer("/error").and_then(|v| v.as_str()).unwrap();
+            assert!(error.contains("use write"), "{case}: {error}");
+            assert_eq!(
+                crate::console::read(&sandbox, PATH).await.unwrap(),
+                content.as_bytes(),
+                "{case}"
+            );
+        }
+        // The check comes before the read, so a file that does not exist yet gets the
+        // same answer.
+        let msg = call(
+            &sandbox,
+            to_value!({ "path": "/tmp/missing", "old_string": "", "new_string": "X" }),
+        )
+        .await;
+        assert_eq!(
+            msg.contents[0]
+                .as_value()
+                .unwrap()
+                .pointer("/phase")
+                .and_then(|v| v.as_str()),
+            Some("validation")
+        );
     }
 
     #[tokio::test]

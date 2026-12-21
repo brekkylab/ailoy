@@ -1844,7 +1844,7 @@ mod tests {
             <ul><li>Glide $29</li><li>Pro $79</li><li>Lite $19</li></ul>\
             <input aria-label=Coupon><button onclick=\"document.title='code:'+document.querySelector('input').value\">Apply</button>";
         let page = format!("data:text/html,{}", urlencoding::encode(html));
-        let mut agent = crate::agent::AgentBuilder::new("anthropic/claude-haiku-4-5")
+        let mut agent = crate::agent::AgentBuilder::new("anthropic/claude-haiku-5-5")
             .browser(
                 Browser::user()
                     .user_browser(UserBrowser::Custom(chrome.dir.path().into()))

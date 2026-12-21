@@ -192,7 +192,7 @@ impl CodexCliModel {
 
     /// Builds the command for one call, without starting it.
     fn command(&self, home: &Path, workdir: &Path, catalog: &Path) -> anyhow::Result<Command> {
-        let mut command = Command::new(&self.program);
+        let mut command = Command::new(super::cli_program(&self.program)?);
         command.arg("app-server");
         for config in CONFIG {
             command.args(["-c", config]);
@@ -905,6 +905,25 @@ mod tests {
                 .get_envs()
                 .any(|(name, value)| name == "OPENAI_BASE_URL" && value.is_none())
         );
+    }
+
+    /// The CLI runs in an empty directory of its own, so a program path is made absolute from
+    /// the host's; a bare name is left to the PATH.
+    #[test]
+    fn a_program_path_is_resolved_from_the_host_s_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = |model: CodexCliModel| {
+            let command = model
+                .command(dir.path(), dir.path(), &dir.path().join("catalog.json"))
+                .unwrap();
+            command.as_std().get_program().to_owned()
+        };
+        let path = std::path::Path::new("bin").join("codex");
+        assert_eq!(
+            program(CodexCliModel::new().with_program(path.to_string_lossy())),
+            std::env::current_dir().unwrap().join(&path)
+        );
+        assert_eq!(program(CodexCliModel::new()), "codex");
     }
 
     #[test]

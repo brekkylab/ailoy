@@ -10,7 +10,7 @@ The Ailoy SDK is a library for building AI agents in Python, Node.js and Rust. I
 ## Why use the Ailoy SDK?
 
 - **One API for every model.** Claude, GPT, Gemini, DeepSeek, Kimi, GLM, Qwen, EXAONE, or a model on your own server. Change the model by changing one string, such as `"anthropic/claude-haiku-5-5"` to `"openai/gpt-6-luna"`.
-- **No API key needed to start.** Claude, GPT and Gemini run through the CLI you're already logged in to (Claude Code, Codex or Gemini CLI).
+- **No API key needed to start.** Claude and GPT run through the CLI you're already logged in to (Claude Code or Codex). Gemini CLI's Google sign-in needs a Gemini Code Assist Standard or Enterprise subscription; without one, use a Gemini API key and switch `google` to the `api` backend.
 - **A computer for the agent.** Pass a [virtx](https://virtx.sh/docs/) sandbox, and the agent gets a shell and file tools inside a microVM, isolated from your machine.
 - **The same SDK in three languages.** The classes, methods and behavior match across Python, Node.js and Rust.
 
@@ -52,7 +52,7 @@ Requires Node.js 22 or later.
 cargo add ailoy virtx futures anyhow tokio --features tokio/macros,tokio/rt-multi-thread
 ```
 
-Requires Rust 1.95 or later.
+Requires Rust 1.95 or later, CMake and libclang ([Installation](/docs/guides/installation/#install-the-package) shows why).
 
 </TabItem>
 </Tabs>
@@ -75,7 +75,7 @@ Names follow each language's conventions:
 
 Messages, specs and tool descriptions are JSON data, so their keys are `snake_case` in every language, including Node.js (`finish_reason`, `mime_type`, `base_url`). Where Rust works differently, such as building messages with methods instead of dicts, the Rust tab shows how.
 
-Sandboxes come from the virtx package (`virtx`, `@brekkylab/virtx` or the `virtx` crate), documented in [virtx's reference](https://virtx.sh/docs/reference/api/).
+Sandboxes come from the virtx package (`virtx`, `@brekkylab/virtx` or the `virtx` crate), documented in [virtx's reference](https://virtx.sh/docs/sdk/).
 
 ## Versions
 
