@@ -645,7 +645,7 @@ pub(crate) mod tests {
         agent::{AgentSpec, SandboxSpec, SessionEvent},
         message::{FinishReason, MessageDeltaOutput, MessageOutput, Part, Role, into_messages},
         model::{LangModelOptions, ModelKeyProvider, ThinkingEffort},
-        swarm::{MemberSpec, MessageTag, SwarmEvent, SwarmState},
+        swarm::{MemberSpec, MessageTag, SwarmEvent, SwarmState, TagSpec},
         tool::ToolDescBuilder,
         webhook::{SIGNATURE_HEADER, SWARM_IDLE, TURN_ENDED, TURN_FAILED},
     };
@@ -1756,6 +1756,7 @@ pub(crate) mod tests {
         let args = SwarmCreateArgs {
             members,
             guide: None,
+            tags: None,
         };
         let swarm = client.create_swarm(&args).await.unwrap();
         (client, swarm)
@@ -1839,6 +1840,68 @@ pub(crate) mod tests {
         assert_eq!(gone.status(), Some(404));
     }
 
+    /// A swarm made with tags of its own lets its messages carry those alone, beyond `guide`,
+    /// and its guide tells what each means; tags that make none are refused.
+    #[tokio::test]
+    async fn test_a_swarm_is_made_with_tags_of_its_own() {
+        let client = Client::embed(admin_router(one(parrots(AgentSpec::new("parrot/x"), None))));
+        let create = |tags: Option<Vec<TagSpec>>, guide: Option<&str>| {
+            let args = SwarmCreateArgs {
+                members: vec![MemberSpec::new("a", "p")],
+                guide: guide.map(str::to_owned),
+                tags,
+            };
+            let client = &client;
+            async move { client.create_swarm(&args).await }
+        };
+        let tags = vec![
+            TagSpec::new("fact", "a checked finding"),
+            TagSpec::new("fail", ""),
+        ];
+        let swarm = create(Some(tags.clone()), Some("Tags:\n{tags}"))
+            .await
+            .unwrap();
+        assert_eq!(swarm.tags, tags);
+        let read = MessengerReadArgs::default();
+        let said = client.read_swarm_messages(&swarm.id, &read).await.unwrap();
+        assert_eq!(
+            said.messages[0].text,
+            "Tags:\n  - \"fact\": a checked finding\n  - \"fail\": "
+        );
+        let post = |tag: &str| MessengerPostArgs {
+            text: "x".to_owned(),
+            tags: vec![MessageTag::named(tag)],
+        };
+        assert!(
+            client
+                .post_swarm_message(&swarm.id, &post("fact"))
+                .await
+                .is_ok()
+        );
+        for tag in ["note", "task"] {
+            let refused = client.post_swarm_message(&swarm.id, &post(tag)).await;
+            assert_eq!(refused.err().unwrap().status(), Some(400), "{tag}");
+        }
+
+        let plain = create(None, None).await.unwrap();
+        assert_eq!(plain.tags, TagSpec::defaults());
+        let said = client.read_swarm_messages(&plain.id, &read).await.unwrap();
+        assert!(
+            said.messages[0]
+                .text
+                .contains("  - \"note\": what you found")
+        );
+        for name in ["guide", "task", "a b", ""] {
+            let refused = create(Some(vec![TagSpec::new(name, "")]), None).await;
+            assert_eq!(refused.err().unwrap().status(), Some(400), "{name:?}");
+        }
+        let twice = vec![TagSpec::new("fact", ""), TagSpec::new("fact", "")];
+        assert_eq!(
+            create(Some(twice), None).await.err().unwrap().status(),
+            Some(400)
+        );
+    }
+
     /// Members that make no swarm are refused, as is a message with a tag not the app's.
     #[tokio::test]
     async fn test_a_swarm_needs_a_member_and_agents_with_a_key_of_the_project() {
@@ -1847,6 +1910,7 @@ pub(crate) mod tests {
             let args = SwarmCreateArgs {
                 members,
                 guide: None,
+                tags: None,
             };
             let client = &client;
             async move { client.create_swarm(&args).await }
@@ -1879,6 +1943,7 @@ pub(crate) mod tests {
         let args = SwarmCreateArgs {
             members: vec![member("a"), member("r")],
             guide: None,
+            tags: None,
         };
         let swarm = client.create_swarm(&args).await.unwrap();
         let kept = || async {
