@@ -935,6 +935,10 @@ pub(crate) mod tests {
         steps: bool,
         /// Asked `ping`, calls the tool `wait` in the background, then answers `pong`.
         detaches: bool,
+        /// Asked `ping`, calls `ask_user`, in the background if `asks_aside`, then answers
+        /// `pong`.
+        asks: bool,
+        asks_aside: bool,
         /// What it answers: `pong`, unless given.
         says: Option<String>,
     }
@@ -974,6 +978,11 @@ pub(crate) mod tests {
             let output = match (self.fails, self.calls) {
                 (true, _) => Err(anyhow::anyhow!("no words today")),
                 (_, true) => call("nap", crate::to_value!({})),
+                _ if (self.asks || self.asks_aside) && asked == Some("ping") => {
+                    let args =
+                        crate::to_value!({"question": "where?", "background": self.asks_aside});
+                    call("ask_user", args)
+                }
                 _ if self.detaches && asked == Some("ping") => {
                     call("wait", crate::to_value!({"background": true}))
                 }
@@ -1017,6 +1026,8 @@ pub(crate) mod tests {
                     calls: name == Some("calls"),
                     steps: name == Some("steps"),
                     detaches: name == Some("detaches"),
+                    asks: name == Some("asks"),
+                    asks_aside: name == Some("asks-aside"),
                     says: None,
                 }))
             },
@@ -1039,6 +1050,7 @@ pub(crate) mod tests {
                 crate::datatype::Value::Null
             }),
         ));
+        provider.tools.set(crate::tool::AskUser);
         // The tools a sandbox brings.
         provider.tools.set(crate::tool::Console);
         provider.virtx = virtx;
@@ -1123,6 +1135,8 @@ pub(crate) mod tests {
                 calls: false,
                 steps: false,
                 detaches: false,
+                asks: false,
+                asks_aside: false,
                 says,
             };
             Box::pin(async move { Ok(Arc::new(parrot) as Arc<dyn InferLangModel>) })
@@ -1515,6 +1529,132 @@ pub(crate) mod tests {
         assert_eq!(ping_outcome(&client, &id).await, "pong");
         let state = client.get_session("p", &id).await.unwrap();
         assert_eq!(state.history.len(), 5);
+    }
+
+    /// The answer `text` to the call `c1`.
+    fn answer(text: &str) -> Message {
+        Message::new(Role::Tool)
+            .with_contents([Part::text(text)])
+            .with_id("c1")
+    }
+
+    /// The state of the session `id` of `p` once `until` holds of it.
+    async fn state_once(
+        client: &Client,
+        id: &str,
+        until: impl Fn(&AgentState) -> bool,
+    ) -> AgentState {
+        let polled = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let state = client.get_session("p", id).await.unwrap();
+                if until(&state) {
+                    break state;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        });
+        polled.await.unwrap()
+    }
+
+    /// An answer sent as a turn waits on its question is the question's result: the answer's
+    /// request ends at once, and the turn goes on to its end; a second answer is refused.
+    #[tokio::test]
+    async fn test_an_answer_is_the_result_of_the_question_its_turn_waits_on() {
+        let project = parrots(AgentSpec::new("parrot/asks").tool("ask_user"), None);
+        let client = Arc::new(Client::embed(admin_router(one(project.clone()))));
+        let id = (client.create_session("p", &SessionCreateArgs::new()).await)
+            .unwrap()
+            .id;
+        let mut events = Box::pin(project.subscribe("p", &id).await.unwrap());
+        let turn = tokio::spawn({
+            let (client, id) = (client.clone(), id.clone());
+            async move { ping_outcome(&client, &id).await }
+        });
+        let state = state_once(&client, &id, |state| !state.open_calls.is_empty()).await;
+        assert_eq!(state.open_calls[0].id, "c1");
+        assert_eq!(state.open_calls[0].name, "ask_user");
+        let waiting = loop {
+            if let SessionEvent::Waiting(call) = events.next().await.unwrap() {
+                break call;
+            }
+        };
+        assert_eq!(waiting.id, "c1");
+
+        let answered: Vec<_> = client
+            .run_stream("p", &id, &answer("staging"))
+            .collect()
+            .await;
+        assert!(answered.is_empty(), "{answered:?}");
+        assert_eq!(turn.await.unwrap(), "pong");
+        let state = client.get_session("p", &id).await.unwrap();
+        assert_eq!(state.history[2].contents[0].as_text(), Some("staging"));
+        assert_eq!(state.history.len(), 4);
+        assert!(state.open_calls.is_empty());
+
+        let again: Vec<_> = client.run_stream("p", &id, &answer("prod")).collect().await;
+        let error = again[0].as_ref().err().unwrap();
+        assert_eq!(error.status(), Some(409));
+        assert_eq!(error.code(), Some("no_open_call"));
+    }
+
+    /// An answer to a question asked in the background comes as a message of its own, which
+    /// begins a turn.
+    #[tokio::test]
+    async fn test_an_answer_to_a_detached_question_begins_a_turn() {
+        let project = parrots(AgentSpec::new("parrot/asks-aside").tool("ask_user"), None);
+        let client = Client::embed(admin_router(one(project)));
+        let id = (client.create_session("p", &SessionCreateArgs::new()).await)
+            .unwrap()
+            .id;
+        assert_eq!(ping_outcome(&client, &id).await, "pong");
+        let state = state_once(&client, &id, |state| !state.open_calls.is_empty()).await;
+        assert_eq!(state.history.len(), 4);
+
+        let answered: Vec<_> = client
+            .run_stream("p", &id, &answer("staging"))
+            .collect()
+            .await;
+        assert!(answered.is_empty(), "{answered:?}");
+        let state = state_once(&client, &id, |state| state.history.len() == 6).await;
+        let completed = &state.history[4];
+        assert_eq!(
+            (completed.role.clone(), completed.id.as_deref()),
+            (Role::User, Some("c1"))
+        );
+        assert_eq!(completed.contents[1].as_text(), Some("staging"));
+        assert!(state.open_calls.is_empty());
+    }
+
+    /// An answer to a question left without a result, as by a process that ended as its turn
+    /// waited, begins a turn, streamed to the answer's request.
+    #[tokio::test]
+    async fn test_an_answer_to_a_question_left_waiting_begins_a_turn() {
+        let project = parrots(AgentSpec::new("parrot/x").tool("ask_user"), None);
+        let client = Client::embed(admin_router(one(project)));
+        let asked = Message::new(Role::Assistant).with_tool_calls([Part::function(
+            "c1",
+            "ask_user",
+            crate::to_value!({"question": "where?"}),
+        )]);
+        let args = SessionCreateArgs::new().history([ping(), asked]);
+        let id = client.create_session("p", &args).await.unwrap().id;
+        let state = client.get_session("p", &id).await.unwrap();
+        assert_eq!(state.open_calls.len(), 1);
+        let without = AgentPutArgs::new(AgentSpec::new("parrot/x"));
+        client.put_agent("p", &without).await.unwrap();
+        let error = client.set_session_version("p", &id, 2).await.err().unwrap();
+        assert_eq!(error.code(), Some("unknown_tool"));
+
+        let deltas = client.run_stream("p", &id, &answer("staging"));
+        let deltas = deltas.map(|delta| delta.map_err(anyhow::Error::from));
+        let messages: Vec<_> = into_messages(deltas).collect().await;
+        let last = messages.last().unwrap().as_ref().unwrap();
+        assert_eq!(last.message.contents[0].as_text(), Some("pong"));
+        let state = client.get_session("p", &id).await.unwrap();
+        let roles: Vec<Role> = state.history.iter().map(|m| m.role.clone()).collect();
+        let tail = [Role::Tool, Role::User, Role::Assistant];
+        assert_eq!(roles[2..], tail);
+        assert!(state.open_calls.is_empty());
     }
 
     #[tokio::test]

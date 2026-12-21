@@ -85,6 +85,11 @@ mod tests {
         let events = [
             SessionEvent::TurnStarted,
             SessionEvent::Output(output.into()),
+            SessionEvent::Waiting(crate::agent::OpenCall {
+                id: "c1".to_owned(),
+                name: "ask_user".to_owned(),
+                arguments: crate::to_value!({"question": "where?"}),
+            }),
             SessionEvent::TurnEnded,
             failed,
         ];
