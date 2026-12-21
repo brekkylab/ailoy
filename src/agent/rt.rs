@@ -8,7 +8,7 @@ use futures::{
 };
 
 use super::{
-    AgentSpec, AgentState, ContextManager, ToolCall, ToolHook, Verdict,
+    AgentSpec, AgentState, ContextManager,
     image::fit_images_off_runtime,
     memory::{memory_tool, render_memory},
     skill::render_skills,
@@ -19,7 +19,10 @@ use crate::{
     datatype::Value,
     message::{Delta as _, FinishReason, Message, MessageDeltaOutput, MessageOutput, Part, Role},
     model::{InferLangModel, LangModelOptions, RequestRefused, create_lang_model},
-    tool::{ToolDesc, ToolFunc, create_tool, r#impl::get_web_search_tool_factory, tool_error},
+    tool::{
+        ToolCall, ToolDesc, ToolFunc, ToolPostHook, ToolPreHook, ToolVerdict, create_tool,
+        r#impl::get_web_search_tool_factory, tool_error,
+    },
 };
 
 /// Per-part size limit for tool results, past which the middle is cut out.
@@ -349,7 +352,8 @@ impl Agent {
     /// finishes, one per call.
     fn call_tools(&self, calls: Vec<Part>) -> BoxStream<'static, anyhow::Result<Message>> {
         let sandbox = self.state.sandbox.clone();
-        let hook = self.state.hook.clone();
+        let pre_hooks = self.state.tool_pre_hooks.clone();
+        let post_hooks = self.state.tool_post_hooks.clone();
         calls
             .iter()
             .filter_map(Part::as_function)
@@ -361,7 +365,8 @@ impl Agent {
                     args.clone(),
                     tool,
                     sandbox.clone(),
-                    hook.clone(),
+                    pre_hooks.clone(),
+                    post_hooks.clone(),
                 )
             })
             .collect::<FuturesUnordered<_>>()
@@ -520,22 +525,25 @@ async fn call_tool(
     args: Value,
     tool: Option<ToolFunc>,
     sandbox: Option<Sandbox>,
-    hook: Option<Arc<dyn ToolHook>>,
+    pre_hooks: Vec<Arc<dyn ToolPreHook>>,
+    post_hooks: Vec<Arc<dyn ToolPostHook>>,
 ) -> Message {
     let call = ToolCall::new(id.clone(), name.clone(), args.clone());
-    if let Some(hook) = &hook
-        && let Verdict::Deny(reason) = hook.before(&call).await
-    {
-        return tool_error(id, format!("the call to '{name}' was refused: {reason}"));
+    // The pre-hooks in order; the first to deny stops the call, and the denial is its result.
+    for hook in &pre_hooks {
+        if let ToolVerdict::Deny(reason) = hook.before(&call).await {
+            return tool_error(id, format!("the call to '{name}' was refused: {reason}"));
+        }
     }
-    let message = run_tool(id, name, args, tool, sandbox).await;
-    match hook {
-        Some(hook) => hook.after(&call, message).await,
-        None => message,
+    let mut message = run_tool(id, name, args, tool, sandbox).await;
+    // The post-hooks in order, each rewriting the result.
+    for hook in &post_hooks {
+        message = hook.after(&call, message).await;
     }
+    message
 }
 
-/// [`call_tool`] past its hook's [`before`](ToolHook::before).
+/// [`call_tool`] past its pre-hooks.
 async fn run_tool(
     id: String,
     name: String,
@@ -804,18 +812,20 @@ mod tests {
     /// Refuses `shot` and marks every result it lets through.
     struct RefuseShot;
 
-    impl ToolHook for RefuseShot {
-        fn before(&self, call: &ToolCall) -> futures::future::BoxFuture<'static, Verdict> {
+    impl ToolPreHook for RefuseShot {
+        fn before(&self, call: &ToolCall) -> futures::future::BoxFuture<'static, ToolVerdict> {
             let refused = call.name == "shot";
             Box::pin(async move {
                 if refused {
-                    Verdict::Deny("not on this task".into())
+                    ToolVerdict::Deny("not on this task".into())
                 } else {
-                    Verdict::Allow
+                    ToolVerdict::Allow
                 }
             })
         }
+    }
 
+    impl ToolPostHook for RefuseShot {
         fn after(
             &self,
             _call: &ToolCall,
@@ -843,7 +853,9 @@ mod tests {
             "test-agent-hook",
             [calls(&[("c1", "echo"), ("c2", "shot")]), answer("done")],
         );
-        let state = AgentState::new().with_tool_hook(Arc::new(RefuseShot));
+        let state = AgentState::new()
+            .with_tool_pre_hook(Arc::new(RefuseShot))
+            .with_tool_post_hook(Arc::new(RefuseShot));
         let mut agent = Agent::try_with_state(spec, state).await.unwrap();
         agent
             .run("go")

@@ -12,7 +12,6 @@
 
 mod builder;
 mod context;
-mod hook;
 mod image;
 mod memory;
 mod rt;
@@ -22,7 +21,6 @@ mod state;
 
 pub use builder::AgentBuilder;
 pub use context::ContextManager;
-pub use hook::{ToolCall, ToolHook, Verdict};
 pub use memory::Memory;
 pub use rt::*;
 pub use spec::*;
