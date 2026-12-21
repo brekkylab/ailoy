@@ -17,6 +17,43 @@ pub struct SwarmCreateArgs {
     /// The first message of its messenger, in place of the default guide.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guide: Option<String>,
+
+    /// The tags a message may carry, beyond `guide`, which the app alone puts on: `note` and
+    /// `result`, unless given. `{tags}` in the guide is them, one a line with what each means.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<TagSpec>>,
+}
+
+/// A tag the messages of a swarm may carry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TagSpec {
+    /// What it is written as: letters, digits, `-` and `_`, and neither `guide` nor `task`.
+    pub name: String,
+
+    /// What a message it is on is, for the guide to tell the members.
+    #[serde(default)]
+    pub means: String,
+}
+
+impl TagSpec {
+    pub fn new(name: impl Into<String>, means: impl Into<String>) -> Self {
+        TagSpec {
+            name: name.into(),
+            means: means.into(),
+        }
+    }
+
+    /// `note` and `result`, which a swarm's messages carry unless it is given others.
+    pub fn defaults() -> Vec<TagSpec> {
+        vec![
+            TagSpec::new(
+                "note",
+                "what you found, or an approach that failed and why, so that nobody walks the \
+                 same dead end twice",
+            ),
+            TagSpec::new("result", "the overall result, once the work is done"),
+        ]
+    }
 }
 
 /// A member of a swarm to make.
@@ -49,6 +86,10 @@ pub struct SwarmInfo {
 
     /// `idle` where no member is running.
     pub state: SwarmState,
+
+    /// The tags its messages may carry, beyond `guide`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<TagSpec>,
 }
 
 /// A member of a swarm, and the session it runs in.
@@ -78,6 +119,10 @@ pub struct SwarmRecord {
     /// Whether it was cancelled, and no member has been told of anything since.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stopped: bool,
+
+    /// The tags its messages may carry, beyond `guide`.
+    #[serde(default = "TagSpec::defaults")]
+    pub tags: Vec<TagSpec>,
 }
 
 /// A member of a swarm, as the server answers it.
@@ -142,9 +187,18 @@ pub enum MessageTag {
     Result,
     /// A change to a task, written by the task list alone.
     Task,
-    /// One this version does not know. A messenger refuses a message marked with one.
+    /// One a swarm is made with, or one this version does not know. A messenger refuses a
+    /// message marked with one its swarm was not made with.
     #[serde(untagged)]
     Other(String),
+}
+
+impl MessageTag {
+    /// The tag written `name`.
+    pub fn named(name: &str) -> MessageTag {
+        serde_json::from_value(serde_json::Value::String(name.to_owned()))
+            .unwrap_or_else(|_| MessageTag::Other(name.to_owned()))
+    }
 }
 
 /// What writing to a messenger takes: `POST /swarms/{id}/messages`'s body, and the

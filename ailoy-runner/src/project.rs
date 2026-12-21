@@ -35,7 +35,7 @@ use crate::{
     swarm::{
         Author, Member, MemberInfo, MessageTag, MessengerPostArgs, MessengerReadArgs,
         MessengerReadOutput, Notice, Swarm, SwarmCreateArgs, SwarmEvent, SwarmHandle as _,
-        SwarmInfo, SwarmMember, SwarmMessage, SwarmState, check_members,
+        SwarmInfo, SwarmMember, SwarmMessage, SwarmState, TagSpec, check_members, check_tags,
     },
     tool::{MCPServer, MCPTransport},
     webhook::Webhooks,
@@ -1415,6 +1415,8 @@ impl Project {
     /// has none of.
     pub async fn create_swarm(&self, args: &SwarmCreateArgs) -> Result<SwarmInfo, Error> {
         check_members(&args.members).map_err(Error::InvalidArgs)?;
+        let tags = args.tags.clone().unwrap_or_else(TagSpec::defaults);
+        check_tags(&tags).map_err(Error::InvalidArgs)?;
         for member in &args.members {
             let agent = self.get_agent(&member.agent).await?;
             if agent.model_key_provider == ModelKeyProvider::Client {
@@ -1444,7 +1446,7 @@ impl Project {
         }
 
         let id = uuid::Uuid::new_v4().to_string();
-        let (swarm, notices) = Swarm::new(id.clone(), members, args.guide.as_deref());
+        let (swarm, notices) = Swarm::new(id.clone(), members, tags, args.guide.as_deref());
         let swarm = Arc::new(swarm);
         self.swarms.lock().unwrap().insert(id, swarm.clone());
 
@@ -1616,6 +1618,7 @@ impl Project {
         let running = (members.iter()).any(|member| member.state == SwarmState::Running);
         Ok(SwarmInfo {
             id: swarm.id.clone(),
+            tags: swarm.tags.clone(),
             members,
             state: match running {
                 true => SwarmState::Running,

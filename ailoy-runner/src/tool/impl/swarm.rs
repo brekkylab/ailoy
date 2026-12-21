@@ -87,8 +87,8 @@ fn messenger_post_desc() -> ToolDesc {
                 },
                 "tags": {
                     "type": "array",
-                    "items": {"type": "string", "enum": ["note", "result"]},
-                    "description": "\"note\": what you found, or an approach that failed and why. \"result\": the overall result, once every task has ended."
+                    "items": {"type": "string"},
+                    "description": "Tags of those the guide lists, each when it fits the message."
                 }
             },
             "required": ["text"]
@@ -116,8 +116,7 @@ fn messenger_read_desc() -> ToolDesc {
                 },
                 "tag": {
                     "type": "string",
-                    "enum": ["guide", "note", "result", "task"],
-                    "description": "Only the messages with this tag, without moving how far you got."
+                    "description": "Only the messages with this tag, \"guide\" or one the guide lists, without moving how far you got."
                 }
             }
         }))

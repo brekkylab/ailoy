@@ -15,7 +15,7 @@ use std::{
 pub use ailoy_core::swarm::{
     Member, MemberInfo, MemberSpec, MessageTag, MessengerPostArgs, MessengerReadArgs,
     MessengerReadOutput, SwarmCreateArgs, SwarmEvent, SwarmInfo, SwarmMessage, SwarmRecord,
-    SwarmState,
+    SwarmState, TagSpec,
 };
 use futures::{
     FutureExt as _,
@@ -82,6 +82,8 @@ pub enum Notice {
 pub struct Swarm {
     pub id: String,
     pub members: Vec<Member>,
+    /// The tags its messages may carry, beyond `guide`.
+    pub tags: Vec<TagSpec>,
     messenger: Messenger,
     notices: mpsc::UnboundedSender<Notice>,
     /// While set, a message notifies nobody: the swarm is being cancelled.
@@ -102,18 +104,22 @@ impl Swarm {
     pub fn new(
         id: String,
         members: Vec<Member>,
+        tags: Vec<TagSpec>,
         guide: Option<&str>,
     ) -> (Swarm, mpsc::UnboundedReceiver<Notice>) {
         let listed: Vec<String> = (members.iter())
             .map(|member| format!("- {}", member.name))
             .collect();
-        let guide = match guide {
-            Some(guide) => guide.to_owned(),
-            None => GUIDE.replace("{members}", &listed.join("\n")),
-        };
+        let meant: Vec<String> = (tags.iter())
+            .map(|tag| format!("  - \"{}\": {}", tag.name, tag.means))
+            .collect();
+        let guide = (guide.unwrap_or(GUIDE))
+            .replace("{members}", &listed.join("\n"))
+            .replace("{tags}", &meant.join("\n"));
         let record = SwarmRecord {
             id,
             members,
+            tags,
             ..Default::default()
         };
         let (swarm, handed) = Swarm::restore(record, Vec::new());
@@ -137,6 +143,7 @@ impl Swarm {
             members,
             read,
             stopped,
+            tags,
         } = record;
         let (notices, handed) = mpsc::unbounded();
         let quiet = Arc::new(AtomicBool::new(false));
@@ -150,12 +157,14 @@ impl Swarm {
                     let _ = notices.unbounded_send(Notice::Notify { member, message });
                 }
             })
+            .with_tags(tags.iter().map(|tag| MessageTag::named(&tag.name)))
             .on_post(move |message| drop(kept.unbounded_send(Notice::Keep(message.clone()))))
             .restored(messages, read)
         };
         let swarm = Swarm {
             id,
             members,
+            tags,
             messenger,
             notices,
             quiet,
@@ -236,6 +245,7 @@ impl Swarm {
             members: self.members.clone(),
             read: self.messenger.positions(),
             stopped: self.stopped(),
+            tags: self.tags.clone(),
         }
     }
 
@@ -270,6 +280,24 @@ impl SwarmHandle for Swarm {
         }
         .boxed()
     }
+}
+
+/// Why `tags` are not a swarm's tags, if they are not: a name a tag may not have, or two tags
+/// of one name.
+pub fn check_tags(tags: &[TagSpec]) -> Result<(), String> {
+    for (at, tag) in tags.iter().enumerate() {
+        let name = tag.name.as_str();
+        if name.is_empty() || !name.chars().all(is_name_char) || ["guide", "task"].contains(&name) {
+            return Err(format!(
+                "{name:?} is no tag's name: letters, digits, '-' and '_', and neither 'guide' \
+                 nor 'task'"
+            ));
+        }
+        if tags[..at].iter().any(|other| other.name == name) {
+            return Err(format!("two tags are named {name:?}"));
+        }
+    }
+    Ok(())
 }
 
 /// Why `members` make no swarm, if they do not: a name no member may have or two have, or no

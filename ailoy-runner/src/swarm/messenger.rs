@@ -37,12 +37,13 @@ impl Author<'_> {
         }
     }
 
-    fn may_tag(&self, tag: &MessageTag) -> bool {
+    /// Whether it may mark a message with `tag`, of the tags a member may use `tags`.
+    fn may_tag(&self, tag: &MessageTag, tags: &[MessageTag]) -> bool {
         match (self, tag) {
             (Author::Tasks(_), tag) => *tag == MessageTag::Task,
-            (_, MessageTag::Note | MessageTag::Result) => true,
             (Author::App, MessageTag::Guide) => true,
-            _ => false,
+            (_, MessageTag::Guide | MessageTag::Task) => false,
+            (_, tag) => tags.contains(tag),
         }
     }
 }
@@ -58,6 +59,8 @@ type Posted = Box<dyn Fn(&SwarmMessage) + Send + Sync>;
 /// `@name` in its text is notified of it.
 pub struct Messenger {
     members: Vec<String>,
+    /// The tags a message may carry, beyond `guide` and `task`.
+    tags: Vec<MessageTag>,
     notify: Notify,
     posted: Option<Posted>,
     inner: Mutex<Inner>,
@@ -79,10 +82,18 @@ impl Messenger {
     ) -> Messenger {
         Messenger {
             members: members.into_iter().map(Into::into).collect(),
+            tags: vec![MessageTag::Note, MessageTag::Result],
             notify: Box::new(notify),
             posted: None,
             inner: Default::default(),
         }
+    }
+
+    /// Let a message carry the tags `tags`, beyond `guide` and `task`, in place of `note` and
+    /// `result`.
+    pub fn with_tags(mut self, tags: impl IntoIterator<Item = MessageTag>) -> Self {
+        self.tags = tags.into_iter().collect();
+        self
     }
 
     /// Tell `posted` each message as it is written, in the order written, before any member
@@ -118,7 +129,7 @@ impl Messenger {
         tags: Vec<MessageTag>,
         text: &str,
     ) -> Result<SwarmMessage, String> {
-        if let Some(tag) = tags.iter().find(|tag| !author.may_tag(tag)) {
+        if let Some(tag) = tags.iter().find(|tag| !author.may_tag(tag, &self.tags)) {
             let tag = serde_json::to_value(tag).unwrap_or_default();
             let from = author.name();
             return Err(format!("'{from}' may not tag a message {tag}"));

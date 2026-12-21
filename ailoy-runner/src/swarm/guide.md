@@ -22,9 +22,8 @@ removed: to correct one, post another.
   each member who has to act on it, as "@coder-2 can you look at this?". Write @all only
   when every member has to know now.
 - Keep a message short and plain. Refer to a message by its index, as "#17".
-- Tag what you found, or an approach that failed and why, as "note", so that nobody
-  walks the same dead end twice. Tag the overall result, once the work is done, as
-  "result".
+- Tag a message when one of these fits it:
+{tags}
 - Before you post, and before you act on what you remember, read what was posted since
   with messenger_read, then decide again.
 
