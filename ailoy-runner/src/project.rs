@@ -28,7 +28,10 @@ use tokio::sync::{Notify, watch};
 use tracing::{Instrument as _, Span, field::Empty};
 
 use crate::{
-    agent::{AgentProvider, AgentRuntime, AgentStore, MemoryStore, SessionRecord},
+    agent::{
+        AgentProvider, AgentRuntime, AgentStore, Detached, MemoryStore, SessionRecord,
+        completion_message,
+    },
     events::Events,
     membership::{Caller, Membership, MemoryMembership, ProjectRecord},
     serve::{AppAuthenticator, Jwt},
@@ -379,6 +382,9 @@ pub struct Project {
     turns: Arc<tokio::sync::Mutex<HashMap<String, Running>>>,
     /// The sandboxes of the sessions reached since this process began, by session id.
     sandboxes: Arc<Mutex<HashMap<String, virtx::Sandbox>>>,
+    /// The calls its sessions' turns detached, running while this process runs, by session id
+    /// and then call id: each goes on past its turn, and ends with its session.
+    detached: Arc<Mutex<HashMap<String, HashMap<String, tokio::task::AbortHandle>>>>,
     /// What happens in its sessions, told to those subscribed to each.
     events: Arc<Events>,
     /// Where it is told of what happens with no one connected.
@@ -490,6 +496,7 @@ impl Project {
             app_authenticator: Default::default(),
             turns: Default::default(),
             sandboxes: Default::default(),
+            detached: Default::default(),
             events: Default::default(),
             webhooks: Arc::new(Webhooks::new(name)),
         }
@@ -625,6 +632,7 @@ impl Project {
             .await
             .map_err(Error::Store)?;
         for session in sessions {
+            self.end_detached(&session.state.id);
             self.remove_sandbox(&session).await;
         }
         Ok(())
@@ -871,6 +879,7 @@ impl Project {
     pub async fn remove_session(&self, agent: &str, id: &str) -> Result<(), Error> {
         let removed = self.store().remove_session(agent, id).await;
         if let Some(session) = removed.map_err(Error::Store)? {
+            self.end_detached(id);
             self.remove_sandbox(&session).await;
         }
         self.events.close(id);
@@ -1307,7 +1316,77 @@ impl Project {
         let sandbox = self.reach_sandbox(session).await?;
         let state = session.state.clone();
         let made = AgentRuntime::try_in(&self.provider, args.spec, state, sandbox, model_key).await;
-        made.map_err(|e| Error::Unusable(format!("{e:#}")))
+        let mut runtime = made.map_err(|e| Error::Unusable(format!("{e:#}")))?;
+        runtime.on_detach(self.detacher(agent, &session.state.id));
+        Ok(runtime)
+    }
+
+    /// What runs each call a turn of the session `id`, of the agent `agent`, detaches: a task of
+    /// its own, whose result comes to the session as [`completion_message`]'s, by
+    /// [`completed`](Self::completed).
+    fn detacher(&self, agent: &str, id: &str) -> impl Fn(Detached) + Send + Sync + 'static {
+        let (project, agent, id) = (self.clone(), agent.to_owned(), id.to_owned());
+        move |call: Detached| {
+            // Held until the task is noted, which the task waits for to forget it.
+            let mut detached = project.detached.lock().unwrap();
+            let call_id = call.id.clone();
+            let task = tokio::spawn({
+                let (project, agent, id) = (project.clone(), agent.clone(), id.clone());
+                async move {
+                    let result = call.result.await;
+                    let message = completion_message(&call.id, &call.name, result);
+                    project.completed(&agent, &id, message).await;
+                    let mut detached = project.detached.lock().unwrap();
+                    if let Some(calls) = detached.get_mut(&id) {
+                        calls.remove(&call.id);
+                        if calls.is_empty() {
+                            detached.remove(&id);
+                        }
+                    }
+                }
+            });
+            let calls = detached.entry(id.clone()).or_default();
+            calls.insert(call_id, task.abort_handle());
+        }
+    }
+
+    /// `message`, the result of a call a turn of the session `id`, of the agent `agent`,
+    /// detached, comes to the session: it goes to the turn it has running, or waits in its queue
+    /// for the next, which begins now unless the agent's model is called with a client's key,
+    /// which only a request brings. Nothing comes to a session removed.
+    async fn completed(&self, agent: &str, id: &str, message: Message) {
+        let mut turns = self.turns.lock().await;
+        if let Err(e) = self.enqueue_message(agent, id, &message).await {
+            log::debug!("a detached call of the session '{id}' ended: {e}");
+            return;
+        }
+        match turns.get_mut(id) {
+            Some(running) => running.came(message, None),
+            None if self.begins_turns(agent, id).await => {
+                turns.insert(id.to_owned(), Running::default());
+                tokio::spawn(self.next_turn(agent.to_owned(), id.to_owned()));
+            }
+            None => {}
+        }
+    }
+
+    /// Whether this project begins a turn of the session `id`, of the agent `agent`, on its own:
+    /// not where the version it runs as calls its model with a client's key.
+    async fn begins_turns(&self, agent: &str, id: &str) -> bool {
+        let Ok(session) = self.get_session(agent, id).await else {
+            return false;
+        };
+        let version = session.state.agent_version;
+        let args = self.agent_as(agent, version).await;
+        args.is_ok_and(|(_, args)| args.model_key_provider == ModelKeyProvider::Project)
+    }
+
+    /// End every call the session `id`'s turns detached.
+    fn end_detached(&self, id: &str) {
+        let calls = self.detached.lock().unwrap().remove(id);
+        for task in calls.into_iter().flat_map(HashMap::into_values) {
+            task.abort();
+        }
     }
 
     /// Connect to the MCP server `args` describes, and provide its tools as `{name}__{tool}`, in

@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     panic::AssertUnwindSafe,
     sync::{Arc, RwLock},
 };
@@ -8,6 +8,7 @@ use crate::console::Sandbox;
 use anyhow::bail;
 use futures::{
     FutureExt as _, StreamExt as _,
+    future::BoxFuture,
     stream::{BoxStream, FuturesUnordered},
 };
 use tracing::{Instrument as _, Span, field::Empty};
@@ -34,6 +35,47 @@ pub const METRICS_TARGET: &str = "ailoy::metrics";
 fn tool_error(id: String, reason: impl std::fmt::Display) -> Message {
     Message::new(Role::Tool)
         .with_contents([Part::text(format!("error: {reason}"))])
+        .with_id(id)
+}
+
+/// The argument a runtime that detaches calls adds to each tool's, and takes back out before the
+/// tool is called: `true` runs the call in the background.
+pub const BACKGROUND_ARG: &str = "background";
+
+/// A call run in the background: its id, its tool's name, and its result once it ends.
+pub struct Detached {
+    pub id: String,
+    pub name: String,
+    pub result: BoxFuture<'static, Message>,
+}
+
+/// The result a detached call has in the turn that called it, which stays its result.
+fn detached_result(id: String) -> Message {
+    let note = "The call runs in the background. Its result comes later in a message of its own.";
+    Message::new(Role::Tool)
+        .with_contents([Part::Value {
+            value: crate::to_value!({"detached": true, "note": note}),
+        }])
+        .with_id(id)
+}
+
+/// The message that brings the result of the detached call `id`, to the tool `name`, to its
+/// session: a user's message, saying it is no person's, under the call's id. A value becomes its
+/// JSON, as a user's message does not carry one in every API.
+pub fn completion_message(id: &str, name: &str, result: Message) -> Message {
+    let said = format!(
+        "This message is not from a person. It is the result of the call {id} to {name}, which \
+         ran in the background:"
+    );
+    let parts = result.contents.into_iter().map(|part| match part {
+        Part::Value {
+            value: Value::String(text),
+        } => Part::text(text),
+        Part::Value { value } => Part::text(serde_json::to_string(&value).unwrap_or_default()),
+        part => part,
+    });
+    Message::new(Role::User)
+        .with_contents(std::iter::once(Part::text(said)).chain(parts))
         .with_id(id)
 }
 
@@ -81,6 +123,10 @@ pub struct AgentRuntime {
     on_message: Box<dyn FnMut(&AgentState) + Send + Sync>,
     /// The messages that come for the session while a turn of it runs.
     steered: Option<futures::channel::mpsc::UnboundedReceiver<Message>>,
+    /// Given each call the model asks to run in the background.
+    detach: Option<Arc<dyn Fn(Detached) + Send + Sync>>,
+    /// The tools whose args [`BACKGROUND_ARG`] was added to.
+    backgrounded: HashSet<String>,
 }
 
 /// What a turn began by adding to the end of the history.
@@ -206,6 +252,8 @@ impl AgentRuntime {
             spec,
             on_message: Box::new(|_| {}),
             steered: None,
+            detach: None,
+            backgrounded: HashSet::new(),
         })
     }
 
@@ -221,6 +269,46 @@ impl AgentRuntime {
     /// stream once, as a user's message.
     pub fn on_steer(&mut self, steered: futures::channel::mpsc::UnboundedReceiver<Message>) {
         self.steered = Some(steered);
+    }
+
+    /// Let the model run a call in the background: each tool whose args are an object without
+    /// one takes [`BACKGROUND_ARG`], and a call with it `true` is handed to `detach`, its result
+    /// in the turn a note saying so, at once. The tool is called without the arg.
+    pub fn on_detach(&mut self, detach: impl Fn(Detached) + Send + Sync + 'static) {
+        self.detach = Some(Arc::new(detach));
+        for desc in &mut self.tool_descs {
+            let Some(params) = desc.parameters.as_object_mut() else {
+                continue;
+            };
+            let properties = params
+                .entry("properties".to_owned())
+                .or_insert_with(|| Value::Object(Default::default()));
+            let Some(properties) = properties.as_object_mut() else {
+                continue;
+            };
+            if properties.contains_key(BACKGROUND_ARG) {
+                continue;
+            }
+            let about = "Run the call in the background: the turn goes on at once, and its result \
+                         comes later in a message of its own.";
+            properties.insert(
+                BACKGROUND_ARG.to_owned(),
+                crate::to_value!({"type": "boolean", "description": about}),
+            );
+            self.backgrounded.insert(desc.name.clone());
+        }
+    }
+
+    /// `args` of a call to the tool `name` without [`BACKGROUND_ARG`], where the runtime added
+    /// it, and whether it asked for the background.
+    fn take_background(&self, name: &str, mut args: Value) -> (Value, bool) {
+        if !self.backgrounded.contains(name) {
+            return (args, false);
+        }
+        let asked = args
+            .as_object_mut()
+            .and_then(|args| args.shift_remove(BACKGROUND_ARG));
+        (args, matches!(asked, Some(Value::Bool(true))))
     }
 
     /// The messages that came for the session since the turn last took them.
@@ -508,14 +596,16 @@ impl AgentRuntime {
     }
 
     /// Run `calls` concurrently, yielding each result as a [`Role::Tool`] message as it
-    /// finishes, one per call.
+    /// finishes, one per call; a call asked to run in the background is detached, and its
+    /// result is [`detached_result`]'s.
     fn call_tools(&self, calls: Vec<Part>) -> BoxStream<'static, anyhow::Result<Message>> {
         let (sandbox, cx) = (self.sandbox.clone(), self.cx.clone());
         calls
             .iter()
             .filter_map(Part::as_function)
-            .map(|(id, name, args)| {
+            .map(|(id, name, args)| -> BoxFuture<'static, Message> {
                 let tool = self.tools.get(name).cloned();
+                let (args, background) = self.take_background(name, args.clone());
                 let span = tracing::info_span!(
                     "execute_tool",
                     otel.name = %format!("execute_tool {name}"),
@@ -525,15 +615,27 @@ impl AgentRuntime {
                     gen_ai.tool.name = name,
                     gen_ai.tool.call.id = id,
                 );
-                call_tool(
+                let called = call_tool(
                     id.to_owned(),
                     name.to_owned(),
-                    args.clone(),
+                    args,
                     tool,
                     sandbox.clone(),
                     cx.clone(),
                 )
                 .instrument(span)
+                .boxed();
+                match (background, &self.detach) {
+                    (true, Some(detach)) => {
+                        detach(Detached {
+                            id: id.to_owned(),
+                            name: name.to_owned(),
+                            result: called,
+                        });
+                        futures::future::ready(detached_result(id.to_owned())).boxed()
+                    }
+                    _ => called,
+                }
             })
             .collect::<FuturesUnordered<_>>()
             .map(Ok)
