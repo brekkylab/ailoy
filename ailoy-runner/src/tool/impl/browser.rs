@@ -516,8 +516,11 @@ mod tests {
             .unwrap();
         let script = concat!(
             "#!/bin/sh\n",
+            "touch /tmp/ran\n",
+            "if [ \"$2\" = @e1 ]; then sleep 1; fi\n",
+            "echo \"$@\" >> /tmp/driven\n",
             "if [ \"$1\" = screenshot ]; then cp /tmp/shot.png \"$2\"; echo legend; exit 0; fi\n",
-            "if [ \"$1\" = fail ]; then echo no page >&2; exit 1; fi\n",
+            "if [ \"$2\" = @e9 ]; then echo '✗ Unknown ref: e9' >&2; exit 1; fi\n",
             "for a in \"$@\"; do echo \"$a\"; done\n",
         );
         crate::console::write(&sandbox, "/usr/local/bin/browser", script)
@@ -527,6 +530,188 @@ mod tests {
             .await
             .unwrap();
         sandbox
+    }
+
+    /// The text of the result of a call to the tool `name` with `args` in `sandbox`.
+    async fn called(name: &str, args: Value, sandbox: &Sandbox) -> String {
+        let out = (Browser.make(name).unwrap())
+            .call(args, "1", sandbox)
+            .next()
+            .await
+            .unwrap()
+            .message;
+        out.contents[0].as_text().unwrap().to_owned()
+    }
+
+    /// Each tool runs its command, each arg as it is, and a command that fails is an error
+    /// result with what it said.
+    #[tokio::test]
+    async fn test_each_tool_runs_its_command() {
+        let sandbox = sandbox_with_fake_browser().await;
+        let cases = [
+            (
+                "browser_navigate",
+                to_value!({"url": "https://a.b/?q=1"}),
+                "open\nhttps://a.b/?q=1",
+            ),
+            ("browser_navigate_back", to_value!({}), "back"),
+            ("browser_snapshot", to_value!({}), "snapshot"),
+            ("browser_click", to_value!({"ref": "e3"}), "click\n@e3"),
+            ("browser_hover", to_value!({"ref": "@e4"}), "hover\n@e4"),
+            (
+                "browser_type",
+                to_value!({"ref": "e2", "text": "--two words; $HOME", "submit": true}),
+                "press\nEnter",
+            ),
+            (
+                "browser_type",
+                to_value!({"ref": "e2", "text": "-x"}),
+                "fill\n@e2\n--\n-x",
+            ),
+            (
+                "browser_press_key",
+                to_value!({"key": "Control+a"}),
+                "press\nControl+a",
+            ),
+            (
+                "browser_select_option",
+                to_value!({"ref": "e5", "values": ["a", "Bee"]}),
+                "select\n@e5\na\nBee",
+            ),
+            (
+                "browser_scroll",
+                to_value!({"direction": "down"}),
+                "scroll\ndown",
+            ),
+            (
+                "browser_scroll",
+                to_value!({"direction": "up", "amount": 50}),
+                "scroll\nup\n50",
+            ),
+            (
+                "browser_wait_for",
+                to_value!({"text": "Saved"}),
+                "wait\n--text\nSaved",
+            ),
+            (
+                "browser_wait_for",
+                to_value!({"url": "**/done"}),
+                "wait\n--url\n**/done",
+            ),
+            ("browser_wait_for", to_value!({"time": 1.5}), "wait\n1500"),
+            ("browser_tabs", to_value!({"action": "list"}), "tab"),
+            (
+                "browser_tabs",
+                to_value!({"action": "new", "url": "https://a.b"}),
+                "tab\nnew\nhttps://a.b",
+            ),
+            (
+                "browser_tabs",
+                to_value!({"action": "select", "tab": "t2"}),
+                "tab\nt2",
+            ),
+            ("browser_tabs", to_value!({"action": "close"}), "tab\nclose"),
+            (
+                "browser_tabs",
+                to_value!({"action": "list", "tab": "", "url": ""}),
+                "tab",
+            ),
+            (
+                "browser_click",
+                to_value!({"ref": "e9"}),
+                "error: Unknown ref: e9",
+            ),
+        ];
+        for (name, args, said) in cases {
+            assert_eq!(called(name, args, &sandbox).await, said, "{name}");
+        }
+    }
+
+    /// Calls made at once drive the browser one after another, in the order they were made.
+    #[tokio::test]
+    async fn test_calls_made_at_once_drive_the_browser_in_turn() {
+        let sandbox = sandbox_with_fake_browser().await;
+        let calls: futures::stream::FuturesUnordered<_> = ["e1", "e2"]
+            .into_iter()
+            .map(|r#ref| called("browser_click", to_value!({"ref": r#ref}), &sandbox))
+            .collect();
+        calls.collect::<Vec<_>>().await;
+        let driven = crate::console::read(&sandbox, "/tmp/driven").await.unwrap();
+        assert_eq!(String::from_utf8(driven).unwrap(), "click @e1\nclick @e2\n");
+    }
+
+    /// A call whose args the tool does not take is an error result, and runs nothing.
+    #[tokio::test]
+    async fn test_a_call_with_wrong_args_runs_nothing() {
+        let sandbox = sandbox_with_fake_browser().await;
+        let cases = [
+            ("browser_navigate", to_value!({})),
+            ("browser_navigate", to_value!({"url": 3})),
+            ("browser_click", to_value!({"ref": "#submit"})),
+            ("browser_click", to_value!({"ref": "e1", "force": true})),
+            ("browser_type", to_value!({"ref": "e1"})),
+            (
+                "browser_select_option",
+                to_value!({"ref": "e1", "values": []}),
+            ),
+            ("browser_scroll", to_value!({"direction": "sideways"})),
+            (
+                "browser_scroll",
+                to_value!({"direction": "up", "amount": -1}),
+            ),
+            ("browser_wait_for", to_value!({})),
+            ("browser_wait_for", to_value!({"text": "a", "time": 1})),
+            ("browser_tabs", to_value!({"action": "select"})),
+            ("browser_tabs", to_value!({"action": "open"})),
+            ("browser_take_screenshot", to_value!({"full": "yes"})),
+        ];
+        for (name, args) in cases {
+            let said = called(name, args, &sandbox).await;
+            assert!(said.starts_with("error: "), "{name}: {said}");
+        }
+        let ran = crate::console::exec(&sandbox, ["test", "-e", "/tmp/ran"], None).await;
+        assert_ne!(ran.unwrap().code, 0, "the browser was run");
+    }
+
+    /// Through the real abin: a page opened, read, typed in and clicked, and a ref of a page
+    /// left behind an error result.
+    #[tokio::test]
+    async fn test_a_page_is_opened_typed_in_and_clicked() {
+        // A browser takes up to 550 MB.
+        let sandbox = crate::test_sandbox_with(&[BROWSER_ABIN], 2048).await;
+        let one = concat!(
+            "<html><body><input placeholder='Query'>",
+            "<a href='/tmp/two.html'>next</a></body></html>",
+        );
+        crate::console::write(&sandbox, "/tmp/one.html", one)
+            .await
+            .unwrap();
+        crate::console::write(&sandbox, "/tmp/two.html", "<h1>Two</h1>")
+            .await
+            .unwrap();
+
+        called(
+            "browser_navigate",
+            to_value!({"url": "file:///tmp/one.html"}),
+            &sandbox,
+        )
+        .await;
+        let tree = called("browser_snapshot", to_value!({}), &sandbox).await;
+        assert!(tree.contains("textbox \"Query\" [ref=e1]"), "{tree}");
+        assert!(tree.contains("link \"next\" [ref=e2]"), "{tree}");
+        let typed = called(
+            "browser_type",
+            to_value!({"ref": "e1", "text": "ailoy"}),
+            &sandbox,
+        );
+        assert_eq!(typed.await, "Done");
+        let tree = called("browser_snapshot", to_value!({}), &sandbox).await;
+        assert!(tree.contains("ailoy"), "{tree}");
+        called("browser_click", to_value!({"ref": "e2"}), &sandbox).await;
+        let waited = called("browser_wait_for", to_value!({"text": "Two"}), &sandbox).await;
+        assert!(!waited.starts_with("error"), "{waited}");
+        let stale = called("browser_click", to_value!({"ref": "e1"}), &sandbox).await;
+        assert!(stale.starts_with("error: "), "{stale}");
     }
 
     #[tokio::test]

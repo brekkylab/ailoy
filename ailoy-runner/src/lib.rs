@@ -33,6 +33,12 @@ pub use serve::{AppAuthenticator, Jwt, Server, Tls};
 /// loudly.
 #[cfg(test)]
 pub(crate) async fn test_sandbox() -> TestSandbox {
+    test_sandbox_with(&[], 1024).await
+}
+
+/// [`test_sandbox`], with the abins `abins` and `memory_mib` of memory.
+#[cfg(test)]
+pub(crate) async fn test_sandbox_with(abins: &[&str], memory_mib: u32) -> TestSandbox {
     const IMAGE: &str = "python:3.12-slim";
     static CLIENT: tokio::sync::OnceCell<virtx::Client> = tokio::sync::OnceCell::const_new();
     let client = CLIENT
@@ -50,7 +56,8 @@ pub(crate) async fn test_sandbox() -> TestSandbox {
         })
         .await;
     let mut args = virtx::SandboxCreateArgs::new(IMAGE);
-    args.memory_mib = Some(1024);
+    args.memory_mib = Some(memory_mib);
+    args.abins = abins.iter().map(|abin| abin.to_string()).collect();
     client
         .create_sandbox(&args)
         .await

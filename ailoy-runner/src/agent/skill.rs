@@ -159,6 +159,18 @@ fn frontmatter(text: &str) -> anyhow::Result<(String, String)> {
 mod tests {
     use super::*;
 
+    /// The browser abin's skill is not listed: its tools stand in for it.
+    #[tokio::test]
+    async fn test_the_browser_abin_s_skill_is_not_listed() {
+        let sandbox = crate::test_sandbox_with(&[crate::tool::BROWSER_ABIN], 2048).await;
+        let read = crate::console::read(&sandbox, &abin_skill(crate::tool::BROWSER_ABIN)).await;
+        assert!(read.is_ok(), "the abin brings a skill");
+        let listed = render_skills(&[], Some(&sandbox), "anthropic")
+            .await
+            .unwrap();
+        assert_eq!(listed, None);
+    }
+
     #[test]
     fn test_skill_frontmatter() {
         let text = "---\nname: laya\ndescription: \"Decide: with Laya.\"\n---\n\n# Laya\n";
