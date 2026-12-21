@@ -1381,6 +1381,13 @@ impl Project {
         args.is_ok_and(|(_, args)| args.model_key_provider == ModelKeyProvider::Project)
     }
 
+    /// How many calls the session `id`'s turns detached are running.
+    #[cfg(test)]
+    pub(crate) fn detached_calls(&self, id: &str) -> usize {
+        let detached = self.detached.lock().unwrap();
+        detached.get(id).map_or(0, HashMap::len)
+    }
+
     /// End every call the session `id`'s turns detached.
     fn end_detached(&self, id: &str) {
         let calls = self.detached.lock().unwrap().remove(id);

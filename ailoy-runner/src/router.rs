@@ -917,6 +917,8 @@ pub(crate) mod tests {
         /// Calls the tool `wait`, which takes a moment, then answers `heard: ` and the user
         /// message that came meanwhile, or `pong` if none did.
         steps: bool,
+        /// Asked `ping`, calls the tool `wait` in the background, then answers `pong`.
+        detaches: bool,
         /// What it answers: `pong`, unless given.
         says: Option<String>,
     }
@@ -956,6 +958,9 @@ pub(crate) mod tests {
             let output = match (self.fails, self.calls) {
                 (true, _) => Err(anyhow::anyhow!("no words today")),
                 (_, true) => call("nap", crate::to_value!({})),
+                _ if self.detaches && asked == Some("ping") => {
+                    call("wait", crate::to_value!({"background": true}))
+                }
                 _ if self.steps && asked.is_some() && !stepped => {
                     call("wait", crate::to_value!({}))
                 }
@@ -995,6 +1000,7 @@ pub(crate) mod tests {
                     slow: name == Some("slow"),
                     calls: name == Some("calls"),
                     steps: name == Some("steps"),
+                    detaches: name == Some("detaches"),
                     says: None,
                 }))
             },
@@ -1100,6 +1106,7 @@ pub(crate) mod tests {
                 slow: false,
                 calls: false,
                 steps: false,
+                detaches: false,
                 says,
             };
             Box::pin(async move { Ok(Arc::new(parrot) as Arc<dyn InferLangModel>) })
@@ -1407,6 +1414,91 @@ pub(crate) mod tests {
         let args = AgentPutArgs::new(AgentSpec::new("parrot/fails"));
         client.put_agent("p", &args).await.unwrap();
         assert_eq!(ping_outcome(&client, id).await, "pong");
+    }
+
+    /// A call run in the background goes on past its turn, and its result begins a turn of its
+    /// own, with no one's message.
+    #[tokio::test]
+    async fn test_a_detached_call_s_result_begins_a_turn_once_it_ends() {
+        let spec = AgentSpec::new("parrot/detaches").tool("wait");
+        let project = parrots(spec, None);
+        let client = Client::embed(admin_router(one(project.clone())));
+        let id = client
+            .create_session("p", &SessionCreateArgs::new())
+            .await
+            .unwrap()
+            .id;
+        assert_eq!(ping_outcome(&client, &id).await, "pong");
+        let state = client.get_session("p", &id).await.unwrap();
+        let detached = state.history[2].contents[0].as_value().unwrap();
+        assert_eq!(
+            detached.as_object().unwrap()["detached"],
+            crate::datatype::Value::Bool(true)
+        );
+        assert_eq!(project.detached_calls(&id), 1);
+
+        let state = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let state = client.get_session("p", &id).await.unwrap();
+                if state.history.len() == 6 {
+                    break state;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let roles: Vec<Role> = state.history.iter().map(|m| m.role.clone()).collect();
+        let tool = [Role::Assistant, Role::Tool, Role::Assistant];
+        assert_eq!(roles[1..4], tool);
+        assert_eq!(roles[4..], [Role::User, Role::Assistant]);
+        let completed = &state.history[4];
+        assert_eq!(completed.id.as_deref(), Some("c1"));
+        let said = completed.contents[0].as_text().unwrap();
+        assert!(
+            said.contains("not from a person") && said.contains("c1"),
+            "{said}"
+        );
+        assert_eq!(project.detached_calls(&id), 0);
+    }
+
+    #[tokio::test]
+    async fn test_a_detached_call_ends_with_its_session() {
+        let spec = AgentSpec::new("parrot/detaches").tool("wait");
+        let project = parrots(spec, None);
+        let client = Client::embed(admin_router(one(project.clone())));
+        let args = SessionCreateArgs::new();
+        let id = client.create_session("p", &args).await.unwrap().id;
+        assert_eq!(ping_outcome(&client, &id).await, "pong");
+        assert_eq!(project.detached_calls(&id), 1);
+
+        client.remove_session("p", &id).await.unwrap();
+        assert_eq!(project.detached_calls(&id), 0);
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(client.get_session("p", &id).await.is_err());
+    }
+
+    /// A turn goes on from a history whose detached call never brought its result, as after
+    /// the process that ran it ended.
+    #[tokio::test]
+    async fn test_a_turn_goes_on_past_a_detached_call_that_never_ended() {
+        let project = parrots(AgentSpec::new("parrot/x").tool("wait"), None);
+        let client = Client::embed(admin_router(one(project.clone())));
+        let call = Message::new(Role::Assistant).with_tool_calls([Part::function(
+            "c1",
+            "wait",
+            crate::to_value!({}),
+        )]);
+        let note = crate::to_value!({"detached": true, "note": "in the background"});
+        let detached = Message::new(Role::Tool)
+            .with_contents([Part::Value { value: note }])
+            .with_id("c1");
+        let args = SessionCreateArgs::new().history([ping(), call, detached]);
+        let id = client.create_session("p", &args).await.unwrap().id;
+
+        assert_eq!(ping_outcome(&client, &id).await, "pong");
+        let state = client.get_session("p", &id).await.unwrap();
+        assert_eq!(state.history.len(), 5);
     }
 
     #[tokio::test]

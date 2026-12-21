@@ -1117,6 +1117,70 @@ mod tests {
         assert_eq!(model.seen.lock().unwrap()[1].len(), 4);
     }
 
+    /// A call asked for the background is handed off with the tool's own result, and has a note
+    /// in its place in the turn, which calls the model once every call has one; no tool sees
+    /// the arg, which a runtime that detaches nothing does not add.
+    #[tokio::test]
+    async fn test_a_call_asked_for_the_background_is_detached() {
+        let name = "test-agent-detach";
+        let call = |id, background| {
+            let args = to_value!({"x": 1, "background": background});
+            Part::function(id, "args", args)
+        };
+        let calls = Ok(MessageOutput {
+            message: Message::new(Role::Assistant)
+                .with_tool_calls([call("c1", true), call("c2", false)]),
+            finish_reason: FinishReason::ToolCall {},
+            usage: None,
+        });
+        let (model, spec) = scripted(name, [calls, answer("done")]);
+        default_provider().write().unwrap().tools.set((
+            ToolDescBuilder::new("args")
+                .parameters(to_value!({"type": "object", "properties": {}}))
+                .build(),
+            tool_func!(|args: Value| -> Value { args }),
+        ));
+        let spec = spec.tool("args");
+        let takes_background = |agent: &AgentRuntime| {
+            let desc = agent.tool_descs.iter().find(|desc| desc.name == "args");
+            let params = desc.unwrap().parameters.as_object().unwrap();
+            params["properties"]
+                .as_object()
+                .unwrap()
+                .contains_key(BACKGROUND_ARG)
+        };
+        let mut agent = AgentRuntime::try_new(spec).await.unwrap();
+        assert!(!takes_background(&agent));
+        let (sent, mut detached) = futures::channel::mpsc::unbounded();
+        agent.on_detach(move |call| drop(sent.unbounded_send(call)));
+        assert!(takes_background(&agent));
+
+        let outputs: Vec<_> = agent.run(user("hi")).map(Result::unwrap).collect().await;
+        assert_eq!(outputs.len(), 4);
+        let result = |id: &str| {
+            let history = agent.history().iter();
+            let mut result = history.filter(|m| m.id.as_deref() == Some(id));
+            result.next_back().unwrap().contents[0]
+                .as_value()
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(
+            result("c1").as_object().unwrap()["detached"],
+            Value::Bool(true)
+        );
+        assert_eq!(result("c2"), to_value!({"x": 1}));
+        assert_eq!(model.seen.lock().unwrap().len(), 2);
+
+        let call = detached.next().await.unwrap();
+        assert_eq!((call.id.as_str(), call.name.as_str()), ("c1", "args"));
+        let ended = call.result.await;
+        assert_eq!(ended.contents[0].as_value(), Some(&to_value!({"x": 1})));
+        let completed = completion_message(&call.id, &call.name, ended);
+        assert_eq!(completed.role, Role::User);
+        assert_eq!(completed.contents[1].as_text(), Some(r#"{"x":1}"#));
+    }
+
     /// Each message a turn adds is noted as it is added, the history up to it with it.
     #[tokio::test]
     async fn test_each_message_a_turn_adds_is_noted() {
