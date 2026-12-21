@@ -1,12 +1,7 @@
 use std::sync::Arc;
 
 use super::ToolHook;
-use crate::{
-    browser::BrowserSession,
-    console::Sandbox,
-    message::Message,
-    tool::{ToolDesc, ToolFunc},
-};
+use crate::{browser::BrowserSession, console::Sandbox, message::Message};
 
 /// What an [`Agent`](super::Agent) carries from one turn to the next.
 #[derive(Default)]
@@ -28,10 +23,6 @@ pub struct AgentState {
 
     /// What every tool call is put to before it runs, and its result after.
     pub(crate) hook: Option<Arc<dyn ToolHook>>,
-
-    /// Tools of this agent alone, bound as they are rather than resolved by name; taken into
-    /// the agent as it is built.
-    pub(crate) bound_tools: Vec<(ToolDesc, ToolFunc)>,
 }
 
 impl AgentState {
@@ -53,15 +44,6 @@ impl AgentState {
     /// Put every tool call to `hook` before it runs, and its result through it after.
     pub fn with_tool_hook(mut self, hook: Arc<dyn ToolHook>) -> Self {
         self.hook = Some(hook);
-        self
-    }
-
-    /// Give this agent the tool `desc` runs as `func`, whatever the tool registry has under its
-    /// name: a tool bound to what this agent alone works on. One of a name already given
-    /// replaces it.
-    pub fn with_tool(mut self, desc: ToolDesc, func: ToolFunc) -> Self {
-        self.bound_tools.retain(|(d, _)| d.name != desc.name);
-        self.bound_tools.push((desc, func));
         self
     }
 

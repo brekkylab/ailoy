@@ -104,13 +104,6 @@ impl Agent {
             }
         }
 
-        // Bound to this agent; one of a name a spec tool has takes its place.
-        for (desc, func) in std::mem::take(&mut state.bound_tools) {
-            tool_descs.retain(|d| d.name != desc.name);
-            tools.insert(desc.name.clone(), func);
-            tool_descs.push(desc);
-        }
-
         if !state.history.iter().any(|m| m.role == Role::System) {
             let org = split_desc(&spec.model).0;
             let skills = render_skills(&spec.skills, state.sandbox.as_ref(), org).await?;
@@ -863,36 +856,6 @@ mod tests {
         assert!(results["c1"].contains("[after]") && results["c1"].contains("echoed"));
         assert!(results["c2"].contains("refused: not on this task"));
         assert!(!results["c2"].contains("the page"));
-    }
-
-    #[tokio::test]
-    async fn test_a_bound_tool_takes_the_place_of_the_registry_s() {
-        let (_model, spec) = scripted(
-            "test-agent-bound-tool",
-            [calls(&[("c1", "echo")]), answer("done")],
-        );
-        let desc = ToolDescBuilder::new("echo")
-            .parameters(to_value!({"type": "object", "properties": {}}))
-            .build();
-        let state = AgentState::new().with_tool(
-            desc,
-            tool_func!(|_args: Value| -> Value { Value::string("bound") }),
-        );
-        let mut agent = Agent::try_with_state(spec, state).await.unwrap();
-        agent
-            .run("go")
-            .for_each(|result| async {
-                result.unwrap();
-            })
-            .await;
-
-        let results = results_by_id(agent.history());
-        assert!(results["c1"].contains("bound"));
-        assert!(!results["c1"].contains("echoed"));
-        assert_eq!(
-            agent.tool_descs.iter().filter(|d| d.name == "echo").count(),
-            1
-        );
     }
 
     #[tokio::test]
