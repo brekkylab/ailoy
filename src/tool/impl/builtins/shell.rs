@@ -259,7 +259,11 @@ mod tests {
         let f = get_shell_tool_func();
         let sandbox = test_sandbox().await;
         let msg = f
-            .call(to_value!({ "cmd": "seq 1 6000" }), "", &sandbox)
+            .call(
+                to_value!({ "cmd": "seq 1 6000" }),
+                "",
+                crate::tool::ToolEnv::new(Some(&*sandbox), None),
+            )
             .next()
             .await
             .unwrap()
@@ -276,7 +280,11 @@ mod tests {
         let f = get_shell_tool_func();
         let sandbox = test_sandbox().await;
         let msg = f
-            .call(to_value!({}), "", &sandbox)
+            .call(
+                to_value!({}),
+                "",
+                crate::tool::ToolEnv::new(Some(&*sandbox), None),
+            )
             .next()
             .await
             .unwrap()
@@ -295,7 +303,11 @@ mod tests {
         let f = get_shell_tool_func();
         let sandbox = test_sandbox().await;
         let msg = f
-            .call(to_value!({ "cmd": "echo ailoy" }), "", &sandbox)
+            .call(
+                to_value!({ "cmd": "echo ailoy" }),
+                "",
+                crate::tool::ToolEnv::new(Some(&*sandbox), None),
+            )
             .next()
             .await
             .unwrap()
@@ -317,7 +329,7 @@ mod tests {
             .call(
                 to_value!({ "cmd": "sleep 30", "timeout_secs": 1 }),
                 "",
-                &sandbox,
+                crate::tool::ToolEnv::new(Some(&*sandbox), None),
             )
             .next()
             .await
@@ -339,7 +351,11 @@ mod tests {
         let f = get_shell_tool_func();
         let sandbox = test_sandbox().await;
         let msg = f
-            .call(to_value!({ "cmd": "exit 42" }), "", &sandbox)
+            .call(
+                to_value!({ "cmd": "exit 42" }),
+                "",
+                crate::tool::ToolEnv::new(Some(&*sandbox), None),
+            )
             .next()
             .await
             .unwrap()
@@ -363,7 +379,7 @@ mod tests {
             .call(
                 to_value!({ "cmd": format!("echo persisted > {path}") }),
                 "",
-                &sandbox,
+                crate::tool::ToolEnv::new(Some(&*sandbox), None),
             )
             .next()
             .await
@@ -380,7 +396,11 @@ mod tests {
         );
 
         let r2 = f
-            .call(to_value!({ "cmd": format!("cat {path}") }), "", &sandbox)
+            .call(
+                to_value!({ "cmd": format!("cat {path}") }),
+                "",
+                crate::tool::ToolEnv::new(Some(&*sandbox), None),
+            )
             .next()
             .await
             .unwrap()

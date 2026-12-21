@@ -10,6 +10,7 @@
 
 use futures::future::BoxFuture;
 
+use super::ToolEnv;
 use crate::{datatype::Value, message::Message};
 
 /// One tool call, as a [`ToolPreHook`] or [`ToolPostHook`] is asked of it.
@@ -45,13 +46,22 @@ pub enum ToolVerdict {
 /// A host's say over whether an agent's tool call runs. Its hooks run in order before the tool,
 /// and the first [`ToolVerdict::Deny`] stops the call. May wait, on an operator for one.
 pub trait ToolPreHook: Send + Sync {
-    /// Whether `call` runs.
-    fn before(&self, call: &ToolCall) -> BoxFuture<'static, ToolVerdict>;
+    /// Whether `call` runs. `env` is what the call would run with — the same
+    /// [`ToolEnv`] the tool gets — so the hook can read the run's
+    /// [`context`](ToolEnv::context) and decide by it.
+    fn before(&self, call: &ToolCall, env: ToolEnv<'_>) -> BoxFuture<'static, ToolVerdict>;
 }
 
 /// A host's say over what an agent's tool result says. Its hooks run in order on the result of a
 /// call that ran, each rewriting it. Not asked of a call a [`ToolPreHook`] refused. May wait.
 pub trait ToolPostHook: Send + Sync {
-    /// The result `call` gives the model, from the one it was handed.
-    fn after(&self, call: &ToolCall, result: Message) -> BoxFuture<'static, Message>;
+    /// The result `call` gives the model, from the one it was handed. `env` is the same
+    /// [`ToolEnv`] the call ran with, so the hook can read the run's
+    /// [`context`](ToolEnv::context) and rewrite by it.
+    fn after(
+        &self,
+        call: &ToolCall,
+        result: Message,
+        env: ToolEnv<'_>,
+    ) -> BoxFuture<'static, Message>;
 }

@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{any::Any, sync::Arc};
 
 use futures::{
     StreamExt,
@@ -18,41 +18,74 @@ pub(crate) fn tool_error(id: String, reason: impl std::fmt::Display) -> Message 
         .with_id(id)
 }
 
-/// A tool body that borrows the sandbox for as long as its stream runs.
-#[rustfmt::skip]
-type SandboxFn =
-    dyn for<'a> Fn(Value, String, &'a Sandbox) -> BoxStream<'a, MessageOutput> + Send + Sync;
-
-#[derive(Clone)]
-enum ToolFuncInner {
-    Pure(Arc<dyn Fn(Value, String) -> BoxStream<'static, MessageOutput> + Send + Sync>),
-    WithSandbox(Arc<SandboxFn>),
+/// What ailoy lends a tool for the span of one call, and lends its hooks too. Each borrow
+/// lives as long as the returned stream. A tool or hook reads whichever it needs; one that
+/// needs a resource it is not given reports its own error.
+#[derive(Clone, Copy)]
+pub struct ToolEnv<'a> {
+    sandbox: Option<&'a Sandbox>,
+    context: Option<&'a (dyn Any + Send + Sync)>,
 }
+
+impl<'a> ToolEnv<'a> {
+    pub(crate) fn new(
+        sandbox: Option<&'a Sandbox>,
+        context: Option<&'a (dyn Any + Send + Sync)>,
+    ) -> Self {
+        Self { sandbox, context }
+    }
+
+    /// The agent's sandbox, for a tool that runs commands in it. `None` if the agent has none.
+    pub fn sandbox(&self) -> Option<&'a Sandbox> {
+        self.sandbox
+    }
+
+    /// The embedder's per-run context, downcast to `T`; opaque to ailoy. `None` if unset or not a `T`.
+    pub fn context<T: Any>(&self) -> Option<&'a T> {
+        self.context.and_then(|e| e.downcast_ref::<T>())
+    }
+}
+
+/// A tool body: it takes the call's arguments, its id, and a [`ToolEnv`] it reads the
+/// sandbox and embedder context from. The returned stream borrows the env.
+#[rustfmt::skip]
+type ToolFn =
+    dyn for<'a> Fn(Value, String, ToolEnv<'a>) -> BoxStream<'a, MessageOutput> + Send + Sync;
 
 #[derive(Clone)]
 pub struct ToolFunc {
-    inner: ToolFuncInner,
+    f: Arc<ToolFn>,
 }
 
 impl ToolFunc {
-    /// Construct a [`ToolFunc`] from a closure that does not need a sandbox.
+    /// Construct a [`ToolFunc`] from a closure that receives a [`ToolEnv`] each call. The
+    /// closure reads what it needs (`env.sandbox()`, `env.context::<T>()`) and reports its own
+    /// error when a resource it needs is absent.
     ///
-    /// Prefer the [`crate::tool_func!`] macro; use `new` only for advanced
-    /// cases the macro does not cover.
+    /// Prefer the [`crate::tool_func!`] macro; use `new` directly for a tool that reads the
+    /// embedder's [`context`](ToolEnv::context).
     pub fn new<F>(f: F) -> Self
+    where
+        F: for<'a> Fn(Value, String, ToolEnv<'a>) -> BoxStream<'a, MessageOutput>
+            + Send
+            + Sync
+            + 'static,
+    {
+        Self { f: Arc::new(f) }
+    }
+
+    /// Macro sugar for a tool that needs nothing from the env. Adapts to [`new`](Self::new).
+    #[doc(hidden)]
+    pub fn new_pure<F>(f: F) -> Self
     where
         F: Fn(Value, String) -> BoxStream<'static, MessageOutput> + Send + Sync + 'static,
     {
-        Self {
-            inner: ToolFuncInner::Pure(Arc::new(f)),
-        }
+        Self::new(move |args, id, _env: ToolEnv<'_>| f(args, id))
     }
 
-    /// Construct a [`ToolFunc`] from a closure that borrows the agent's `&Sandbox`.
-    /// The returned stream's lifetime is tied to the borrow.
-    ///
-    /// Prefer the [`crate::tool_func!`] macro; use `new_with_sandbox` only
-    /// for advanced cases the macro does not cover.
+    /// Macro sugar for a tool that borrows the agent's `&Sandbox`. Adapts to [`new`](Self::new),
+    /// reporting an error when the agent has no sandbox.
+    #[doc(hidden)]
     pub fn new_with_sandbox<F>(f: F) -> Self
     where
         F: for<'a> Fn(Value, String, &'a Sandbox) -> BoxStream<'a, MessageOutput>
@@ -60,42 +93,30 @@ impl ToolFunc {
             + Sync
             + 'static,
     {
-        Self {
-            inner: ToolFuncInner::WithSandbox(Arc::new(f)),
-        }
+        Self::new(move |args, id, env: ToolEnv<'_>| match env.sandbox() {
+            Some(sandbox) => f(args, id, sandbox),
+            None => __private::no_sandbox(id),
+        })
     }
 
-    /// Whether this tool's inner closure takes the `&Sandbox`.
-    pub fn needs_sandbox(&self) -> bool {
-        matches!(self.inner, ToolFuncInner::WithSandbox(_))
-    }
-
-    /// Invoke the tool without a sandbox, or `None` if it needs one.
-    ///
-    /// `None` for a sandbox tool, since a sandbox can't be fabricated.
-    pub fn call_pure(
-        &self,
-        args: Value,
-        id: impl Into<String>,
-    ) -> Option<BoxStream<'static, MessageOutput>> {
-        match &self.inner {
-            ToolFuncInner::Pure(f) => Some(f(args, id.into())),
-            ToolFuncInner::WithSandbox(_) => None,
-        }
-    }
-
-    /// Invoke the tool. `sandbox` is always required; pure variants ignore it.
-    /// A caller with no sandbox to lend uses [`call_pure`](Self::call_pure).
+    /// Invoke the tool with the call's [`ToolEnv`].
     pub fn call<'a>(
         &self,
         args: Value,
         id: impl Into<String>,
-        sandbox: &'a Sandbox,
+        env: ToolEnv<'a>,
     ) -> BoxStream<'a, MessageOutput> {
-        match &self.inner {
-            ToolFuncInner::Pure(f) => f(args, id.into()),
-            ToolFuncInner::WithSandbox(f) => f(args, id.into(), sandbox),
-        }
+        (self.f)(args, id.into(), env)
+    }
+
+    /// Invoke the tool with an empty env (no sandbox, no context); a tool that needs one reports
+    /// its own error. Convenience for pure tools, chiefly in tests.
+    pub fn call_pure(
+        &self,
+        args: Value,
+        id: impl Into<String>,
+    ) -> BoxStream<'static, MessageOutput> {
+        self.call(args, id, ToolEnv::new(None, None))
     }
 }
 
@@ -133,6 +154,15 @@ pub mod __private {
             usage: None,
         }))
         .boxed()
+    }
+
+    /// The error a sandbox tool returns when the agent lent it no sandbox.
+    pub fn no_sandbox(id: String) -> BoxStream<'static, MessageOutput> {
+        message_to_stream(tool_error(
+            id,
+            "this tool needs a sandbox, and the agent has none; \
+             give it one with `AgentBuilder::sandbox`",
+        ))
     }
 
     pub fn value_fut_to_stream<'a>(
@@ -243,7 +273,7 @@ macro_rules! tool_func {
     (|$args:ident : Value| -> Result<Value, $err:ty> $body:block) => {
         {
             let body = move |$args: $crate::datatype::Value| -> ::core::result::Result<$crate::datatype::Value, $err> { $body };
-            $crate::tool::ToolFunc::new(move |args, id| {
+            $crate::tool::ToolFunc::new_pure(move |args, id| {
                 $crate::tool::__private::message_to_stream($crate::tool::__private::result_message(id, body(args)))
             })
         }
@@ -253,7 +283,7 @@ macro_rules! tool_func {
     };
     (async |$args:ident : Value| -> Result<Value, $err:ty>
         with [$($cap:ident = $expr:expr),* $(,)?] $body:block) => {
-        $crate::tool::ToolFunc::new(move |$args, id| {
+        $crate::tool::ToolFunc::new_pure(move |$args, id| {
             $(let $cap = $expr;)*
             let fut = async move $body;
             $crate::tool::__private::message_fut_to_stream(::std::boxed::Box::pin(async move {
@@ -264,7 +294,7 @@ macro_rules! tool_func {
     };
     // ─── sync, pure ───────────────────────────────────────────────────────
     (|$args:ident : Value| -> Value $body:block) => {
-        $crate::tool::ToolFunc::new(
+        $crate::tool::ToolFunc::new_pure(
             move |$args: $crate::datatype::Value, id: ::std::string::String| {
                 let value: $crate::datatype::Value = $body;
                 $crate::tool::__private::value_to_stream(id, value)
@@ -273,7 +303,7 @@ macro_rules! tool_func {
     };
 
     (|$args:ident : Value, $id:ident : String| -> Message $body:block) => {
-        $crate::tool::ToolFunc::new(
+        $crate::tool::ToolFunc::new_pure(
             move |$args: $crate::datatype::Value, $id: ::std::string::String| {
                 let message: $crate::message::Message = $body;
                 $crate::tool::__private::message_to_stream(message)
@@ -318,7 +348,7 @@ macro_rules! tool_func {
         async |$args:ident : Value| -> Value
             with [$($cap:ident = $expr:expr),* $(,)?] $body:block
     ) => {
-        $crate::tool::ToolFunc::new(
+        $crate::tool::ToolFunc::new_pure(
             move |$args: $crate::datatype::Value, id: ::std::string::String| {
                 $(let $cap = $expr;)*
                 let fut: ::futures::future::BoxFuture<'static, $crate::datatype::Value> =
@@ -338,7 +368,7 @@ macro_rules! tool_func {
         async |$args:ident : Value, $id:ident : String| -> Message
             with [$($cap:ident = $expr:expr),* $(,)?] $body:block
     ) => {
-        $crate::tool::ToolFunc::new(
+        $crate::tool::ToolFunc::new_pure(
             move |$args: $crate::datatype::Value, $id: ::std::string::String| {
                 $(let $cap = $expr;)*
                 let fut: ::futures::future::BoxFuture<'static, $crate::message::Message> =
@@ -400,7 +430,7 @@ macro_rules! tool_func {
 
     // ─── stream, pure ─────────────────────────────────────────────────────
     (stream |$args:ident : Value| -> Value $body:block) => {
-        $crate::tool::ToolFunc::new(
+        $crate::tool::ToolFunc::new_pure(
             move |$args: $crate::datatype::Value, id: ::std::string::String| {
                 let s: ::futures::stream::BoxStream<'static, $crate::datatype::Value> =
                     ::futures::StreamExt::boxed($body);
@@ -410,7 +440,7 @@ macro_rules! tool_func {
     };
 
     (stream |$args:ident : Value, $id:ident : String| -> Message $body:block) => {
-        $crate::tool::ToolFunc::new(
+        $crate::tool::ToolFunc::new_pure(
             move |$args: $crate::datatype::Value, $id: ::std::string::String| {
                 let s: ::futures::stream::BoxStream<'static, $crate::message::Message> =
                     ::futures::StreamExt::boxed($body);
@@ -460,7 +490,11 @@ mod tests {
         let sandbox = test_sandbox().await;
         let f = tool_func!(|_args: Value| -> Value { Value::string("ok") });
         let out = f
-            .call(Value::object_empty(), "call-1", &sandbox)
+            .call(
+                Value::object_empty(),
+                "call-1",
+                ToolEnv::new(Some(&sandbox), None),
+            )
             .next()
             .await
             .unwrap();
@@ -476,7 +510,11 @@ mod tests {
         let sandbox = test_sandbox().await;
         let f = tool_func!(|_args: Value, _sandbox: &Sandbox| -> Value { Value::string("ok") });
         let out = f
-            .call(Value::object_empty(), "call-1", &sandbox)
+            .call(
+                Value::object_empty(),
+                "call-1",
+                ToolEnv::new(Some(&sandbox), None),
+            )
             .next()
             .await
             .unwrap();
@@ -491,7 +529,11 @@ mod tests {
         let sandbox = test_sandbox().await;
         let f = tool_func!(async |_args: Value| -> Value { Value::bool(true) });
         let out = f
-            .call(Value::object_empty(), "call-1", &sandbox)
+            .call(
+                Value::object_empty(),
+                "call-1",
+                ToolEnv::new(Some(&sandbox), None),
+            )
             .next()
             .await
             .unwrap();
@@ -509,7 +551,11 @@ mod tests {
             Value::string(r.stdout.trim().to_string())
         });
         let out = f
-            .call(Value::object_empty(), "call-1", &sandbox)
+            .call(
+                Value::object_empty(),
+                "call-1",
+                ToolEnv::new(Some(&sandbox), None),
+            )
             .next()
             .await
             .unwrap();
@@ -526,7 +572,11 @@ mod tests {
             stream::iter(vec![Value::integer(1), Value::integer(2), Value::integer(3)])
         });
         let outputs: Vec<_> = f
-            .call(Value::object_empty(), "call-1", &sandbox)
+            .call(
+                Value::object_empty(),
+                "call-1",
+                ToolEnv::new(Some(&sandbox), None),
+            )
             .collect()
             .await;
         assert_eq!(outputs.len(), 3);
@@ -555,8 +605,7 @@ mod tests {
         let data = Value::string("error: this is data");
         for tool in [sync, late] {
             let failed = tool
-                .call_pure(Value::Null, "bad")
-                .unwrap()
+                .call(Value::Null, "bad", ToolEnv::new(None, None))
                 .next()
                 .await
                 .unwrap();
@@ -567,8 +616,7 @@ mod tests {
                 Some("error: missing input")
             );
             let output = tool
-                .call_pure(data.clone(), "ok")
-                .unwrap()
+                .call(data.clone(), "ok", ToolEnv::new(None, None))
                 .next()
                 .await
                 .unwrap();
@@ -577,11 +625,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_needs_sandbox() {
-        let pure = tool_func!(|_args: Value| -> Value { Value::bool(false) });
+    async fn a_sandbox_tool_without_a_sandbox_reports_an_error() {
         let with_sandbox =
             tool_func!(|_args: Value, _sandbox: &Sandbox| -> Value { Value::bool(true) });
-        assert!(!pure.needs_sandbox());
-        assert!(with_sandbox.needs_sandbox());
+        let out = with_sandbox
+            .call(Value::object_empty(), "call-1", ToolEnv::new(None, None))
+            .next()
+            .await
+            .unwrap();
+        assert_eq!(out.message.role, Role::Tool);
+        assert!(
+            out.message.contents[0]
+                .as_text()
+                .is_some_and(|t| t.contains("needs a sandbox"))
+        );
     }
 }
