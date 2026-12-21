@@ -1,9 +1,12 @@
 //! A language model backed by the Gemini CLI in headless mode.
 //!
 //! Each call starts one `gemini` process, with no extensions (`-e none`), in
-//! a project directory of its own: an empty temporary directory under a
-//! directory private to the user ([`PROJECT_DIR`] under the user's cache
-//! directory, see [`project_dir`]), holding only `.gemini/settings.json`.
+//! a project directory it has to itself while it runs: an empty directory
+//! under a directory private to the user ([`PROJECT_DIR`] under the user's
+//! cache directory, see [`project_dir`]), holding only `.gemini/settings.json`.
+//! The directory is then kept for the model's later calls: the CLI tells the
+//! model its working directory, so a fresh directory per call would change the
+//! prompt's prefix every time and defeat the prompt cache.
 //! These project settings take precedence over the user's (see
 //! [`GeminiCliModel::settings`]): they keep the CLI's own tools and context
 //! files out, declare the tools through a discovery command that prints the
@@ -29,6 +32,7 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{Arc, Mutex},
 };
 
 use anyhow::Context as _;
@@ -130,6 +134,32 @@ const IMAGE_PROMPT: &str = "Reply to the message above.";
 pub struct GeminiCliModel {
     program: String,
     model: Option<String>,
+    /// The project directories no call is running in, kept for this model's later calls (see
+    /// [`GeminiCliModel::project`]). Shared, not cloned, so the clone each call makes gives its
+    /// directory back to the same ones.
+    projects: Arc<Mutex<Vec<tempfile::TempDir>>>,
+}
+
+/// A project directory one call runs in, given back to the model's free ones when dropped.
+struct Project {
+    dir: Option<tempfile::TempDir>,
+    free: Arc<Mutex<Vec<tempfile::TempDir>>>,
+}
+
+impl Project {
+    fn path(&self) -> &Path {
+        self.dir.as_ref().expect("held until dropped").path()
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        if let Some(dir) = self.dir.take()
+            && let Ok(mut free) = self.free.lock()
+        {
+            free.push(dir);
+        }
+    }
 }
 
 impl Default for GeminiCliModel {
@@ -143,7 +173,23 @@ impl GeminiCliModel {
         Self {
             program: "gemini".to_owned(),
             model: None,
+            projects: Arc::default(),
         }
+    }
+
+    /// A project directory for one call, given back when the call ends: one an earlier call
+    /// gave back, so calls one after another run in the same directory, or a new one when
+    /// every directory is in use, so calls at the same time never share their settings.
+    fn project(&self) -> anyhow::Result<Project> {
+        let free = self.projects.lock().expect("project lock poisoned").pop();
+        let dir = match free {
+            Some(dir) => dir,
+            None => project_dir()?,
+        };
+        Ok(Project {
+            dir: Some(dir),
+            free: self.projects.clone(),
+        })
     }
 
     /// Model name for `--model` (e.g. `"gemini-3.5-flash"`); unset keeps the CLI default.
@@ -171,7 +217,9 @@ impl GeminiCliModel {
     ) -> anyhow::Result<Command> {
         let gemini_home = super::codex_cli::env_dir(gemini_home)?;
         let settings_dir = project.join(".gemini");
-        std::fs::create_dir(&settings_dir)?;
+        // `create_dir_all`, not `create_dir`: the project directory is kept across calls, so on
+        // every call after the first it is already there.
+        std::fs::create_dir_all(&settings_dir)?;
         let settings = self.settings(options, gemini_home.as_deref())?;
         std::fs::write(
             settings_dir.join("settings.json"),
@@ -309,10 +357,11 @@ impl GeminiCliModel {
     }
 }
 
-/// A new project directory for one call, empty, in a directory private to the
-/// user (see [`private_dir`](super::codex_cli::private_dir)). Removed when dropped.
+/// A new project directory, empty, for a call that finds none free (see
+/// [`GeminiCliModel::project`]), in a directory private to the user (see
+/// [`private_dir`](super::codex_cli::private_dir)). Removed when dropped.
 ///
-/// Each call has its own, since the call's model config goes in its settings.
+/// A call has one to itself while it runs, since the call's model config goes in its settings.
 /// The CLI trusts it (`GEMINI_CLI_TRUST_WORKSPACE`), so loads its
 /// `.gemini/settings.json`, and looks for a `.env` file from it upwards
 /// (`.gemini/.env` or `.env` in each directory up to the root). Under the
@@ -435,7 +484,7 @@ impl InferLangModel for GeminiCliModel {
         let options = options.clone();
 
         Box::pin(async_stream::try_stream! {
-            let project = project_dir()?;
+            let project = this.project()?;
             let workdir = tempfile::tempdir()?;
             let mut child = this
                 .command(
@@ -1140,5 +1189,56 @@ mod tests {
             lines[3]["content"],
             serde_json::json!([{"text": "and this?"}, inline])
         );
+    }
+
+    /// Calls one after another run in the same project directory, whose path the CLI tells the
+    /// model, and calls at the same time each run on their own settings.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn calls_keep_their_directory_and_their_own_settings() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("gemini");
+        // Reads its settings a moment after it starts, then replies with where it ran and
+        // whether its settings carry an output schema.
+        std::fs::write(
+            &program,
+            "#!/bin/sh\ncat > /dev/null\nsleep 0.3\n\
+             if grep -q responseJsonSchema .gemini/settings.json; then s=schema; else s=none; fi\n\
+             printf '{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"%s %s\"}\\n' \"$(pwd)\" \"$s\"\n\
+             printf '{\"type\":\"result\",\"status\":\"success\",\"stats\":{\"input_tokens\":1,\"output_tokens\":1}}\\n'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let model = GeminiCliModel::new().with_program(program.to_string_lossy());
+        let messages = [Message::new(Role::User).with_contents([Part::text("hi")])];
+        let schema = LangModelOptions {
+            output_schema: Some(crate::to_value!({"type": "object"})),
+            ..Default::default()
+        };
+        let reply = |out: anyhow::Result<MessageOutput>| {
+            let out = out.unwrap();
+            let text = out.message.contents[0].as_text().unwrap().to_owned();
+            let (dir, settings) = text.rsplit_once(' ').unwrap();
+            (dir.to_owned(), settings.to_owned())
+        };
+
+        let (first, _) = reply(model.infer(&messages, &[], &schema).await);
+        let (again, _) = reply(
+            model
+                .clone()
+                .infer(&messages, &[], &LangModelOptions::default())
+                .await,
+        );
+        assert_eq!(first, again, "a later call ran in another directory");
+
+        let (with_schema, without) = tokio::join!(
+            model.infer(&messages, &[], &schema),
+            model.infer(&messages, &[], &LangModelOptions::default()),
+        );
+        assert_eq!(reply(with_schema).1, "schema");
+        assert_eq!(reply(without).1, "none");
     }
 }
