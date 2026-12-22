@@ -605,7 +605,8 @@ async fn refusal(
     None
 }
 
-/// `result` as each of `hooks` in turn rewrites it. One that panics leaves it as it was.
+/// `result` as each of `hooks` in turn rewrites it. One that panics leaves an error in its place,
+/// since it may be the one that would have hidden something.
 async fn rewrite(
     hooks: &[Arc<dyn ToolPostHook>],
     call: &ToolCall,
@@ -613,14 +614,11 @@ async fn rewrite(
     env: ToolEnv<'_>,
 ) -> Message {
     for hook in hooks {
-        let rewritten = AssertUnwindSafe(async { hook.after(call, result.clone(), env).await });
-        match rewritten.catch_unwind().await {
-            Ok(rewritten) => result = rewritten,
-            Err(_) => log::warn!(
-                "a post-hook panicked on the result of '{}', which is kept as it was",
-                call.name
-            ),
-        }
+        let rewritten = AssertUnwindSafe(async { hook.after(call, result, env).await });
+        result = match rewritten.catch_unwind().await {
+            Ok(rewritten) => rewritten,
+            Err(_) => call.post_hook_failed(),
+        };
     }
     result
 }
@@ -1079,13 +1077,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_a_post_hook_that_panics_leaves_the_result_as_it_was() {
+    async fn test_a_post_hook_that_panics_withholds_the_result() {
         suppress_panics!();
         let state =
             AgentState::new().with_tool_post_hook(Arc::new(After(|_| -> Message { panic!() })));
         let results = hooked_results("test-agent-post-hook-panic", state).await;
 
-        assert_eq!(text_of(&results["c2"]), "the page");
+        let withheld = "error: tool 'shot' ran, but a hook failed on its result, which is withheld";
+        assert_eq!(text_of(&results["c2"]), withheld);
+        assert_eq!(images_in(&[results["c2"].clone()]), 0);
     }
 
     /// Refuses a call when the run's context says so.
