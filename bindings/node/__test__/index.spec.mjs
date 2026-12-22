@@ -690,3 +690,103 @@ test('a hook reads the context the run was given', async (t) => {
     await agent.close()
   }
 })
+
+/** One turn under `hook` as a pre-hook: whether `add` ran, and the text of its result, if any. */
+async function gated(t, hook) {
+  const server = await fakeModel()
+  t.after(() => server.close())
+  serve('fake', server)
+  let ran = false
+  const desc = registerTool(ADD, ({ a, b }) => {
+    ran = true
+    return a + b
+  })
+  const agent = await new AgentBuilder('fake/model').tool(desc).toolPreHook(hook).build()
+  try {
+    const outputs = []
+    for await (const output of agent.run('what is 2 + 3?')) outputs.push(output)
+    return { ran, text: outputs[1].message.contents[0].text }
+  } finally {
+    await agent.close()
+  }
+}
+
+test('a pre-hook allows a call by its verdict or by returning nothing', async (t) => {
+  const allowing = [
+    () => ToolVerdict.allow(),
+    async () => ToolVerdict.allow(),
+    () => {},
+    async () => null,
+  ]
+  for (const hook of allowing) {
+    assert.equal((await gated(t, hook)).ran, true, String(hook))
+  }
+})
+
+test('a pre-hook that denies, throws or returns anything else refuses the call', async (t) => {
+  const refusing = [
+    () => ToolVerdict.deny(''),
+    async () => ToolVerdict.deny('no'),
+    () => {
+      throw new Error('broken')
+    },
+    async () => {
+      throw new Error('broken')
+    },
+    () => ({ reason: 'not a verdict' }),
+    async () => ({ reason: 'not a verdict' }),
+    () => ({}),
+    () => [],
+    () => false,
+    () => 'no',
+  ]
+  for (const hook of refusing) {
+    const { ran, text } = await gated(t, hook)
+    assert.equal(ran, false, String(hook))
+    assert.match(text, /the call to 'add' was refused: /)
+  }
+})
+
+test('a post-hook that throws or returns nothing keeps the result', async (t) => {
+  const server = await fakeModel()
+  t.after(() => server.close())
+  serve('fake', server)
+  const desc = registerTool(ADD, ({ a, b }) => a + b)
+  const throws = async () => {
+    throw new Error('broken')
+  }
+  const agent = await new AgentBuilder('fake/model')
+    .tool(desc)
+    .toolPostHook(() => {})
+    .toolPostHook(throws)
+    .build()
+  try {
+    const outputs = []
+    for await (const output of agent.run('what is 2 + 3?')) outputs.push(output)
+    assert.deepEqual(outputs[1].message.contents, [{ type: 'value', value: 5 }])
+  } finally {
+    await agent.close()
+  }
+})
+
+test('runStream hands a hook its context, and null without one', async (t) => {
+  const server = await fakeModel()
+  t.after(() => server.close())
+  serve('fake', server)
+  const seen = []
+  const agent = await new AgentBuilder('fake/model')
+    .tool(registerTool(ADD, ({ a, b }) => a + b))
+    .toolPreHook((_call, context) => {
+      seen.push(context)
+    })
+    .build()
+  try {
+    for (const options of [{ context: { budget: 5 } }, { context: undefined }, undefined]) {
+      for await (const _ of agent.runStream('what is 2 + 3?', options)) {
+      }
+    }
+    assert.deepEqual(seen, [{ budget: 5 }, null, null])
+  } finally {
+    await agent.close()
+  }
+})

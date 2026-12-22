@@ -112,16 +112,16 @@ impl PyAgentBuilder {
         Self::update(slf, |b| Ok(b.tools(descs)))
     }
 
-    /// Ask `hook` of each tool call before it runs. Hooks are asked in the order added, and the
-    /// first to return a reason refuses the call with it; see [`crate::tool`].
+    /// Ask `hook` whether each tool call runs. Hooks are asked in the order added, and the first to
+    /// return `ToolVerdict.deny(reason)`, or to raise, refuses the call.
     fn tool_pre_hook<'py>(slf: PyRef<'py, Self>, hook: Py<PyAny>) -> PyResult<PyRef<'py, Self>> {
         Self::update(slf, |b| {
             Ok(b.tool_pre_hook(Arc::new(tool::PyPreHook::new(hook))))
         })
     }
 
-    /// Pass each tool call's result through `hook` before it reaches the history. Hooks are asked
-    /// in the order added; see [`crate::tool`].
+    /// Pass each tool call's result through `hook` before it reaches the history, in the order
+    /// added. One that returns `None`, or raises, keeps the result.
     fn tool_post_hook<'py>(slf: PyRef<'py, Self>, hook: Py<PyAny>) -> PyResult<PyRef<'py, Self>> {
         Self::update(slf, |b| {
             Ok(b.tool_post_hook(Arc::new(tool::PyPostHook::new(hook))))

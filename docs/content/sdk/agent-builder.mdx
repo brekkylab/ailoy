@@ -194,7 +194,7 @@ Adds several tools at once, such as the list an [MCP registration](/docs/sdk/too
 
 ## tool_pre_hook
 
-Adds a hook asked before each tool call runs — to watch it or refuse it. Hooks are asked in the order added, and the first to return a reason refuses the call. Node.js: `toolPreHook`. See [Hooks](/docs/guides/tools/#hooks).
+Adds a hook asked before each tool call runs, to watch it or refuse it. Hooks are asked in the order added, and the first to deny refuses the call. Node.js: `toolPreHook`. See [Hooks](/docs/guides/tools/#hooks).
 
 <Tabs syncKey="lang">
 <TabItem label="Python" icon="seti:python">
@@ -207,7 +207,7 @@ Adds a hook asked before each tool call runs — to watch it or refuse it. Hooks
 <TabItem label="Node.js" icon="seti:javascript">
 
 ```js
-.toolPreHook(hook: (call, context) => ToolVerdict | null | undefined | Promise<...>): AgentBuilder
+.toolPreHook(hook: ToolPreHook): AgentBuilder
 ```
 
 </TabItem>
@@ -222,11 +222,11 @@ Adds a hook asked before each tool call runs — to watch it or refuse it. Hooks
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `hook` | callable (Python/Node.js), `Arc<dyn ToolPreHook>` (Rust) | Called with the call (`id`, `name`, `args`) and the run's context. Returns `ToolVerdict.deny(reason)` to refuse the call, or `ToolVerdict.allow()`/nothing to allow it. May be async. |
+| `hook` | callable (Python/Node.js), `Arc<dyn ToolPreHook>` (Rust) | Called with the call (`id`, `name`, `args`) and the run's context. Returns `ToolVerdict.deny(reason)` to refuse the call, or `ToolVerdict.allow()`/nothing to allow it. One that throws refuses the call. May be async. |
 
 ## tool_post_hook
 
-Adds a hook asked after each tool call that ran, to rewrite its result before the model sees it. Hooks are asked in the order added. Node.js: `toolPostHook`. See [Hooks](/docs/guides/tools/#hooks).
+Adds a hook asked after each tool call that was not refused, to rewrite its result before the model sees it. Hooks are asked in the order added. Node.js: `toolPostHook`. See [Hooks](/docs/guides/tools/#hooks).
 
 <Tabs syncKey="lang">
 <TabItem label="Python" icon="seti:python">
@@ -239,7 +239,7 @@ Adds a hook asked after each tool call that ran, to rewrite its result before th
 <TabItem label="Node.js" icon="seti:javascript">
 
 ```js
-.toolPostHook(hook: (call, result, context) => Message | null | undefined | Promise<...>): AgentBuilder
+.toolPostHook(hook: ToolPostHook): AgentBuilder
 ```
 
 </TabItem>
@@ -254,7 +254,7 @@ Adds a hook asked after each tool call that ran, to rewrite its result before th
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `hook` | callable (Python/Node.js), `Arc<dyn ToolPostHook>` (Rust) | Called with the call, its result, and the run's context. Returns a message to replace the result, or nothing to keep it. May be async. |
+| `hook` | callable (Python/Node.js), `Arc<dyn ToolPostHook>` (Rust) | Called with the call, its result, and the run's context. Returns a message to replace the result, or nothing to keep it. One that throws keeps it. May be async. |
 
 ## web_search_tool
 

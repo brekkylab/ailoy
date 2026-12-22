@@ -176,17 +176,14 @@ impl JsAgentBuilder {
         self.update(this, |b| Ok(b.tools(descs)))
     }
 
-    /// Ask `hook` of each tool call before it runs. Hooks are asked in the order added, and the
-    /// first to return a reason refuses the call with it; see [`crate::tool`].
+    /// Ask `hook` whether each tool call runs. Hooks are asked in the order added, and the first to
+    /// return `ToolVerdict.deny(reason)`, or to throw, refuses the call.
     #[napi]
     pub fn tool_pre_hook<'env>(
         &mut self,
         env: &Env,
         this: This<'env>,
-        #[napi(
-            ts_arg_type = "(call: { id: string; name: string; args: any }, context: any) => ToolVerdict | null | undefined | Promise<ToolVerdict | null | undefined>"
-        )]
-        hook: Unknown<'_>,
+        #[napi(ts_arg_type = "ToolPreHook")] hook: Unknown<'_>,
     ) -> Result<This<'env>> {
         let cb = tool::pre_callback(env, hook)?;
         self.update(this, |b| {
@@ -194,17 +191,14 @@ impl JsAgentBuilder {
         })
     }
 
-    /// Pass each tool call's result through `hook` before it reaches the history. Hooks are asked
-    /// in the order added; see [`crate::tool`].
+    /// Pass each tool call's result through `hook` before it reaches the history, in the order
+    /// added. One that returns nothing, or throws, keeps the result.
     #[napi]
     pub fn tool_post_hook<'env>(
         &mut self,
         env: &Env,
         this: This<'env>,
-        #[napi(
-            ts_arg_type = "(call: { id: string; name: string; args: any }, result: Message, context: any) => Message | null | undefined | Promise<Message | null | undefined>"
-        )]
-        hook: Unknown<'_>,
+        #[napi(ts_arg_type = "ToolPostHook")] hook: Unknown<'_>,
     ) -> Result<This<'env>> {
         let cb = tool::post_callback(env, hook)?;
         self.update(this, |b| {

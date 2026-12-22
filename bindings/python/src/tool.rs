@@ -135,7 +135,8 @@ fn context_of(env: ToolEnv<'_>) -> Option<Py<PyAny>> {
         .map(|c| Python::attach(|py| c.0.clone_ref(py)))
 }
 
-/// A Python callable asked before each tool call runs.
+/// A Python callable asked before each tool call runs. One that raises, or returns something that
+/// is not a verdict, refuses the call.
 pub struct PyPreHook(Arc<Py<PyAny>>);
 
 impl PyPreHook {
@@ -151,16 +152,16 @@ impl ToolPreHook for PyPreHook {
         let context = context_of(env);
         async move {
             match call_pre(cb, call, context).await {
-                Ok(Some(reason)) if !reason.is_empty() => ToolVerdict::Deny(reason),
-                Ok(_) => ToolVerdict::Allow,
-                Err(error) => ToolVerdict::Deny(error),
+                Ok(Some(reason)) | Err(reason) => ToolVerdict::Deny(reason),
+                Ok(None) => ToolVerdict::Allow,
             }
         }
         .boxed()
     }
 }
 
-/// A Python callable asked after each tool call that ran.
+/// A Python callable asked after each tool call that was not refused. One that raises, or returns
+/// something that is not a message, leaves the result as it was.
 pub struct PyPostHook(Arc<Py<PyAny>>);
 
 impl PyPostHook {
@@ -189,6 +190,7 @@ impl ToolPostHook for PyPostHook {
     }
 }
 
+/// The reason `cb` refuses `call` with, or `None` when it allows it.
 async fn call_pre(
     cb: Arc<Py<PyAny>>,
     call: ToolCall,

@@ -1,6 +1,6 @@
 from collections.abc import AsyncIterable, Awaitable, Callable
 from types import TracebackType
-from typing import Any, Generic, Literal, Protocol, Self, TypedDict, TypeVar
+from typing import Any, Generic, Literal, Protocol, Self, TypeVar
 
 from virtx import Sandbox
 
@@ -13,6 +13,7 @@ from .types import (
     MessageDeltaOutput,
     MessageOutput,
     ThinkingEffort,
+    ToolCall,
     ToolDesc,
     Value,
     WebSearchEngine,
@@ -34,20 +35,13 @@ class ToolVerdict:
         """Refuse the call; the model gets ``reason`` as the result."""
         ...
 
-class ToolCall(TypedDict):
-    """One tool call, as a hook is asked of it."""
-
-    id: str
-    name: str
-    args: Any
-
 #: A pre-hook: given the call and the run's ``context``, return ``ToolVerdict.deny(reason)`` to
-#: refuse the call, or ``ToolVerdict.allow()`` / ``None`` to let it run. May be a coroutine.
+#: refuse the call, or ``ToolVerdict.allow()`` / ``None`` to let it run. One that raises refuses
+#: the call. May be a coroutine.
 ToolPreHook = Callable[[ToolCall, Any], ToolVerdict | None | Awaitable[ToolVerdict | None]]
 #: A post-hook: given the call, its result, and the run's ``context``, return a message to put in
-#: the result's place, or ``None`` to keep it. May be a coroutine.
+#: the result's place, or ``None`` to keep it. One that raises keeps it. May be a coroutine.
 ToolPostHook = Callable[[ToolCall, Message, Any], Message | None | Awaitable[Message | None]]
-
 
 class AgentBuilder:
     """Filled in place and emptied by ``build()``. Every setter returns this builder."""

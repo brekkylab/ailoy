@@ -289,6 +289,18 @@ A tool's description, as the model sees it.
 
 Rust: `ailoy::tool::ToolDesc`, built with `ToolDescBuilder`.
 
+## ToolCall
+
+One tool call, as a [hook](/docs/guides/tools/#hooks) is asked of it.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `id` | string | The call's id, which its result carries. |
+| `name` | string | The tool's name. |
+| `args` | JSON | The arguments the model gave. |
+
+Rust: `ailoy::tool::ToolCall`.
+
 ## AgentSpec
 
 An agent's definition as JSON, for [`Agent.from_spec`](/docs/sdk/agent/#from_spec).

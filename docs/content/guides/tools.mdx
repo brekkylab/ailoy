@@ -264,12 +264,18 @@ Tools are registered by name for the whole process, including the built-in ones.
 
 ## Hooks
 
-A hook lets your program watch each tool call the agent makes, refuse it, or rewrite its result — without changing the tool. You add hooks on the `AgentBuilder`, and they run for every tool, the built-in ones included.
+A hook lets your program watch each tool call the agent makes, refuse it, or rewrite its result, without changing the tool. You add hooks on the `AgentBuilder`, and they run for every tool, the built-in ones included.
 
-- A **pre-hook** is asked before a call runs, with the call (`id`, `name`, `args`) and the run's [context](#the-run-context). Return `ToolVerdict.deny(reason)` to refuse the call — the model gets the reason as the result and can try something else — or `ToolVerdict.allow()` (or nothing) to let it run. Pre-hooks run in the order you add them, and the first to refuse stops the call.
-- A **post-hook** is asked after a call that ran, with the call, its result, and the context. Return a message to put in the result's place, or nothing to keep it. Post-hooks run in order, each one rewriting what the last returned. A call a pre-hook refused is not passed to them.
+- A **pre-hook** is asked before a call runs, with the call (`id`, `name`, `args`) and the run's [context](#the-run-context). Return `ToolVerdict.deny(reason)` to refuse the call: the model gets the reason as the result and can try something else. Return `ToolVerdict.allow()`, or nothing, to let it run. Pre-hooks run in the order you add them, and the first to refuse stops the call.
+- A **post-hook** is asked after a call, one that failed included, with the call, its result, and the context. Return a message to put in the result's place, or nothing to keep it. Post-hooks run in order, each one rewriting what the last returned, and the [size limit](#how-long-tool-results-are-handled) applies after the last, so the first one reads the tool's result whole. A call a pre-hook refused is not passed to them.
 
-A hook may be async (Python), return a promise (Node.js), or return a `BoxFuture` (Rust). A pre-hook that throws refuses the call with its error; a post-hook that throws keeps the result. In Rust you implement the `ToolPreHook` or `ToolPostHook` trait and add it as an `Arc<dyn …>`, and a pre-hook returns a `ToolVerdict` directly.
+A hook may be async (Python), return a promise (Node.js), or return a `BoxFuture` (Rust). In Rust you implement the `ToolPreHook` or `ToolPostHook` trait and add it as an `Arc<dyn …>`.
+
+A pre-hook that throws, or returns something that is not a verdict, refuses the call. A post-hook that throws, or returns something that is not a message, keeps the result as it was.
+
+:::caution
+A post-hook that fails lets the original result through to the model. When the hook is there to hide something, catch its errors yourself and return a message without the result.
+:::
 
 ### Gate tool calls
 
@@ -298,6 +304,8 @@ async for output in agent.run("When does order A-1001 arrive?", context={"allow"
 <TabItem label="Node.js" icon="seti:javascript">
 
 ```js
+import { ToolVerdict } from '@brekkylab/ailoy'
+
 const gate = (call, context) =>
   (context?.allow ?? []).includes(call.name)
     ? ToolVerdict.allow()
@@ -352,11 +360,17 @@ let mut stream = agent.run_with_ctx("When does order A-1001 arrive?", allow);
 
 ### The run context
 
-`run` and `run_stream` take a context you pass per turn, handed to every hook. Use it to decide by what a run is for — who asked, what's in scope, a budget — instead of building a new agent each time. Python hands the object back to the hook as it is; Node.js crosses it as JSON (a structured copy), as a message already crosses, so a hook that needs a live handle closes over it instead; Rust wraps it in `Arc<dyn Any>` with `run_with_ctx`, and a hook reads it with `env.context::<T>()`. A run with no context hands the hook `None` / `null`.
+A context is a value you pass with one turn, which every hook is handed. Use it to decide by what the turn is for, such as who asked, what is in scope or a budget, instead of building a new agent each time. A turn without one hands the hook `None` (Python, Rust) or `null` (Node.js).
+
+- **Python**: `run(query, context=...)`. The hook gets the same object.
+- **Node.js**: `run(query, { context })`. The hook gets a copy, made as JSON. A hook that needs a live object, such as a connection, closes over it instead.
+- **Rust**: `run_with_ctx(query, context)`, with the context in an `Arc`. The hook reads it with `env.context::<T>()`, and so does a tool built with [`ToolFunc::new`](/docs/sdk/tools/#write-the-function).
+
+A Python or Node.js tool function is not handed the context, only the arguments.
 
 ### Rewrite a result
 
-A post-hook returns a message to replace a tool's result before the model sees it — to trim it, redact it, or add a note:
+A post-hook returns a message to replace a tool's result before the model sees it, to trim it, redact it, or add a note:
 
 <Tabs syncKey="lang">
 
@@ -364,10 +378,8 @@ A post-hook returns a message to replace a tool's result before the model sees i
 
 ```python
 def redact(call, result, context):
-    for part in result.get("contents", []):
-        if part.get("type") == "value" and "secret" in str(part.get("value", "")):
-            part["value"] = "[redacted]"
-    return result
+    if "secret" in str(result["contents"]):
+        return {**result, "contents": [{"type": "text", "text": "[redacted]"}]}
 
 
 agent = await AgentBuilder("anthropic/claude-haiku-5-5").tool(desc).tool_post_hook(redact).build()
@@ -378,10 +390,9 @@ agent = await AgentBuilder("anthropic/claude-haiku-5-5").tool(desc).tool_post_ho
 
 ```js
 const redact = (call, result, context) => {
-  for (const part of result.contents ?? []) {
-    if (part.type === 'value' && String(part.value).includes('secret')) part.value = '[redacted]'
+  if (JSON.stringify(result.contents).includes('secret')) {
+    return { ...result, contents: [{ type: 'text', text: '[redacted]' }] }
   }
-  return result
 }
 
 const agent = await new AgentBuilder('anthropic/claude-haiku-5-5').tool(desc).toolPostHook(redact).build()
@@ -391,19 +402,29 @@ const agent = await new AgentBuilder('anthropic/claude-haiku-5-5').tool(desc).to
 <TabItem label="Rust" icon="seti:rust">
 
 ```rust
-use ailoy::{message::Message, tool::{ToolCall, ToolEnv, ToolPostHook}};
+use ailoy::{message::{Message, Part}, tool::{ToolCall, ToolEnv, ToolPostHook}};
 use futures::future::{BoxFuture, FutureExt as _};
 
 struct Redact;
 
 impl ToolPostHook for Redact {
     fn after(&self, _call: &ToolCall, result: Message, _env: ToolEnv<'_>) -> BoxFuture<'static, Message> {
-        // Inspect or rebuild `result`, then hand back the message the model should see.
-        async move { result }.boxed()
+        let secret = format!("{:?}", result.contents).contains("secret");
+        async move {
+            match secret {
+                true => result.with_contents([Part::text("[redacted]")]),
+                false => result,
+            }
+        }
+        .boxed()
     }
 }
 
-// .tool_post_hook(Arc::new(Redact))
+let agent = AgentBuilder::new("anthropic/claude-haiku-5-5")
+    .tool(desc)
+    .tool_post_hook(Arc::new(Redact))
+    .build()
+    .await?;
 ```
 
 </TabItem>

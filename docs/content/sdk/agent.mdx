@@ -13,7 +13,7 @@ When a call fails, Python raises `ailoy.AiloyError`, Node.js throws an `Error` w
 | --- | --- |
 | [`run`](#run) | Runs one turn and returns each complete message. |
 | [`run_stream`](#run_stream) | Runs one turn and returns the reply in pieces. |
-| [`run_with_ctx`](#run_with_ctx) | Rust: runs a turn with a context for its hooks. |
+| [`run_with_ctx`](#run_with_ctx) | Rust: runs a turn with a context for its hooks and tools. |
 | [`history`](#history) | The conversation so far. |
 | [`start_browser`](#start_browser) | Connects the browser now. |
 | [`close`](#close) | Releases the model, browser and sandbox connection. |
@@ -145,7 +145,7 @@ while let Some(output) = stream.next().await {
 
 ## run_with_ctx
 
-Rust only. Runs a turn like `run`, with a context — any `Send + Sync` value — handed to every [hook](/docs/guides/tools/#hooks), which reads it with `env.context::<T>()`. `run_stream_with_ctx` is the streaming form. In Python and Node.js, pass `context` to [`run`](#run)/[`run_stream`](#run_stream) instead.
+Rust only. Runs a turn like `run`, with a context, any `Send + Sync` value, lent to every [hook](/docs/guides/tools/#hooks) and every tool built with [`ToolFunc::new`](/docs/sdk/tools/#write-the-function). Each reads it with `env.context::<T>()`. `run_stream_with_ctx` is the streaming form. In Python and Node.js, pass `context` to [`run`](#run)/[`run_stream`](#run_stream) instead.
 
 ```rust
 fn run_with_ctx(

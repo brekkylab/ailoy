@@ -568,3 +568,71 @@ async def test_a_hook_reads_the_run_context():
     agent = await AgentBuilder(MODEL).tool(desc).tool_pre_hook(gate).build()
     blocked = [o async for o in agent.run('weather {"city": "Paris"}', context={"block": True})]
     assert any("refused: blocked" in t for t in texts(blocked))
+
+
+async def gated(hook):
+    """One turn under `hook` as a pre-hook: whether the tool ran, and the text of each output."""
+    ran = []
+
+    def weather(city=None):
+        ran.append(city)
+        return "sunny"
+
+    agent = await AgentBuilder(MODEL).tool(tool("weather", weather)).tool_pre_hook(hook).build()
+    said = texts(await run(agent, 'weather {"city": "Paris"}'))
+    return bool(ran), said
+
+
+async def test_a_pre_hook_that_denies_raises_or_returns_anything_else_refuses_the_call():
+    def raises(call, context):
+        raise RuntimeError("broken")
+
+    async def raises_later(call, context):
+        raise RuntimeError("broken")
+
+    async def denies_later(call, context):
+        return ToolVerdict.deny("no")
+
+    for hook in [
+        lambda call, context: ToolVerdict.deny(""),
+        denies_later,
+        raises,
+        raises_later,
+        lambda call, context: "no",
+        lambda call, context: False,
+    ]:
+        ran, said = await gated(hook)
+        assert not ran
+        assert any("the call to 'weather' was refused: " in text for text in said)
+
+
+async def test_a_post_hook_that_raises_or_returns_nothing_keeps_the_result():
+    async def raises(call, result, context):
+        raise RuntimeError("broken")
+
+    agent = (
+        await AgentBuilder(MODEL)
+        .tool(tool("weather", lambda city=None: "sunny"))
+        .tool_post_hook(lambda call, result, context: None)
+        .tool_post_hook(raises)
+        .build()
+    )
+    outputs = await run(agent, 'weather {"city": "Paris"}')
+    assert any("tool said sunny" in t for t in texts(outputs))
+
+
+async def test_run_stream_hands_a_hook_the_very_context_object():
+    seen = []
+
+    async def note(call, context):
+        seen.append(context)
+
+    desc = tool("weather", lambda city=None: "sunny")
+    context = object()
+    for given in [{"context": context}, {}]:
+        agent = await AgentBuilder(MODEL).tool(desc).tool_pre_hook(note).build()
+        async for _ in agent.run_stream('weather {"city": "Paris"}', **given):
+            pass
+    assert len(seen) == 2
+    assert seen[0] is context
+    assert seen[1] is None

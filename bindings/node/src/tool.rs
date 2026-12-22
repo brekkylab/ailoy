@@ -99,12 +99,13 @@ fn context_of(env: ToolEnv<'_>) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// A pre-hook's say over a tool call, as `ToolVerdict.allow()` / `ToolVerdict.deny(reason)` make it:
-/// `deny` is the reason to refuse the call, or absent to allow it.
+/// What `ToolVerdict.allow()` and `ToolVerdict.deny(reason)` make: `'allow'` or `{ deny: reason }`.
+/// Anything else a pre-hook returns fails to read as one, which refuses the call.
 #[derive(serde::Serialize, serde::Deserialize)]
-pub struct Verdict {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    deny: Option<String>,
+#[serde(rename_all = "lowercase")]
+pub enum Verdict {
+    Allow,
+    Deny(String),
 }
 
 /// A pre-hook's say over a tool call: allow it, or deny it with a reason the model gets as the
@@ -115,15 +116,15 @@ pub struct JsToolVerdict {}
 #[napi]
 impl JsToolVerdict {
     /// Let the call run.
-    #[napi]
+    #[napi(ts_return_type = "Verdict")]
     pub fn allow() -> Json<Verdict> {
-        Json(Verdict { deny: None })
+        Json(Verdict::Allow)
     }
 
     /// Refuse the call; the model gets `reason` as the result and can try something else.
-    #[napi]
+    #[napi(ts_return_type = "Verdict")]
     pub fn deny(reason: String) -> Json<Verdict> {
-        Json(Verdict { deny: Some(reason) })
+        Json(Verdict::Deny(reason))
     }
 }
 
@@ -147,7 +148,8 @@ pub type PostCallback = ThreadsafeFunction<
     true,
 >;
 
-/// A JavaScript function asked before each tool call runs.
+/// A JavaScript function asked before each tool call runs. One that throws, or returns something
+/// that is not a verdict, refuses the call.
 pub struct JsPreHook(Arc<PreCallback>);
 
 impl JsPreHook {
@@ -163,16 +165,16 @@ impl ToolPreHook for JsPreHook {
         let context = context_of(env);
         async move {
             match call_pre(&cb, call, context).await {
-                Ok(Some(reason)) if !reason.is_empty() => ToolVerdict::Deny(reason),
-                Ok(_) => ToolVerdict::Allow,
-                Err(error) => ToolVerdict::Deny(error),
+                Ok(Some(Verdict::Deny(reason))) | Err(reason) => ToolVerdict::Deny(reason),
+                Ok(Some(Verdict::Allow) | None) => ToolVerdict::Allow,
             }
         }
         .boxed()
     }
 }
 
-/// A JavaScript function asked after each tool call that ran.
+/// A JavaScript function asked after each tool call that was not refused. One that throws, or
+/// returns something that is not a message, leaves the result as it was.
 pub struct JsPostHook(Arc<PostCallback>);
 
 impl JsPostHook {
@@ -205,14 +207,12 @@ async fn call_pre(
     cb: &PreCallback,
     call: ToolCall,
     context: Value,
-) -> Result<Option<String>, String> {
-    let verdict: Option<Verdict> = cb
-        .call_async_catch((Json(call), Json(context)).into())
+) -> Result<Option<Verdict>, String> {
+    cb.call_async_catch((Json(call), Json(context)).into())
         .await
         .map_err(reason)?
         .settle()
-        .await?;
-    Ok(verdict.and_then(|v| v.deny))
+        .await
 }
 
 async fn call_post(
