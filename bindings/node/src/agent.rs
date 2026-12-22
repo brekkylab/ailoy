@@ -192,7 +192,7 @@ impl JsAgentBuilder {
     }
 
     /// Pass each tool call's result through `hook` before it reaches the history, in the order
-    /// added. One that returns nothing, or throws, keeps the result.
+    /// added. One that returns nothing keeps the result, and one that throws withholds it.
     #[napi]
     pub fn tool_post_hook<'env>(
         &mut self,

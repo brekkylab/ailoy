@@ -121,7 +121,7 @@ impl PyAgentBuilder {
     }
 
     /// Pass each tool call's result through `hook` before it reaches the history, in the order
-    /// added. One that returns `None`, or raises, keeps the result.
+    /// added. One that returns `None` keeps the result, and one that raises withholds it.
     fn tool_post_hook<'py>(slf: PyRef<'py, Self>, hook: Py<PyAny>) -> PyResult<PyRef<'py, Self>> {
         Self::update(slf, |b| {
             Ok(b.tool_post_hook(Arc::new(tool::PyPostHook::new(hook))))

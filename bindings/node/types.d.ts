@@ -129,7 +129,7 @@ export type ToolPreHook = (
   context: any,
 ) => Verdict | null | undefined | void | Promise<Verdict | null | undefined | void>
 
-/** The message to use as the call's result, or nothing to keep it. */
+/** The message to use as the call's result, or nothing to keep it. One that throws withholds it. */
 export type ToolPostHook = (
   call: ToolCall,
   result: Message,

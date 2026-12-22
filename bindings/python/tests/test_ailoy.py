@@ -606,19 +606,24 @@ async def test_a_pre_hook_that_denies_raises_or_returns_anything_else_refuses_th
         assert any("the call to 'weather' was refused: " in text for text in said)
 
 
-async def test_a_post_hook_that_raises_or_returns_nothing_keeps_the_result():
-    async def raises(call, result, context):
+async def test_a_post_hook_that_returns_nothing_keeps_the_result_and_one_that_fails_withholds_it():
+    def raises(call, result, context):
+        raise RuntimeError(f"broken on {result}")
+
+    async def raises_later(call, result, context):
         raise RuntimeError("broken")
 
-    agent = (
-        await AgentBuilder(MODEL)
-        .tool(tool("weather", lambda city=None: "sunny"))
-        .tool_post_hook(lambda call, result, context: None)
-        .tool_post_hook(raises)
-        .build()
-    )
-    outputs = await run(agent, 'weather {"city": "Paris"}')
-    assert any("tool said sunny" in t for t in texts(outputs))
+    withheld = "error: tool 'weather' ran, but a hook failed on its result, which is withheld"
+    for hook, expected in [
+        (lambda call, result, context: None, {"type": "value", "value": "sunny"}),
+        (raises, {"type": "text", "text": withheld}),
+        (raises_later, {"type": "text", "text": withheld}),
+        (lambda call, result, context: "not a message", {"type": "text", "text": withheld}),
+    ]:
+        desc = tool("weather", lambda city=None: "sunny")
+        agent = await AgentBuilder(MODEL).tool(desc).tool_post_hook(hook).build()
+        outputs = await run(agent, 'weather {"city": "Paris"}')
+        assert outputs[1]["message"]["contents"] == [expected]
 
 
 async def test_run_stream_hands_a_hook_the_very_context_object():

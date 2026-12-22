@@ -40,7 +40,8 @@ class ToolVerdict:
 #: the call. May be a coroutine.
 ToolPreHook = Callable[[ToolCall, Any], ToolVerdict | None | Awaitable[ToolVerdict | None]]
 #: A post-hook: given the call, its result, and the run's ``context``, return a message to put in
-#: the result's place, or ``None`` to keep it. One that raises keeps it. May be a coroutine.
+#: the result's place, or ``None`` to keep it. One that raises withholds it from the
+#: model, which gets an error instead. May be a coroutine.
 ToolPostHook = Callable[[ToolCall, Message, Any], Message | None | Awaitable[Message | None]]
 
 class AgentBuilder:

@@ -161,7 +161,7 @@ impl ToolPreHook for PyPreHook {
 }
 
 /// A Python callable asked after each tool call that was not refused. One that raises, or returns
-/// something that is not a message, leaves the result as it was.
+/// something that is not a message, withholds the result.
 pub struct PyPostHook(Arc<Py<PyAny>>);
 
 impl PyPostHook {
@@ -181,9 +181,10 @@ impl ToolPostHook for PyPostHook {
         let call = call.clone();
         let context = context_of(env);
         async move {
-            match call_post(cb, call, result.clone(), context).await {
+            match call_post(cb, call.clone(), result.clone(), context).await {
                 Ok(Some(message)) => message,
-                _ => result,
+                Ok(None) => result,
+                Err(_) => call.post_hook_failed(),
             }
         }
         .boxed()

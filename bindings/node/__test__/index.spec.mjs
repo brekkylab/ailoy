@@ -747,25 +747,38 @@ test('a pre-hook that denies, throws or returns anything else refuses the call',
   }
 })
 
-test('a post-hook that throws or returns nothing keeps the result', async (t) => {
-  const server = await fakeModel()
-  t.after(() => server.close())
-  serve('fake', server)
-  const desc = registerTool(ADD, ({ a, b }) => a + b)
-  const throws = async () => {
-    throw new Error('broken')
-  }
-  const agent = await new AgentBuilder('fake/model')
-    .tool(desc)
-    .toolPostHook(() => {})
-    .toolPostHook(throws)
-    .build()
-  try {
-    const outputs = []
-    for await (const output of agent.run('what is 2 + 3?')) outputs.push(output)
-    assert.deepEqual(outputs[1].message.contents, [{ type: 'value', value: 5 }])
-  } finally {
-    await agent.close()
+test('a post-hook that returns nothing keeps the result, and one that fails withholds it', async (t) => {
+  const withheld = "error: tool 'add' ran, but a hook failed on its result, which is withheld"
+  const cases = [
+    [() => {}, { type: 'value', value: 5 }],
+    [async () => null, { type: 'value', value: 5 }],
+    [
+      (_call, result) => {
+        throw new Error(`broken on ${JSON.stringify(result)}`)
+      },
+      { type: 'text', text: withheld },
+    ],
+    [
+      async () => {
+        throw new Error('broken')
+      },
+      { type: 'text', text: withheld },
+    ],
+    [() => 'not a message', { type: 'text', text: withheld }],
+  ]
+  for (const [hook, expected] of cases) {
+    const server = await fakeModel()
+    t.after(() => server.close())
+    serve('fake', server)
+    const desc = registerTool(ADD, ({ a, b }) => a + b)
+    const agent = await new AgentBuilder('fake/model').tool(desc).toolPostHook(hook).build()
+    try {
+      const outputs = []
+      for await (const output of agent.run('what is 2 + 3?')) outputs.push(output)
+      assert.deepEqual(outputs[1].message.contents, [expected], String(hook))
+    } finally {
+      await agent.close()
+    }
   }
 })
 

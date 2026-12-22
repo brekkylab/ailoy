@@ -271,10 +271,10 @@ A hook lets your program watch each tool call the agent makes, refuse it, or rew
 
 A hook may be async (Python), return a promise (Node.js), or return a `BoxFuture` (Rust). In Rust you implement the `ToolPreHook` or `ToolPostHook` trait and add it as an `Arc<dyn …>`.
 
-A pre-hook that throws, or returns something that is not a verdict, refuses the call. A post-hook that throws, or returns something that is not a message, keeps the result as it was.
+A pre-hook that throws, or returns something that is not a verdict, refuses the call. A post-hook that throws, or returns something that is not a message, withholds the result: the model gets an error saying that a hook failed, without the result or the reason.
 
-:::caution
-A post-hook that fails lets the original result through to the model. When the hook is there to hide something, catch its errors yourself and return a message without the result.
+:::note
+A hook that only records results withholds them too when it fails. Catch its errors in the hook, to log them and let the result through.
 :::
 
 ### Gate tool calls

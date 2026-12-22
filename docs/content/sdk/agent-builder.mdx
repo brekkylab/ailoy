@@ -254,7 +254,7 @@ Adds a hook asked after each tool call that was not refused, to rewrite its resu
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `hook` | callable (Python/Node.js), `Arc<dyn ToolPostHook>` (Rust) | Called with the call, its result, and the run's context. Returns a message to replace the result, or nothing to keep it. One that throws keeps it. May be async. |
+| `hook` | callable (Python/Node.js), `Arc<dyn ToolPostHook>` (Rust) | Called with the call, its result, and the run's context. Returns a message to replace the result, or nothing to keep it. One that throws withholds it: the model gets an error instead. May be async. |
 
 ## web_search_tool
 
