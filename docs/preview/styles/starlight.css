@@ -254,6 +254,9 @@ mobile-starlight-toc .toggle {
 .starlight-aside__title {
   color: var(--sl-color-white);
 }
+.starlight-aside__content a {
+  color: var(--sl-color-text-accent);
+}
 
 /* Tables in a closed box: a hairline round every cell, the header row shaded. On wider screens a
    table fills the column, so its box never runs past its last column; on a phone it keeps
