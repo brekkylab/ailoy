@@ -2,8 +2,12 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::message::{
-    Delta, DeltaError, FinishReason, Message, MessageOutput, PartDelta, Role, TokenUsage,
+use crate::{
+    datatype::Value,
+    message::{
+        Delta, DeltaError, FinishReason, Message, MessageOutput, PartDelta, PartDeltaFunction,
+        Role, TokenUsage,
+    },
 };
 
 /// A streaming, incremental update to a [`Message`].
@@ -352,7 +356,20 @@ impl Delta for MessageDeltaOutput {
         })
     }
 
-    fn finish(self) -> anyhow::Result<Self::Item> {
+    /// A call that the output limit cut in its arguments is kept without them.
+    fn finish(mut self) -> anyhow::Result<Self::Item> {
+        if matches!(self.finish_reason, Some(FinishReason::Length {})) {
+            for call in &mut self.delta.tool_calls {
+                if let PartDelta::Function {
+                    function: PartDeltaFunction::WithStringArgs { arguments, .. },
+                    ..
+                } = call
+                    && serde_json::from_str::<Value>(arguments).is_err()
+                {
+                    arguments.clear();
+                }
+            }
+        }
         let message = self.delta.finish()?;
         let mut finish_reason = self
             .finish_reason
@@ -416,7 +433,7 @@ mod tests {
     use futures::StreamExt as _;
 
     use super::*;
-    use crate::message::{Part, PartDeltaFunction};
+    use crate::message::Part;
 
     fn text_delta(text: &str) -> MessageDeltaOutput {
         MessageDeltaOutput {
@@ -523,6 +540,36 @@ mod tests {
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].as_function().unwrap().0, "call_1");
         assert_eq!(calls[1].as_function().unwrap().0, "call_2");
+    }
+
+    /// Arguments that are not whole are left out of a reply cut off at its output limit, and
+    /// an error in any other.
+    #[test]
+    fn test_finish_keeps_a_call_cut_off_in_its_arguments() {
+        let output = |finish_reason| {
+            let calls = [r#"{"path":"a"}"#, r#"{"path":"b","text":"#];
+            MessageDeltaOutput {
+                delta: MessageDelta::new()
+                    .with_role(Role::Assistant)
+                    .with_tool_calls(calls.map(|arguments| PartDelta::Function {
+                        id: Some(arguments.into()),
+                        function: PartDeltaFunction::WithStringArgs {
+                            name: "write".into(),
+                            arguments: arguments.into(),
+                        },
+                    })),
+                finish_reason: Some(finish_reason),
+                usage: None,
+            }
+        };
+        let cut = output(FinishReason::Length {}).finish().unwrap();
+        assert_eq!(cut.finish_reason, FinishReason::Length {});
+        let calls = cut.message.tool_calls.unwrap();
+        let arguments = calls.iter().map(|call| call.as_function().unwrap().2);
+        let sizes: Vec<_> = arguments.map(|a| a.as_object().unwrap().len()).collect();
+        assert_eq!(sizes, [1, 0]);
+
+        assert!(output(FinishReason::ToolCall {}).finish().is_err());
     }
 
     /// A stream that ends mid-message (no terminal finish_reason) still yields
