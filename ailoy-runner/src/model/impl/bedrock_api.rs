@@ -26,6 +26,13 @@ use crate::{
 /// Region used when none is set in the environment.
 const DEFAULT_REGION: &str = "us-east-1";
 
+/// The `maxTokens` sent to Claude models: Converse's default cuts the newest ones off at 4096
+/// tokens. Thinking counts against it, and every thinking budget is below it.
+///
+/// It is not each model's own cap, up to 128000: Bedrock holds a call's `maxTokens` against the
+/// account's tokens per minute as it begins, so many calls at once would be throttled.
+const CLAUDE_MAX_TOKENS: i64 = 32000;
+
 /// Runs a model on Amazon Bedrock through the Converse API.
 ///
 /// Converse takes the same request for every model family; what it has no common field
@@ -131,6 +138,13 @@ impl BedrockApiModel {
             );
         }
 
+        if self.is_vendor("anthropic") {
+            obj.insert(
+                "inferenceConfig".into(),
+                to_value!({"maxTokens": CLAUDE_MAX_TOKENS}),
+            );
+        }
+
         // Unset keeps the model's default.
         if let Some(effort) = &options.thinking_effort {
             if self.is_vendor("anthropic") {
@@ -149,7 +163,6 @@ impl BedrockApiModel {
                         "output_config": {"effort": effort.as_ref()},
                     })
                 };
-                // No `maxTokens`: Converse's default is the model's own cap.
                 obj.insert("additionalModelRequestFields".into(), thinking);
             } else if self.is_vendor("openai") {
                 obj.insert(
@@ -819,16 +832,28 @@ mod tests {
     }
 
     #[test]
-    fn claude_thinking_leaves_the_output_cap_to_converse() {
-        let claude = BedrockApiModel::new("us.anthropic.claude-sonnet-5-5", "k", "us-east-1");
+    fn claude_is_sent_an_output_cap_above_any_thinking_budget() {
         let messages = [Message::new(Role::User).with_contents([Part::text("hi")])];
-        let options = LangModelOptions {
-            thinking_effort: Some(ThinkingEffort::High),
-            ..Default::default()
+        let body = |model: &str, thinking_effort| {
+            let options = LangModelOptions {
+                thinking_effort,
+                ..Default::default()
+            };
+            let model = BedrockApiModel::new(model, "k", "us-east-1");
+            model.body(&messages, &[], &options).unwrap()
         };
-        let body = claude.body(&messages, &[], &options).unwrap();
-        assert!(body["additionalModelRequestFields"]["thinking"].is_object());
-        assert!(body.get("inferenceConfig").is_none());
+        let cap = serde_json::json!({"maxTokens": CLAUDE_MAX_TOKENS});
+        let unset = body("global.anthropic.claude-sonnet-5-6", None);
+        assert_eq!(unset["inferenceConfig"], cap);
+
+        let old = "us.anthropic.claude-haiku-4-5-20251001-v1:0";
+        let body_old = body(old, Some(ThinkingEffort::High));
+        assert_eq!(body_old["inferenceConfig"], cap);
+        let thinking = &body_old["additionalModelRequestFields"]["thinking"];
+        assert!(thinking["budget_tokens"].as_i64().unwrap() < CLAUDE_MAX_TOKENS);
+
+        let nova = body("us.amazon.nova-pro-v1:0", None);
+        assert!(nova.get("inferenceConfig").is_none());
     }
 
     #[test]
