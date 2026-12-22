@@ -54,6 +54,18 @@ pub(crate) const MAX_TOOL_RESULT_CHARS: usize = 30_000;
 /// stays in the history, so the next query can ask for the rest.
 const CUT_OFF: &str = "the model's reply was cut off at its output limit";
 
+/// What a turn begins with when it goes on from a reply cut off before any call: the newest
+/// Claude models refuse a conversation that ends with a reply.
+const GO_ON: &str =
+    "[runner] Your last reply was cut off at its output limit. Go on, writing less at a time.";
+
+/// The result of a call its reply's output limit cut, whose arguments may not be whole.
+const CUT_CALL: &str =
+    "the call did not run: your reply was cut off at its output limit. Write less at a time";
+
+/// The result of a call the turn ended without one for.
+const INTERRUPTED: &str = "the call was interrupted before it returned";
+
 /// The error a turn ends with when the model stopped before its reply was whole: at its output
 /// limit, or as it, or its API's filter, refused to go on.
 fn stopped_short(reason: &FinishReason) -> Option<anyhow::Error> {
@@ -269,7 +281,7 @@ impl AgentRuntime {
     /// Close each tool call a turn that was given up left without a result, with one saying
     /// so.
     pub fn close_calls(&mut self) {
-        close_dangling_calls(&mut self.state.history);
+        close_dangling_calls(&mut self.state.history, INTERRUPTED);
     }
 
     /// The whole conversation so far.
@@ -283,12 +295,15 @@ impl AgentRuntime {
     }
 
     /// Commit the model's `output` to the history, noting its input size for the next turn's
-    /// [`TruncationPolicy`](super::TruncationPolicy).
+    /// [`TruncationPolicy`](super::TruncationPolicy). The calls of one cut off are closed.
     fn commit(&mut self, output: &MessageOutput) {
         if let Some(usage) = &output.usage {
             self.state.context_tokens = Some(usage.input_tokens);
         }
         self.push(output.message.clone());
+        if matches!(output.finish_reason, FinishReason::Length {}) {
+            close_dangling_calls(&mut self.state.history, CUT_CALL);
+        }
     }
 
     /// Report the tokens `output` took, as [`METRICS_TARGET`] says.
@@ -522,19 +537,26 @@ impl AgentRuntime {
         })
     }
 
-    /// Add the queue's messages, then `query`, to the history, and truncate the history by the
-    /// spec's [`TruncationPolicy`](super::TruncationPolicy): answers what it added.
+    /// Add the queue's messages, then `query`, to the history, or [`GO_ON`] with neither and
+    /// a reply last, and truncate the history by the spec's
+    /// [`TruncationPolicy`](super::TruncationPolicy): answers what it added.
     ///
     /// Truncation runs only here: a turn's requests send back the thinking the model has
     /// produced in it, which the Claude API can refuse once anything before it has changed, so a
     /// turn's input may grow past the limit until the next turn begins.
     async fn begin_turn(&mut self, query: Option<Message>) -> Begun {
-        close_dangling_calls(&mut self.state.history);
+        close_dangling_calls(&mut self.state.history, INTERRUPTED);
         let queued = self.state.queue.len();
         self.state.history.append(&mut self.state.queue);
         let mut added = queued;
         if let Some(query) = query {
             self.state.history.push(fit_images_off_runtime(query).await);
+            added += 1;
+        }
+        let last = self.state.history.last();
+        if added == 0 && last.is_some_and(|last| last.role == Role::Assistant) {
+            let go_on = Message::new(Role::User).with_contents([Part::text(GO_ON)]);
+            self.state.history.push(go_on);
             added += 1;
         }
         truncate_history(&mut self.state, &self.spec.truncation);
@@ -620,9 +642,9 @@ fn tool_output(message: Message) -> MessageOutput {
 }
 
 /// Answer every call of the last assistant message that has no result yet, as when the
-/// caller dropped the stream mid-turn. Without this the
+/// caller dropped the stream mid-turn, with the error `reason`. Without this the
 /// next request carries calls without results, which APIs reject (Claude with a 400).
-fn close_dangling_calls(history: &mut Vec<Message>) {
+fn close_dangling_calls(history: &mut Vec<Message>, reason: &str) {
     let Some(at) = history.iter().rposition(|m| m.role == Role::Assistant) else {
         return;
     };
@@ -641,7 +663,7 @@ fn close_dangling_calls(history: &mut Vec<Message>) {
                 .iter()
                 .any(|m| m.id.as_deref() == Some(*id))
         })
-        .map(|id| tool_error(id.to_owned(), "the call was interrupted before it returned"))
+        .map(|id| tool_error(id.to_owned(), reason))
         .collect();
     let end = at + 1 + answered;
     history.splice(end..end, results);
@@ -1395,6 +1417,57 @@ mod tests {
             roles(agent.history()),
             [Role::System, Role::User, Role::Assistant]
         );
+    }
+
+    /// A turn on nothing new, after a reply cut off, asks for the rest, and takes that back if
+    /// the model fails.
+    #[tokio::test]
+    async fn test_a_turn_goes_on_from_a_cut_off_reply() {
+        let down = Err(anyhow::anyhow!("down"));
+        let script = [cut("half"), down, answer("rest")];
+        let (model, spec) = scripted("test-agent-cut-off-again", script);
+        let mut agent = AgentRuntime::try_new(spec).await.unwrap();
+        let deltas: Vec<_> = agent.run_stream(user("hi")).collect().await;
+        assert!(deltas.last().unwrap().is_err());
+
+        let deltas: Vec<_> = agent.run_queue_stream().collect().await;
+        assert!(deltas.last().unwrap().is_err());
+        assert_eq!(text_of(agent.history().last().unwrap()), "half");
+        assert!(agent.state.queue.is_empty());
+
+        let deltas: Vec<_> = agent.run_queue_stream().collect().await;
+        assert!(deltas.iter().all(Result::is_ok));
+        for seen in &model.seen.lock().unwrap()[1..] {
+            assert_eq!(seen.last().unwrap().role, Role::User);
+        }
+        let texts: Vec<_> = agent.history()[1..].iter().map(text_of).collect();
+        assert_eq!(texts, ["hi", "half", GO_ON, "rest"]);
+    }
+
+    /// A call its reply's output limit cut is not run, and the model is told why.
+    #[tokio::test]
+    async fn test_a_call_cut_off_is_told_why_it_did_not_run() {
+        use Role::{Assistant, System, Tool, User};
+        let cut_call = || {
+            let mut output = calls(&[("c1", "echo")])?;
+            output.finish_reason = FinishReason::Length {};
+            Ok(output)
+        };
+        let script = [cut_call(), answer("done"), cut_call()];
+        let (_, spec) = scripted("test-agent-cut-off-call", script);
+        let mut agent = AgentRuntime::try_new(spec).await.unwrap();
+        let deltas: Vec<_> = agent.run_stream(user("hi")).collect().await;
+        assert!(deltas.last().unwrap().is_err());
+        assert_eq!(roles(agent.history()), [System, User, Assistant, Tool]);
+        assert!(text_of(&agent.history()[3]).contains(CUT_CALL));
+
+        let deltas: Vec<_> = agent.run_queue_stream().collect().await;
+        assert!(deltas.iter().all(Result::is_ok));
+        assert_eq!(roles(&agent.history()[4..]), [Assistant]);
+
+        let outputs: Vec<_> = agent.run(user("again")).collect().await;
+        assert!(outputs.last().unwrap().is_err());
+        assert!(text_of(agent.history().last().unwrap()).contains(CUT_CALL));
     }
 
     /// A refused reply goes out and ends the turn with an error saying why, and what it was
