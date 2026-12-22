@@ -19,6 +19,7 @@ const {
   removeToolProvider,
   setLangModelProvider,
   setToolProvider,
+  ToolVerdict,
 } = ailoy
 const { Client } = virtx
 
@@ -610,4 +611,82 @@ test('an argument of the wrong JavaScript type is INVALID_ARG', () => {
   assert.throws(() => unregisterMcp(42), invalid)
   assert.throws(() => LangModel.create(42), invalid)
   assert.throws(() => Agent.fromSpec({ model: 'm' }, 42), invalid)
+})
+
+// ---- tool hooks -------------------------------------------------------------------------------
+
+test('a pre-hook can refuse a tool call, and the tool never runs', async (t) => {
+  const server = await fakeModel()
+  t.after(() => server.close())
+  serve('fake', server)
+
+  const calls = []
+  const desc = registerTool(ADD, async ({ a, b }) => {
+    calls.push([a, b])
+    return a + b
+  })
+
+  const agent = await new AgentBuilder('fake/model')
+    .tool(desc)
+    .toolPreHook((call, _context) => ToolVerdict.deny(`no ${call.name}`))
+    .build()
+  try {
+    const outputs = []
+    for await (const output of agent.run('what is 2 + 3?')) outputs.push(output)
+    assert.deepEqual(calls, []) // refused before it ran
+    assert.match(outputs[1].message.contents[0].text, /refused: no add/)
+  } finally {
+    await agent.close()
+  }
+})
+
+test('a post-hook can rewrite a tool result', async (t) => {
+  const server = await fakeModel()
+  t.after(() => server.close())
+  serve('fake', server)
+
+  const desc = registerTool(ADD, async ({ a, b }) => a + b)
+  const agent = await new AgentBuilder('fake/model')
+    .tool(desc)
+    .toolPostHook((_call, result, _context) => {
+      result.contents = [{ type: 'text', text: 'NINE' }]
+      return result
+    })
+    .build()
+  try {
+    const outputs = []
+    for await (const output of agent.run('what is 2 + 3?')) outputs.push(output)
+    assert.match(outputs[2].message.contents[0].text, /NINE/)
+  } finally {
+    await agent.close()
+  }
+})
+
+test('a hook reads the context the run was given', async (t) => {
+  const server = await fakeModel()
+  t.after(() => server.close())
+  serve('fake', server)
+
+  const calls = []
+  const desc = registerTool(ADD, async ({ a, b }) => {
+    calls.push([a, b])
+    return a + b
+  })
+  const gate = (_call, context) => (context?.block ? ToolVerdict.deny('blocked') : null)
+
+  const agent = await new AgentBuilder('fake/model').tool(desc).toolPreHook(gate).build()
+  try {
+    for await (const _ of agent.run('what is 2 + 3?')) {
+    }
+    assert.deepEqual(calls, [[2, 3]]) // no context → allowed
+
+    const outputs = []
+    for await (const output of agent.run('what is 2 + 3?', { context: { block: true } })) {
+      outputs.push(output)
+    }
+    assert.deepEqual(calls, [[2, 3]]) // still only the first run's call; this one was refused
+    assert.match(outputs[1].message.contents[0].text, /refused: blocked/)
+  } finally {
+    await agent.close()
+  }
 })

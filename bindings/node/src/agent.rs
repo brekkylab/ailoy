@@ -14,7 +14,7 @@
 //! support is not used because it rejects with napi's status as the `code`, and the codes a
 //! caller acts on are ailoy's and virtx's.
 
-use std::sync::Arc;
+use std::{any::Any, sync::Arc};
 
 use ailoy::{
     agent::{Agent, AgentBuilder, AgentSpec, AgentState, ContextManager, Memory},
@@ -37,6 +37,7 @@ use crate::{
     console,
     convert::{Json, from_js, object, options_of, query, string},
     error::{self, Result, invalid, promise, thrown, unsigned},
+    tool,
 };
 
 /// A value let go of on the runtime it was made on: what an agent or a turn's stream holds may
@@ -173,6 +174,42 @@ impl JsAgentBuilder {
     ) -> Result<This<'env>> {
         let descs: Vec<ToolDesc> = from_js(env, descs, "a list of tool descriptions")?;
         self.update(this, |b| Ok(b.tools(descs)))
+    }
+
+    /// Ask `hook` of each tool call before it runs. Hooks are asked in the order added, and the
+    /// first to return a reason refuses the call with it; see [`crate::tool`].
+    #[napi]
+    pub fn tool_pre_hook<'env>(
+        &mut self,
+        env: &Env,
+        this: This<'env>,
+        #[napi(
+            ts_arg_type = "(call: { id: string; name: string; args: any }, context: any) => ToolVerdict | null | undefined | Promise<ToolVerdict | null | undefined>"
+        )]
+        hook: Unknown<'_>,
+    ) -> Result<This<'env>> {
+        let cb = tool::pre_callback(env, hook)?;
+        self.update(this, |b| {
+            Ok(b.tool_pre_hook(Arc::new(tool::JsPreHook::new(cb))))
+        })
+    }
+
+    /// Pass each tool call's result through `hook` before it reaches the history. Hooks are asked
+    /// in the order added; see [`crate::tool`].
+    #[napi]
+    pub fn tool_post_hook<'env>(
+        &mut self,
+        env: &Env,
+        this: This<'env>,
+        #[napi(
+            ts_arg_type = "(call: { id: string; name: string; args: any }, result: Message, context: any) => Message | null | undefined | Promise<Message | null | undefined>"
+        )]
+        hook: Unknown<'_>,
+    ) -> Result<This<'env>> {
+        let cb = tool::post_callback(env, hook)?;
+        self.update(this, |b| {
+            Ok(b.tool_post_hook(Arc::new(tool::JsPostHook::new(cb))))
+        })
     }
 
     /// `engines` by name — `'Google'`, `'DuckDuckGo'`, … — or every engine when empty.
@@ -396,13 +433,30 @@ impl JsAgent {
         }
     }
 
-    fn start(&self, query: Message, mode: Mode) -> JsAgentRun {
-        JsAgentRun::new(turn(self.agent.clone(), query, mode), self.runtime.clone())
+    fn start(&self, query: Message, mode: Mode, context: Option<Value>) -> JsAgentRun {
+        JsAgentRun::new(
+            turn(self.agent.clone(), query, mode, context),
+            self.runtime.clone(),
+        )
     }
 }
 
 fn closed() -> napi::Error<String> {
     error::ailoy("this agent has been closed")
+}
+
+/// The `context` field of a run's options, as the JSON a hook reads, or `None` when absent.
+fn run_context(env: &Env, options: Option<Unknown<'_>>) -> Result<Option<Value>> {
+    let Some(options) = object(options, "options")? else {
+        return Ok(None);
+    };
+    match options
+        .get::<Unknown>("context")
+        .map_err(|e| invalid(e.reason))?
+    {
+        Some(context) => Ok(Some(from_js(env, context, "a run context")?)),
+        None => Ok(None),
+    }
 }
 
 /// Which of the agent's two streams a turn is iterated from.
@@ -421,22 +475,34 @@ pub enum Item {
 }
 
 /// One turn's stream, from the agent's owned guard: `'static`, so a promise can hold it.
-fn turn(agent: Held, query: Message, mode: Mode) -> BoxStream<'static, Result<Item>> {
+fn turn(
+    agent: Held,
+    query: Message,
+    mode: Mode,
+    context: Option<Value>,
+) -> BoxStream<'static, Result<Item>> {
     async_stream::stream! {
         let mut guard = agent.lock_owned().await;
         let Some(agent) = guard.value.as_mut() else {
             yield Err(closed());
             return;
         };
+        let context = context.map(|c| Arc::new(tool::Context(c)) as Arc<dyn Any + Send + Sync>);
         match mode {
             Mode::Messages => {
-                let mut stream = agent.run(query);
+                let mut stream = match context {
+                    Some(context) => agent.run_with_ctx(query, context),
+                    None => agent.run(query),
+                };
                 while let Some(output) = stream.next().await {
                     yield output.map(Item::Message).map_err(error::anyhow);
                 }
             }
             Mode::Deltas => {
-                let mut stream = agent.run_stream(query);
+                let mut stream = match context {
+                    Some(context) => agent.run_stream_with_ctx(query, context),
+                    None => agent.run_stream(query),
+                };
                 while let Some(delta) = stream.next().await {
                     yield delta.map(Item::Delta).map_err(error::anyhow);
                 }
@@ -522,8 +588,11 @@ impl JsAgent {
         &self,
         env: &Env,
         #[napi(ts_arg_type = "string | Message")] query: Unknown<'_>,
+        #[napi(ts_arg_type = "{ context?: unknown }")] options: Option<Unknown<'_>>,
     ) -> Result<JsAgentRun> {
-        Ok(self.start(self::query(env, query)?, Mode::Messages))
+        let query = self::query(env, query)?;
+        let context = run_context(env, options)?;
+        Ok(self.start(query, Mode::Messages, context))
     }
 
     /// Run one turn as `run` does, but iterate the model's output as it is generated: deltas
@@ -533,8 +602,11 @@ impl JsAgent {
         &self,
         env: &Env,
         #[napi(ts_arg_type = "string | Message")] query: Unknown<'_>,
+        #[napi(ts_arg_type = "{ context?: unknown }")] options: Option<Unknown<'_>>,
     ) -> Result<JsAgentRun> {
-        Ok(self.start(self::query(env, query)?, Mode::Deltas))
+        let query = self::query(env, query)?;
+        let context = run_context(env, options)?;
+        Ok(self.start(query, Mode::Deltas, context))
     }
 
     /// Let go of the agent now, and of its hold of its sandbox's client. Waits for a turn

@@ -8,7 +8,7 @@ import pytest
 from virtx import Client
 
 import ailoy
-from ailoy import AgentBuilder, AiloyError, LangModel
+from ailoy import AgentBuilder, AiloyError, LangModel, ToolVerdict
 
 
 def content_text(content):
@@ -505,3 +505,66 @@ async def test_the_agent_runs_in_the_callers_sandbox():
         await sandbox.remove()
         outputs = await run(later, 'shell {"cmd": "true"}')
         assert "404" in json.dumps(outputs[1]["message"]["contents"])
+
+
+# ---- tool hooks -----------------------------------------------------------------------------
+
+
+async def test_a_pre_hook_refuses_a_call_and_the_tool_never_runs():
+    ran = []
+
+    def record(city=None):
+        ran.append(city)
+        return "sunny"
+
+    def deny(call, context):
+        return ToolVerdict.deny(f"no {call['name']}")
+
+    agent = await AgentBuilder(MODEL).tool(tool("weather", record)).tool_pre_hook(deny).build()
+    outputs = await run(agent, 'weather {"city": "Paris"}')
+    assert ran == []  # the call was refused before it ran
+    assert any("refused: no weather" in t for t in texts(outputs))
+
+
+async def test_a_pre_hook_that_allows_lets_the_call_run():
+    def allow(call, context):
+        return None
+
+    agent = (
+        await AgentBuilder(MODEL)
+        .tool(tool("weather", lambda city=None: "sunny"))
+        .tool_pre_hook(allow)
+        .build()
+    )
+    outputs = await run(agent, 'weather {"city": "Paris"}')
+    assert any("tool said sunny" in t for t in texts(outputs))
+
+
+async def test_a_post_hook_rewrites_a_result():
+    def shout(call, result, context):
+        result["contents"] = [{"type": "text", "text": "RAINING"}]
+        return result
+
+    agent = (
+        await AgentBuilder(MODEL)
+        .tool(tool("weather", lambda city=None: "sunny"))
+        .tool_post_hook(shout)
+        .build()
+    )
+    outputs = await run(agent, 'weather {"city": "Paris"}')
+    assert any("tool said RAINING" in t for t in texts(outputs))
+
+
+async def test_a_hook_reads_the_run_context():
+    def gate(call, context):
+        return ToolVerdict.deny("blocked") if context and context.get("block") else None
+
+    desc = tool("weather", lambda city=None: "sunny")
+
+    agent = await AgentBuilder(MODEL).tool(desc).tool_pre_hook(gate).build()
+    allowed = [o async for o in agent.run('weather {"city": "Paris"}')]
+    assert any("tool said sunny" in t for t in texts(allowed))
+
+    agent = await AgentBuilder(MODEL).tool(desc).tool_pre_hook(gate).build()
+    blocked = [o async for o in agent.run('weather {"city": "Paris"}', context={"block": True})]
+    assert any("refused: blocked" in t for t in texts(blocked))

@@ -1,6 +1,6 @@
 from collections.abc import AsyncIterable, Awaitable, Callable
 from types import TracebackType
-from typing import Any, Generic, Literal, Protocol, Self, TypeVar
+from typing import Any, Generic, Literal, Protocol, Self, TypedDict, TypeVar
 
 from virtx import Sandbox
 
@@ -22,6 +22,33 @@ _T = TypeVar("_T")
 
 class AiloyError(Exception): ...
 
+class ToolVerdict:
+    """A pre-hook's say over a tool call: allow it, or deny it with a reason."""
+
+    @staticmethod
+    def allow() -> ToolVerdict:
+        """Let the call run."""
+        ...
+    @staticmethod
+    def deny(reason: str) -> ToolVerdict:
+        """Refuse the call; the model gets ``reason`` as the result."""
+        ...
+
+class ToolCall(TypedDict):
+    """One tool call, as a hook is asked of it."""
+
+    id: str
+    name: str
+    args: Any
+
+#: A pre-hook: given the call and the run's ``context``, return ``ToolVerdict.deny(reason)`` to
+#: refuse the call, or ``ToolVerdict.allow()`` / ``None`` to let it run. May be a coroutine.
+ToolPreHook = Callable[[ToolCall, Any], ToolVerdict | None | Awaitable[ToolVerdict | None]]
+#: A post-hook: given the call, its result, and the run's ``context``, return a message to put in
+#: the result's place, or ``None`` to keep it. May be a coroutine.
+ToolPostHook = Callable[[ToolCall, Message, Any], Message | None | Awaitable[Message | None]]
+
+
 class AgentBuilder:
     """Filled in place and emptied by ``build()``. Every setter returns this builder."""
 
@@ -29,6 +56,8 @@ class AgentBuilder:
     def instruction(self, instruction: str) -> Self: ...
     def tool(self, desc: ToolDesc) -> Self: ...
     def tools(self, descs: list[ToolDesc]) -> Self: ...
+    def tool_pre_hook(self, hook: ToolPreHook) -> Self: ...
+    def tool_post_hook(self, hook: ToolPostHook) -> Self: ...
     def web_search_tool(self, engines: list[WebSearchEngine] | None = None) -> Self: ...
     def web_fetch_tool(self) -> Self: ...
     def history(self, history: list[Message]) -> Self: ...
@@ -108,8 +137,12 @@ class Agent:
         refusal raises. A no-op once connected. Raises during a turn.
         """
         ...
-    def run(self, query: str | Message) -> AgentRun[MessageOutput]: ...
-    def run_stream(self, query: str | Message) -> AgentRun[MessageDeltaOutput]: ...
+    def run(
+        self, query: str | Message, *, context: Any = None
+    ) -> AgentRun[MessageOutput]: ...
+    def run_stream(
+        self, query: str | Message, *, context: Any = None
+    ) -> AgentRun[MessageDeltaOutput]: ...
     async def close(self) -> None: ...
     async def __aenter__(self) -> Self: ...
     async def __aexit__(

@@ -14,7 +14,10 @@ use super::ToolEnv;
 use crate::{datatype::Value, message::Message};
 
 /// One tool call, as a [`ToolPreHook`] or [`ToolPostHook`] is asked of it.
-#[derive(Clone, Debug)]
+///
+/// [`Serialize`](serde::Serialize)s to `{ id, name, args }`, so a binding can hand it to a hook
+/// written in its host language.
+#[derive(Clone, Debug, serde::Serialize)]
 #[non_exhaustive]
 pub struct ToolCall {
     /// The call's id, which its result carries.
