@@ -578,10 +578,9 @@ fn parse_frame(frame: &Frame) -> anyhow::Result<Option<MessageDeltaOutput>> {
 }
 
 /// The conversation as Converse `messages`. System messages go in `system` instead. Tool
-/// results become user turns, and consecutive turns of one role are merged, since Converse
-/// requires users and the assistant to alternate. Thinking is replayed, when
-/// `replay_thinking`, only on the assistant's messages of the latest turn, as Claude
-/// requires; other models are not sent it, since some echo it back as text. Redacted
+/// results become user turns, and consecutive turns of one role are merged. Thinking is
+/// replayed, when `replay_thinking`, only on the assistant's messages of the latest turn, as
+/// Claude requires; other models are not sent it, since some echo it back as text. Redacted
 /// reasoning (`redactedContent`) is not kept, since `Message` has no place for it.
 fn conversation(messages: &[Message], replay_thinking: bool) -> anyhow::Result<Value> {
     let turn = crate::message::turn_start(messages);
