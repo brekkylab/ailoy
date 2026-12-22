@@ -208,7 +208,29 @@ tool_func!(async |args: Value| -> Value with [client = client.clone()] {
 })
 ```
 
-`ToolFunc::new` and `ToolFunc::new_with_sandbox` build one from a closure that returns a `BoxStream<MessageOutput>`, for cases the macro doesn't cover. `set_tool_provider` also takes a `ToolProvider`:
+For cases the macro doesn't cover, `ToolFunc::new` builds one from a closure that takes the arguments, the call's id and a `ToolEnv`, and returns a `BoxStream<MessageOutput>`. The `ToolEnv` is what the agent lends the call:
+
+- `env.sandbox()` is the agent's sandbox, or `None` when it has none.
+- `env.context::<T>()` is the context the turn was given with `run_with_ctx` or `run_stream_with_ctx`, or `None` when it was given none or one of another type.
+
+```rust
+use futures::StreamExt as _;
+
+struct Customer { id: String }
+
+ToolFunc::new(|_args, id, env: ToolEnv<'_>| {
+    let customer = env.context::<Customer>().map_or("unknown", |c| c.id.as_str());
+    let message = Message::new(Role::Tool)
+        .with_contents([Part::text(customer)])
+        .with_id(id);
+    let output = MessageOutput { message, finish_reason: FinishReason::Stop {}, usage: None };
+    futures::stream::once(std::future::ready(output)).boxed()
+});
+
+let mut stream = agent.run_with_ctx("Where is my order?", Arc::new(Customer { id: "c-42".into() }));
+```
+
+`set_tool_provider` also takes a `ToolProvider`:
 
 ```rust
 pub enum ToolProvider {
