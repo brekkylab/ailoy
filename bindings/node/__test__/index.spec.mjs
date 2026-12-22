@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -802,4 +802,13 @@ test('runStream hands a hook its context, and null without one', async (t) => {
   } finally {
     await agent.close()
   }
+})
+
+test('binding.d.ts imports every type of types.d.ts it names', () => {
+  const read = (file) => readFileSync(new URL(`../${file}`, import.meta.url), 'utf8')
+  const [, imported, body] = read('binding.d.ts').match(/import type \{([^}]*)\} from '\.\/types'\n([^]*)/)
+  const code = body.replace(/\/\*[^]*?\*\//g, '')
+  const declared = [...read('types.d.ts').matchAll(/^export (?:type|interface) (\w+)/gm)]
+  const named = declared.map(([, name]) => name).filter((name) => code.match(`\\b${name}\\b`))
+  assert.deepEqual(imported.split(',').map((name) => name.trim()).sort(), named.sort())
 })
