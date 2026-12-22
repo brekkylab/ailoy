@@ -364,8 +364,13 @@ mod swarm_tests {
             session: format!("s-{name}"),
         };
         let members = vec![member("a"), member("r")];
-        let (swarm, mut handed) =
-            Swarm::new("id".to_owned(), members.clone(), TagSpec::defaults(), None);
+        let (swarm, mut handed) = Swarm::new(
+            "id".to_owned(),
+            "spec".to_owned(),
+            members.clone(),
+            TagSpec::defaults(),
+            None,
+        );
         let read = swarm.messenger().read(None, &Default::default());
         let guide = &read.messages[0];
         assert_eq!((guide.index, guide.from.as_str()), (1, APP));
@@ -378,6 +383,7 @@ mod swarm_tests {
         let tags = vec![TagSpec::new("fact", "checked")];
         let (swarm, _) = Swarm::new(
             "id".to_owned(),
+            "spec".to_owned(),
             members,
             tags,
             Some("Do as @all say. {tags}"),

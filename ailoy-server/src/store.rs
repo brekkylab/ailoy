@@ -803,6 +803,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_a_swarm_spec_is_kept_until_removed() {
+        use ailoy_core::swarm::{MemberSpec, SwarmSpec};
+
+        let (_dir, store) = store();
+        let spec = |agent: &str| SwarmSpec {
+            members: vec![MemberSpec::new("a", agent)],
+            guide: Some("go".to_owned()),
+            tags: None,
+        };
+        assert!(store.get_swarm_spec("pair").await.unwrap().is_none());
+        store.put_swarm_spec("pair", &spec("p")).await.unwrap();
+        store.put_swarm_spec("pair", &spec("q")).await.unwrap();
+        store.put_swarm_spec("a b", &spec("p")).await.unwrap();
+        let listed = store.list_swarm_specs().await.unwrap();
+        assert_eq!(
+            listed,
+            [
+                ("a b".to_owned(), spec("p")),
+                ("pair".to_owned(), spec("q"))
+            ]
+        );
+        assert_eq!(store.get_swarm_spec("pair").await.unwrap(), Some(spec("q")));
+        assert!(store.list_swarms().await.unwrap().is_empty());
+
+        // Removed, it leaves the swarms made of it.
+        let swarm = SwarmRecord {
+            id: "s1".to_owned(),
+            spec: "pair".to_owned(),
+            ..Default::default()
+        };
+        store.put_swarm(&swarm).await.unwrap();
+        assert!(store.remove_swarm_spec("pair").await.unwrap());
+        assert!(!store.remove_swarm_spec("pair").await.unwrap());
+        assert_eq!(store.list_swarm_specs().await.unwrap().len(), 1);
+        let kept = store.list_swarms().await.unwrap();
+        assert_eq!(kept, [("pair".to_owned(), "s1".to_owned())]);
+    }
+
+    #[tokio::test]
     async fn test_a_webhook_is_kept_until_removed() {
         let (_dir, store) = store();
         let args = WebhookPutArgs::new("https://hooks.example.com/a", "s1").events(["x"]);
@@ -835,32 +874,43 @@ mod tests {
             tags: Vec::new(),
             text: format!("message {index}\nof two lines"),
         };
-        store.append_swarm_message("s1", &message(1)).await.unwrap();
-        assert!(store.get_swarm("s1").await.unwrap().is_none());
+        store
+            .append_swarm_message("pair", "s1", &message(1))
+            .await
+            .unwrap();
+        assert!(store.get_swarm("pair", "s1").await.unwrap().is_none());
         assert!(store.list_swarms().await.unwrap().is_empty());
 
         let mut swarm = SwarmRecord {
             id: "s1".to_owned(),
+            spec: "pair".to_owned(),
             ..Default::default()
         };
         store.put_swarm(&swarm).await.unwrap();
-        store.append_swarm_message("s1", &message(2)).await.unwrap();
+        store
+            .append_swarm_message("pair", "s1", &message(2))
+            .await
+            .unwrap();
         swarm.read.insert("a".to_owned(), 2);
         store.put_swarm(&swarm).await.unwrap();
-        let (kept, messages) = store.get_swarm("s1").await.unwrap().unwrap();
-        assert_eq!(kept.read.get("a"), Some(&2));
+        let (kept, messages) = store.get_swarm("pair", "s1").await.unwrap().unwrap();
+        assert_eq!((kept.spec.as_str(), kept.read.get("a")), ("pair", Some(&2)));
         assert_eq!(messages, [message(1), message(2)]);
-        assert_eq!(store.list_swarms().await.unwrap(), ["s1"]);
+        let kept = store.list_swarms().await.unwrap();
+        assert_eq!(kept, [("pair".to_owned(), "s1".to_owned())]);
+        assert!(store.get_swarm("other", "s1").await.unwrap().is_none());
 
-        let path = dir.path().join("swarms/s1/messages.jsonl");
+        let path = dir.path().join("swarms/pair/sessions/s1/messages.jsonl");
         let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
         file.write_all(b"{\"index\": 3, \"ti").unwrap();
-        let (_, messages) = store.get_swarm("s1").await.unwrap().unwrap();
+        let (_, messages) = store.get_swarm("pair", "s1").await.unwrap().unwrap();
         assert_eq!(messages.len(), 2);
 
-        assert!(store.remove_swarm("s1").await.unwrap());
-        assert!(!store.remove_swarm("s1").await.unwrap());
-        assert!(store.get_swarm("s1").await.unwrap().is_none());
+        assert!(store.remove_swarm("pair", "s1").await.unwrap());
+        assert!(!store.remove_swarm("pair", "s1").await.unwrap());
+        assert!(store.get_swarm("pair", "s1").await.unwrap().is_none());
+        // Nothing is left of a spec with no file and no swarm.
+        assert!(!dir.path().join("swarms/pair").exists());
     }
 
     /// A session's queue is added to and dropped from on its own: keeping the session leaves it.
