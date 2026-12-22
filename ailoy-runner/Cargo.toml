@@ -84,3 +84,4 @@ virtx = { workspace = true }
 dotenvy = "0.15"
 test-with = { version = "0.17", default-features = false, features = ["executable"] }
 tokio = { version = "1.0", features = ["net"] }
+tokio-tungstenite = "0.29"

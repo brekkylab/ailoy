@@ -533,6 +533,29 @@ mod tests {
         assert!(none.unwrap().is_none());
     }
 
+    /// A sandbox whose browser is the user's is made with the port on local it is reached at,
+    /// and says so; one of its own says nothing of its browser.
+    #[test]
+    fn test_a_user_s_browser_is_reached_at_a_port_on_local() {
+        let image = virtx_core::ImageName::Tag { tag: "t".into() };
+        let sandbox = SandboxSpec::new(virtx_core::Recipe::new("python:3.12-slim"));
+        let json = serde_json::to_value(&sandbox).unwrap();
+        assert!(json.get("browser").is_none());
+        assert!(sandbox.create_args(image.clone()).ports.is_empty());
+
+        let sandbox = sandbox.browser(SandboxBrowser::User);
+        let json = serde_json::to_value(&sandbox).unwrap();
+        assert_eq!(json["browser"], "user");
+        assert_eq!(
+            serde_json::from_value::<SandboxSpec>(json).unwrap(),
+            sandbox
+        );
+        let ports = sandbox.create_args(image).ports;
+        assert_eq!(ports.len(), 1);
+        assert_eq!(ports[0].port, crate::browser::USER_BROWSER_PORT);
+        assert_eq!(ports[0].on, virtx_core::PortSide::Local);
+    }
+
     /// A sandbox's image is a recipe the spec carries whole.
     #[test]
     fn test_a_sandbox_s_image_is_its_recipe() {

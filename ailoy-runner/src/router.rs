@@ -1033,6 +1033,8 @@ pub(crate) mod tests {
         /// `pong`.
         asks: bool,
         asks_aside: bool,
+        /// Asked a URL, opens it with `browser_navigate`, and answers what the call did.
+        browses: bool,
         /// What it answers: `pong`, unless given.
         says: Option<String>,
     }
@@ -1070,6 +1072,24 @@ pub(crate) mod tests {
             let heard = asked.filter(|_| self.steps && stepped);
             let heard = heard.map(|asked| format!("heard: {asked}"));
             let output = match (self.fails, self.calls) {
+                _ if self.browses => match messages.last() {
+                    Some(last) if last.role == Role::Tool => {
+                        Ok(MessageDeltaOutput::from(MessageOutput {
+                            message: Message::new(Role::Assistant).with_contents([Part::text(
+                                last.contents
+                                    .iter()
+                                    .filter_map(Part::as_text)
+                                    .collect::<String>(),
+                            )]),
+                            finish_reason: FinishReason::Stop {},
+                            usage: None,
+                        }))
+                    }
+                    _ => call(
+                        "browser_navigate",
+                        crate::to_value!({"url": asked.unwrap_or("")}),
+                    ),
+                },
                 (true, _) => Err(anyhow::anyhow!("no words today")),
                 (_, true) => call("nap", crate::to_value!({})),
                 _ if (self.asks || self.asks_aside) && asked == Some("ping") => {
@@ -1122,6 +1142,7 @@ pub(crate) mod tests {
                     detaches: name == Some("detaches"),
                     asks: name == Some("asks"),
                     asks_aside: name == Some("asks-aside"),
+                    browses: name == Some("browses"),
                     says: None,
                 }))
             },
@@ -1147,6 +1168,7 @@ pub(crate) mod tests {
         provider.tools.set(crate::tool::AskUser);
         // The tools a sandbox brings.
         provider.tools.set(crate::tool::Console);
+        provider.tools.set(crate::tool::Browser);
         provider.virtx = virtx;
         let project = Project::new(name, Arc::new(RwLock::new(provider)))
             .with_app_authenticator(Arc::new(as_user));
@@ -1231,6 +1253,7 @@ pub(crate) mod tests {
                 detaches: false,
                 asks: false,
                 asks_aside: false,
+                browses: false,
                 says,
             };
             Box::pin(async move { Ok(Arc::new(parrot) as Arc<dyn InferLangModel>) })
@@ -2681,5 +2704,163 @@ pub(crate) mod tests {
         let args = AppSessionCreateArgs::new("p");
         let error = AppClient::embed(admin_router(one(project)), &args).await;
         assert_eq!(error.err().unwrap().status(), Some(404));
+    }
+
+    /// A spec whose browser is the user's, in a sandbox with no network.
+    fn user_browser_spec() -> AgentSpec {
+        let mut sandbox = SandboxSpec::new(virtx::Recipe::new("python:3.12-slim"))
+            .abin(crate::tool::BROWSER_ABIN)
+            .network(false)
+            .browser(ailoy_core::agent::SandboxBrowser::User);
+        sandbox.memory_mib = Some(2048);
+        AgentSpec::new("parrot/browses")
+            .sandbox(sandbox)
+            .tools(["browser_navigate"])
+    }
+
+    /// The Ailoy extension in a Chrome's place, connected to the server at `at` by `key`, a
+    /// query: each CDP request answered as `Browser.getVersion` would be, and each message that
+    /// comes sent on the receiver. The task ends as the server closes it, on the close code.
+    async fn fake_extension(
+        at: &str,
+        key: &str,
+    ) -> (
+        tokio::task::JoinHandle<Option<u16>>,
+        futures::channel::mpsc::UnboundedReceiver<serde_json::Value>,
+    ) {
+        use futures::SinkExt as _;
+        use tokio_tungstenite::tungstenite::Message as Ws;
+        let url = format!("ws://{at}/browser?{key}");
+        let (socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        let (mut sink, mut stream) = socket.split();
+        let (came, messages) = futures::channel::mpsc::unbounded();
+        let task = tokio::spawn(async move {
+            while let Some(Ok(message)) = stream.next().await {
+                match message {
+                    Ws::Text(text) => {
+                        let message: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        if let Some(id) = message.get("id") {
+                            let answer = json!({"id": id, "result": {"product": "Fake/1"}});
+                            let _ = sink.send(Ws::Text(answer.to_string().into())).await;
+                        }
+                        let _ = came.unbounded_send(message);
+                    }
+                    Ws::Close(frame) => return frame.map(|frame| u16::from(frame.code)),
+                    _ => {}
+                }
+            }
+            None
+        });
+        (task, messages)
+    }
+
+    /// What a CDP client in `sandbox` is answered to `Browser.getVersion` at the user's browser,
+    /// over a WebSocket of its own.
+    async fn version_in(sandbox: &virtx::Sandbox) -> String {
+        const CLIENT: &str = r#"
+import base64, json, os, socket, struct
+s = socket.create_connection(("10.0.2.2", 9222), timeout=10)
+key = base64.b64encode(os.urandom(16)).decode()
+s.sendall(("GET /devtools/browser/ailoy HTTP/1.1\r\nHost: 10.0.2.2:9222\r\n"
+           "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+           f"Sec-WebSocket-Key: {key}\r\n\r\n").encode())
+f = s.makefile("rb")
+while f.readline() not in (b"\r\n", b""): pass
+data = json.dumps({"id": 1, "method": "Browser.getVersion"}).encode()
+mask = os.urandom(4)
+s.sendall(bytes([0x81, 0x80 | len(data)]) + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+op, n = f.read(2)
+n &= 0x7f
+if n == 126: n = struct.unpack(">H", f.read(2))[0]
+print(f.read(n).decode() if op == 0x81 else f"closed {op}")
+"#;
+        let out = crate::console::exec(sandbox, ["python3", "-c", CLIENT], Some(30_000));
+        let out = out.await.unwrap();
+        format!("{}{}", out.stdout, out.stderr)
+    }
+
+    /// What the last turn of `app`, of a [`Parrot`] that browses, answered.
+    async fn browsed(app: &AppClient, url: &str) -> String {
+        let asked = Message::new(Role::User).with_contents([Part::text(url)]);
+        let ran: Vec<_> = app.run_stream(&asked).collect().await;
+        assert!(ran.iter().all(Result::is_ok), "{ran:?}");
+        let state = app.get_session().await.unwrap();
+        let last = state.history.last().unwrap();
+        last.contents.iter().filter_map(Part::as_text).collect()
+    }
+
+    /// A session's browser calls reach the user's browser the extension connects by a code,
+    /// from a sandbox with no network: CDP carried both ways as it is. Before the extension
+    /// connects, and once it goes, a call is answered that it is not connected; it reconnects
+    /// by its resume token, not by the code again; the session removed, it is closed so.
+    #[tokio::test]
+    async fn test_a_session_drives_the_browser_its_extension_connects() {
+        let virtx = crate::test_sandbox().await.client().clone();
+        let project = parrots(user_browser_spec(), Some(virtx.clone()));
+        let served = router(one(project.clone()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap().to_string();
+        tokio::spawn(http_over_x::serve_tcp(served.clone(), listener));
+        let args = AppSessionCreateArgs::new("p");
+        let app = AppClient::over(signed_in(served, Some("as-a")), &args).await;
+        let app = app.unwrap();
+        let not_connected = browsed(&app, "https://example.com").await;
+        assert!(not_connected.contains("not connected"), "{not_connected}");
+
+        let code = app.browser_code().await.unwrap();
+        assert_eq!(code.code.len(), 6);
+        let crockford = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+        assert!(code.code.bytes().all(|b| crockford.contains(&b)));
+        let (extension, mut came) = fake_extension(&at, &format!("code={}", code.code)).await;
+        let attached = came.next().await.unwrap();
+        assert_eq!(attached["method"], "Ailoy.attached");
+        assert_eq!(attached["params"]["session"], app.id());
+        let resume = attached["params"]["resume"].as_str().unwrap().to_owned();
+
+        // The call forwards the sandbox's port, its client reaching the extension.
+        browsed(&app, "https://example.com").await;
+        let id = app.get_session().await.unwrap().sandbox_id.unwrap();
+        let sandbox = virtx.get_sandbox(id).await.unwrap();
+        let version = version_in(&sandbox).await;
+        assert!(version.contains(r#""product":"Fake/1""#), "{version}");
+        let methods: Vec<_> = std::iter::from_fn(|| came.try_recv().ok())
+            .filter_map(|message| message["method"].as_str().map(str::to_owned))
+            .collect();
+        assert!(
+            methods.contains(&"Ailoy.clientConnected".into()),
+            "{methods:?}"
+        );
+        assert!(
+            methods.contains(&"Browser.getVersion".into()),
+            "{methods:?}"
+        );
+
+        let (used, _) = fake_extension(&at, &format!("code={}", code.code)).await;
+        assert_eq!(used.await.unwrap(), Some(user_browser::UNKNOWN_KEY));
+        extension.abort();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let not_connected = browsed(&app, "https://example.com").await;
+        assert!(not_connected.contains("not connected"), "{not_connected}");
+
+        let (extension, mut came) = fake_extension(&at, &format!("resume={resume}")).await;
+        assert_eq!(came.next().await.unwrap()["method"], "Ailoy.attached");
+        let version = version_in(&sandbox).await;
+        assert!(version.contains(r#""product":"Fake/1""#), "{version}");
+
+        project.remove_session("p", app.id()).await.unwrap();
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(5), extension);
+        let closed = closed.await.unwrap().unwrap();
+        assert_eq!(closed, Some(user_browser::SESSION_REMOVED));
+    }
+
+    /// A code is given only for a session whose spec drives its user's browser.
+    #[tokio::test]
+    async fn test_no_browser_code_for_a_session_that_drives_the_sandbox_s() {
+        let served = router(one(parrots(AgentSpec::new("parrot/x"), None)));
+        let args = AppSessionCreateArgs::new("p");
+        let app = AppClient::over(signed_in(served, Some("as-a")), &args).await;
+        let error = app.unwrap().browser_code().await.err().unwrap();
+        assert_eq!(error.status(), Some(409));
+        assert_eq!(error.code(), Some("no_user_browser"));
     }
 }

@@ -150,6 +150,7 @@ dependencies = [
  "test-with",
  "thiserror",
  "tokio",
+ "tokio-tungstenite",
  "tracing",
  "unicode-segmentation",
  "url",

@@ -437,3 +437,57 @@ fn typed_code(code: &str) -> String {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A code is taken once, for a token taken as often as it is sent; a wrong one counts.
+    #[test]
+    fn test_a_code_is_taken_once_and_its_token_again() {
+        let mut keys = BrowserKeys::default();
+        let code = keys.code("p", "a", "s").code;
+        let (key, resume) = keys.take(Some(&code), None).ok().unwrap();
+        assert_eq!((key.project.as_str(), key.session.as_str()), ("p", "s"));
+        assert_eq!(keys.take(Some(&code), None).err().unwrap().0, UNKNOWN_KEY);
+        assert_eq!(keys.take(None, Some(&code)).err().unwrap().0, UNKNOWN_KEY);
+        for _ in 0..3 {
+            let (key, again) = keys.take(None, Some(&resume)).ok().unwrap();
+            assert_eq!((key.agent.as_str(), again), ("a", resume.clone()));
+        }
+        keys.forget(&resume);
+        assert_eq!(keys.take(None, Some(&resume)).err().unwrap().0, UNKNOWN_KEY);
+    }
+
+    /// A code is six characters of Crockford's Base32, taken as typed in any case, with `O`,
+    /// `I` and `L` read as the digits they look like.
+    #[test]
+    fn test_a_code_is_taken_as_typed() {
+        let mut keys = BrowserKeys::default();
+        let code = keys.code("p", "a", "s").code;
+        assert_eq!(code.len(), CODE_LENGTH);
+        assert!(code.bytes().all(|c| CODE_ALPHABET.contains(&c)));
+        let typed = format!("{}-{}", &code[..3], &code[3..])
+            .to_lowercase()
+            .replace('0', "o")
+            .replace('1', "l");
+        assert!(keys.take(Some(&typed), None).is_ok());
+    }
+
+    /// Past [`WRONG_CODES`] wrong codes, every code is refused for a while, a right one too.
+    #[test]
+    fn test_too_many_wrong_codes_refuse_every_code() {
+        let mut keys = BrowserKeys::default();
+        let code = keys.code("p", "a", "s").code;
+        let wrong = if code == "000000" { "000001" } else { "000000" };
+        for _ in 0..WRONG_CODES {
+            assert_eq!(keys.take(Some(wrong), None).err().unwrap().0, UNKNOWN_KEY);
+        }
+        assert_eq!(
+            keys.take(Some(&code), None).err().unwrap().0,
+            TOO_MANY_WRONG
+        );
+        keys.wrong.iter_mut().for_each(|at| *at -= WRONG_WINDOW * 2);
+        assert!(keys.take(Some(&code), None).is_ok());
+    }
+}
