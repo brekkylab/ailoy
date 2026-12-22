@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "Ailoy",
+  "version": "0.1.0",
+  "description": "Lets an Ailoy session's agent use this Chrome, in the tabs of its Ailoy group.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAoUZlcNZfVCglljCtACBmjBshOz4h4poYty1aNkAprjoz0EjZoHjFFLW9PVc7hU5HFcbkSyAAVxPeg6awaR2ZEpnDA3HgoMfUERm0Nj59j7LWPlXAaLGCvk3CUNHDjX5hrd1frD1UHFYhn0PjDzgfUNgnFOXGPahT5rcD5pe9ugI25z0W0znIQJ1C8qc5x/15Fcrr7kxMebfFSuQGnpKZ32qdzUbj885h73f4KSpZr9RNe8Ol0FnQZBK9kVfgH5Ji3QZkA+nzndVaJ2gUfZGWDdAiTiKc7wuYyOtEpab0gj+VxkCZtcilqtSjIZUmcnFlN5gryXBAnvpHzExxIRVulwIDAQAB",
+  "minimum_chrome_version": "125",
+  "permissions": ["alarms", "debugger", "storage", "tabGroups", "tabs"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_title": "Ailoy", "default_popup": "popup.html" },
+  "web_accessible_resources": [{ "resources": ["connect.html"], "matches": ["<all_urls>"] }]
+}

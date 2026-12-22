@@ -1,0 +1,29 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><link rel="stylesheet" href="style.css"></head>
+<body>
+<main>
+  <section id="off">
+    <h1>Connect to an Ailoy session</h1>
+    <p>The agent will use only the tabs of the Ailoy group.</p>
+    <label for="server">Server</label>
+    <input id="server" placeholder="https://ailoy.example.com">
+    <label for="code">Code</label>
+    <input id="code" class="code" autocapitalize="characters" spellcheck="false" maxlength="7" autocomplete="off">
+    <p id="error" class="error" hidden></p>
+    <button id="connect" class="primary">Connect</button>
+  </section>
+  <section id="on" hidden>
+    <h1>Connected</h1>
+    <p>Session <span id="session" class="server"></span> at <span id="at" class="server"></span>
+      <span id="offline" hidden>(reconnecting)</span></p>
+    <p><span id="tabs"></span></p>
+    <div class="row">
+      <button id="hand">Hand over this tab</button>
+      <button id="disconnect">Disconnect</button>
+    </div>
+  </section>
+</main>
+<script src="popup.js"></script>
+</body>
+</html>

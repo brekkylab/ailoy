@@ -1,0 +1,24 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Ailoy</title><link rel="stylesheet" href="style.css"></head>
+<body>
+<main class="page">
+  <section id="ask">
+    <h1>Let an Ailoy agent use this Chrome?</h1>
+    <p>The server <span id="server" class="server"></span> asks to connect its session.</p>
+    <p>The agent works only in tabs of the Ailoy group, which it opens or you hand over. Your
+      other tabs stay out of its reach. Disconnect from the Ailoy button any time.</p>
+    <p id="error" class="error" hidden></p>
+    <div class="row">
+      <button id="allow" class="primary">Allow</button>
+      <button id="cancel">Cancel</button>
+    </div>
+  </section>
+  <section id="done" hidden>
+    <h1>Connected</h1>
+    <p>This tab closes by itself.</p>
+  </section>
+</main>
+<script src="connect.js"></script>
+</body>
+</html>
