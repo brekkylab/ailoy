@@ -14,7 +14,7 @@ use std::{
 use ailoy_core::{
     agent::{
         AgentListOutputItem, AgentPutArgs, AgentState, AgentVersionListOutputItem, HistoryPage,
-        HistoryQuery, Refusal, SandboxSpec, SessionEvent, SessionListOutputItem,
+        HistoryQuery, Refusal, SandboxBrowser, SandboxSpec, SessionEvent, SessionListOutputItem,
     },
     message::{Message, MessageDeltaOutput, Role as MessageRole},
     model::{ModelKeyProvider, ModelListOutputItem, ThinkingEffort},
@@ -39,6 +39,7 @@ use crate::{
     membership::{Caller, Membership, MemoryMembership, ProjectRecord},
     serve::{AppAuthenticator, Jwt},
     tool::{MCPServer, MCPTransport},
+    user_browser::{BrowserKeys, UserBrowser},
     webhook::Webhooks,
 };
 
@@ -112,6 +113,8 @@ pub struct Projects {
     /// Held while a project is made, so that one is made once.
     making: tokio::sync::Mutex<()>,
     maker: Box<dyn ProjectMaker>,
+    /// What the Ailoy extension connects to its projects' sessions by.
+    browser_keys: Mutex<BrowserKeys>,
 }
 
 impl Projects {
@@ -122,6 +125,7 @@ impl Projects {
             reached: Mutex::new(HashMap::new()),
             making: tokio::sync::Mutex::new(()),
             maker: Box::new(maker),
+            browser_keys: Default::default(),
         }
     }
 
@@ -135,6 +139,7 @@ impl Projects {
             reached: Mutex::new(HashMap::from([(name, project)])),
             making: tokio::sync::Mutex::new(()),
             maker: Box::new(|name: &str| anyhow::bail!("no project {name:?} is made here")),
+            browser_keys: Default::default(),
         }
     }
 
@@ -335,6 +340,11 @@ impl Projects {
         }
     }
 
+    /// What the Ailoy extension connects to its projects' sessions by.
+    pub(crate) fn browser_keys(&self) -> std::sync::MutexGuard<'_, BrowserKeys> {
+        self.browser_keys.lock().unwrap()
+    }
+
     /// The project `name`, made as it is first reached, its app auth, model keys and MCP
     /// servers set and reached again then: none, for a name the membership has no project of. An app's
     /// request reaches it so, its user signed in by the project.
@@ -391,6 +401,8 @@ pub struct Project {
     /// Where the calls its sessions' turns wait on for an answer from outside wait, by session
     /// id, while this process runs.
     answers: Arc<Mutex<HashMap<String, crate::tool::Answers>>>,
+    /// Its sessions' user browsers, by session id, while this process runs.
+    user_browsers: Arc<Mutex<HashMap<String, Arc<UserBrowser>>>>,
     /// What happens in its sessions, told to those subscribed to each.
     events: Arc<Events>,
     /// Where it is told of what happens with no one connected.
@@ -555,6 +567,7 @@ impl Project {
             sandboxes: Default::default(),
             detached: Default::default(),
             answers: Default::default(),
+            user_browsers: Default::default(),
             events: Default::default(),
             webhooks: Arc::new(Webhooks::new(name)),
         }
@@ -958,10 +971,35 @@ impl Project {
         if let Some(session) = removed.map_err(Error::Store)? {
             self.end_detached(id);
             self.answers.lock().unwrap().remove(id);
+            let browser = self.user_browsers.lock().unwrap().remove(id);
+            if let Some(browser) = browser {
+                browser.end().await;
+            }
             self.remove_sandbox(&session).await;
         }
         self.events.close(id);
         Ok(())
+    }
+
+    /// The user's browser of the session `id` of the agent `agent`. Refused for a session whose
+    /// spec drives the sandbox's browser.
+    pub(crate) async fn user_browser_of(
+        &self,
+        agent: &str,
+        id: &str,
+    ) -> Result<Arc<UserBrowser>, Error> {
+        let session = self.get_session(agent, id).await?;
+        let (_, args) = self.agent_as(agent, session.state.agent_version).await?;
+        if !drives_user_browser(&args.spec) {
+            return Err(Refusal::NoUserBrowser(id.to_owned()).into());
+        }
+        Ok(self.user_browser(id))
+    }
+
+    /// The user's browser of the session `id`, kept while this process runs.
+    fn user_browser(&self, id: &str) -> Arc<UserBrowser> {
+        let mut browsers = self.user_browsers.lock().unwrap();
+        browsers.entry(id.to_owned()).or_default().clone()
     }
 
     /// Tell of each message of `history`, the session `id`'s as stored, from the position `from`.
@@ -1424,12 +1462,17 @@ impl Project {
             ModelKeyProvider::Project => None,
             ModelKeyProvider::Client => Some(model_key.ok_or(Error::NoModelKey)?),
         };
+        let user_browser = drives_user_browser(&args.spec);
         let sandbox = self.reach_sandbox(session).await?;
         let state = session.state.clone();
         let made = AgentRuntime::try_in(&self.provider, args.spec, state, sandbox, model_key).await;
         let mut runtime = made.map_err(|e| Error::Unusable(format!("{e:#}")))?;
         runtime.on_detach(self.detacher(agent, &session.state.id));
         runtime.answered_by(self.answers_of(agent, &session.state.id));
+        if user_browser {
+            let browser = self.user_browser(&session.state.id);
+            runtime.drives_user_browser(Arc::new(browser));
+        }
         Ok(runtime)
     }
 
@@ -1693,6 +1736,11 @@ impl Project {
             let _ = sandbox.remove().await;
         }
     }
+}
+
+/// Whether `spec`'s browser tools drive the user's browser.
+fn drives_user_browser(spec: &ailoy_core::agent::AgentSpec) -> bool {
+    (spec.sandbox.as_ref()).is_some_and(|sandbox| sandbox.browser == SandboxBrowser::User)
 }
 
 #[cfg(test)]

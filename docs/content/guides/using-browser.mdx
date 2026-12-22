@@ -153,6 +153,37 @@ Every tool uses the same browser, with its tabs, cookies and refs, for as long a
 
 Screenshots count toward the images the history keeps, as in [How the image cap works](/docs/guides/truncation/#how-the-image-cap-works).
 
+## The user's browser
+
+An agent on a server can drive its user's own Chrome instead, with the user's sign-ins, through the same tools. Set the sandbox's `browser` to `"user"`; the sandbox still needs the `browser` abin, which drives that Chrome, but not a network, since the pages are fetched by the user's Chrome:
+
+```json
+"sandbox": {
+    "image": {"v": 1, "base": "python:3.12-slim-trixie", "steps": []},
+    "memory_mib": 2048,
+    "abins": ["browser"],
+    "browser": "user"
+}
+```
+
+The user's Chrome is connected by the Ailoy extension, in [`ailoy-extension/`](https://github.com/brekkylab/ailoy/tree/main/ailoy-extension): load it once at `chrome://extensions`, with Developer mode on, by **Load unpacked**. Its ID is `agcfkiipckhehcliplpmcicmdikpjple` wherever it is loaded.
+
+For each session, the app asks for a code, six characters of [Crockford's Base32](https://www.crockford.com/base32.html) valid once for ten minutes, and hands it to the extension:
+
+```rust title="main.rs"
+let app = AppClient::connect(url, auth, headers, &AppSessionCreateArgs::new("shopper")).await?;
+let code = app.browser_code().await?.code;
+```
+
+- A web app opens `chrome-extension://agcfkiipckhehcliplpmcicmdikpjple/connect.html#server=<server URL>&code=<code>`, where the user clicks **Allow**.
+- Any other app shows the code, which the user types into the extension's popup, with the server's URL.
+
+The extension then keeps a WebSocket to the server, `GET /browser`, while the session lasts, and reconnects by itself if it drops; nothing on the user's machine listens for the server. Calls made while it is not connected are answered that the browser is not connected.
+
+The agent sees only the tabs of the extension's **Ailoy** tab group: those it opens, and those the user hands over from the popup. A tab dragged out of the group is out of its reach. When the session is removed, or the user clicks **Disconnect** or dismisses Chrome's debugging bar, the tabs the agent opened close and the handed-over ones leave the group.
+
+The page that connects shows the server it connects to: an app links to it only with its own server's URL, and the user allows only a server they know.
+
 ## Next steps
 
 - [Skills](/docs/guides/skills/): give the agent instructions for a kind of task.

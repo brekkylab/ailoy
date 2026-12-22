@@ -3,6 +3,7 @@ use http_over_x::{Auth, Error, http::HeaderMap, segment};
 
 use crate::{
     agent::{AgentState, AppSessionCreateArgs, HistoryPage, HistoryQuery, SessionEvent},
+    browser::BrowserCode,
     message::{Message, MessageDeltaOutput},
 };
 
@@ -130,6 +131,14 @@ impl AppClient {
         query: &Message,
     ) -> impl Stream<Item = Result<MessageDeltaOutput, Error>> + Send + 'a {
         super::run_stream(self.inner(), self.path(), query, true)
+    }
+
+    /// A code that connects the Ailoy extension in the user's Chrome to the session, for an
+    /// agent whose sandbox's browser is the user's: shown to the user, or put in the link that
+    /// opens the extension's `connect.html`.
+    pub async fn browser_code(&self) -> Result<BrowserCode, Error> {
+        let path = format!("{}/browser/code", self.path());
+        self.inner().post(&path, &()).await
     }
 
     /// Remove the session, and with it its sandbox, answering once they are.

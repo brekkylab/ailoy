@@ -27,7 +27,7 @@ type SandboxFn =
     dyn for<'a> Fn(Value, String, &'a Sandbox) -> BoxStream<'a, MessageOutput> + Send + Sync;
 
 /// What a tool is told of the session it is called in.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 #[non_exhaustive]
 pub struct ToolContext {
     /// The session's id.
@@ -36,6 +36,19 @@ pub struct ToolContext {
     pub files: crate::console::FileMemory,
     /// Where its calls answered from outside wait for their answers.
     pub answers: Answers,
+    /// The user's browser its browser tools drive: none, for the sandbox's own.
+    pub user_browser: Option<Arc<dyn crate::tool::CdpEndpoint>>,
+}
+
+impl std::fmt::Debug for ToolContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ToolContext")
+            .field("session", &self.session)
+            .field("files", &self.files)
+            .field("answers", &self.answers)
+            .field("user_browser", &self.user_browser.is_some())
+            .finish()
+    }
 }
 
 impl ToolContext {
@@ -45,6 +58,7 @@ impl ToolContext {
             session: session.into(),
             files: Default::default(),
             answers: Default::default(),
+            user_browser: None,
         }
     }
 }

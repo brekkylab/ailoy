@@ -349,6 +349,11 @@ impl AgentRuntime {
         self.cx.answers = answers;
     }
 
+    /// Drive `browser`, the user's, by the browser tools.
+    pub fn drives_user_browser(&mut self, browser: Arc<dyn crate::tool::CdpEndpoint>) {
+        self.cx.user_browser = Some(browser);
+    }
+
     /// The messages that came for the session since the turn last took them.
     fn take_steered(&mut self) -> Vec<Message> {
         let mut came = Vec::new();
@@ -854,6 +859,7 @@ async fn call_tool(
                 };
                 // A file tool changes a file only as the session remembers it.
                 let called = tool.call(args, call_id.clone(), sandbox).fold(None, last);
+                let called = crate::tool::browsing(cx.user_browser.clone(), called);
                 crate::console::seeing(cx.files.clone(), call_id, called).await
             }
         };

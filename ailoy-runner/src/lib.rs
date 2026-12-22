@@ -19,6 +19,7 @@ pub mod project;
 mod router;
 mod serve;
 pub mod tool;
+mod user_browser;
 pub mod webhook;
 
 pub use ailoy_core::{datatype, message, to_value};

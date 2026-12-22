@@ -12,6 +12,7 @@ use ailoy_core::{
         AppSessionCreateArgs, DEFAULT_PROJECT, HistoryPage, HistoryQuery, PROJECT_HEADER, Refusal,
         SessionCreateArgs, SessionListOutputItem, SessionVersionArgs,
     },
+    browser::BrowserCode,
     message::{Message, Role as MessageRole},
     model::{
         INTERRUPT_HEADER, MODEL_KEY_HEADER, ModelKeyPutArgs, ModelListOutputItem, REQUEST_HEADER,
@@ -26,7 +27,9 @@ use ailoy_core::{
 use axum::{
     Json, Router,
     body::{Body, Bytes},
-    extract::{FromRequestParts, Path, Query, State, rejection::QueryRejection},
+    extract::{
+        FromRequestParts, Path, Query, State, rejection::QueryRejection, ws::WebSocketUpgrade,
+    },
     http::{HeaderMap, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -37,6 +40,7 @@ use serde_json::json;
 use crate::{
     membership::Caller,
     project::{Error, Project, Projects, new_request},
+    user_browser::{self, UserBrowser},
 };
 
 /// What `projects` serve to an app, `ailoy_core::AppClient`: a session started of an agent a
@@ -55,6 +59,8 @@ pub fn router(projects: Arc<Projects>) -> Router {
         .route("/sessions/{id}/cancel", post(cancel_app))
         .route("/sessions/{id}/events", get(subscribe_app))
         .route("/sessions/{id}/history", get(get_app_history))
+        .route("/sessions/{id}/browser/code", post(browser_code))
+        .route("/browser", get(connect_browser))
         .with_state(projects)
 }
 
@@ -155,6 +161,7 @@ impl From<Error> for Refused {
             ) => (StatusCode::NOT_FOUND, "not_found"),
             Error::Refused(Refusal::Running(_)) => (StatusCode::CONFLICT, "running"),
             Error::Refused(Refusal::NoOpenCall(_)) => (StatusCode::CONFLICT, "no_open_call"),
+            Error::Refused(Refusal::NoUserBrowser(_)) => (StatusCode::CONFLICT, "no_user_browser"),
             Error::Refused(Refusal::NoTool(_)) => {
                 (StatusCode::UNPROCESSABLE_ENTITY, "unknown_tool")
             }
@@ -583,6 +590,71 @@ async fn get_app_history(
     let user = project.app_user(bearer(&headers)).await?;
     let agent = project.agent_of(&user, &id).await?;
     Ok(Json(project.get_history(&agent, &id, &query).await?))
+}
+
+/// A code that connects the Ailoy extension to the session, as `ailoy_core::browser` says.
+async fn browser_code(
+    State(projects): State<Arc<Projects>>,
+    project: Project,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<BrowserCode>, Refused> {
+    let user = project.app_user(bearer(&headers)).await?;
+    let agent = project.agent_of(&user, &id).await?;
+    project.user_browser_of(&agent, &id).await?;
+    Ok(Json(projects.browser_keys().code(
+        project.name(),
+        &agent,
+        &id,
+    )))
+}
+
+/// The keys the extension connects by: a code, or the token it reconnects with.
+#[derive(serde::Deserialize)]
+struct BrowserKeyQuery {
+    code: Option<String>,
+    resume: Option<String>,
+}
+
+/// The Ailoy extension's WebSocket, to the session its code, or resume token, names: no bearer
+/// token, the key being the extension's. A key that connects to no session is answered by the
+/// socket closed with a code of `user_browser`'s.
+async fn connect_browser(
+    State(projects): State<Arc<Projects>>,
+    Query(key): Query<BrowserKeyQuery>,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    let attached = attach_browser(&projects, key).await;
+    upgrade.on_upgrade(move |mut socket| async move {
+        match attached {
+            Ok((browser, session, resume)) => browser.extension(socket, &session, &resume).await,
+            Err((code, reason)) => {
+                let _ = socket.send(user_browser::close(code, &reason)).await;
+            }
+        }
+    })
+}
+
+/// The user's browser `key` connects to, with its session's id and the token that reconnects
+/// to it; an `Err` is the close code and reason.
+async fn attach_browser(
+    projects: &Projects,
+    key: BrowserKeyQuery,
+) -> Result<(Arc<UserBrowser>, String, String), (u16, String)> {
+    let taken = projects
+        .browser_keys()
+        .take(key.code.as_deref(), key.resume.as_deref());
+    let (to, resume) = taken.map_err(|(code, why)| (code, why.to_owned()))?;
+    let project = projects.reach(&to.project).await.ok().flatten();
+    let browser = match project {
+        Some(project) => (project.user_browser_of(&to.agent, &to.session).await).ok(),
+        None => None,
+    };
+    let Some(browser) = browser else {
+        projects.browser_keys().forget(&resume);
+        return Err((user_browser::SESSION_REMOVED, "session removed".to_owned()));
+    };
+    Ok((browser, to.session, resume))
 }
 
 /// `events` as an event stream, open until they end: each an event of its name, a turn's

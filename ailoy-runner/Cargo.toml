@@ -23,7 +23,7 @@ embedded = ["virtx/embedded"]
 [dependencies]
 # The spec, messages and tool descriptions, which this crate shows as its own.
 ailoy-core = { path = "../ailoy-core", version = "0.3.3" }
-axum = { version = "0.8", default-features = false, features = ["json"] }
+axum = { version = "0.8", default-features = false, features = ["json", "query", "ws"] }
 http-over-x = { git = "https://github.com/ailoy-co/http-over-x", rev = "f21730b", default-features = false, features = ["server", "tls"] }
 anyhow = "1"
 async-stream = "0.3"

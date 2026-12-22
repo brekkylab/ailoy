@@ -223,6 +223,7 @@ Its sandbox is a new one, so put what a later run starts from on a volume the sp
 | `vcpus`, `memory_mib`, `disk_gib` | CPU, memory and disk for heavy commands and for files outside volumes. | [Setting up sandboxes](https://virtx.sh/docs/tutorials/setting-sandboxes/) |
 | `gpu`, `gpu_memory_mib` | A GPU through Vulkan, for work such as deep learning. | [Using GPUs](https://virtx.sh/docs/tutorials/using-gpus/) |
 | `abins` (`.abin(name)` in Rust) | virtx's built-in programs at `/abin`, such as `index`, `docread` and `display`. Each one that has a `SKILL.md` becomes one of the agent's [skills](/docs/guides/skills/#skills-from-built-in-programs). | [Using built-in programs](https://virtx.sh/docs/tutorials/built-in-programs/) |
+| `browser` | The browser the [browser tools](/docs/guides/using-browser/) drive: `"sandbox"`, the `browser` abin's own, by default, or `"user"`, the [user's](/docs/guides/using-browser/#the-users-browser). | |
 
 virtx's [Quick start](https://virtx.sh/docs/hello-world/) covers which server to run, on your machine or elsewhere.
 

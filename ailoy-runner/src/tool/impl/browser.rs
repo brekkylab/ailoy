@@ -1,7 +1,8 @@
 //! The `browser` abin of the sandbox, virtx's Chromium driven by agent-browser, as a tool for
 //! each thing done in it: `browser_navigate`, `browser_click` and the others of
 //! [`browser_tool_names`]. Each checks its args before it runs a command, and a command that
-//! fails is an error result, as a ref a page no longer has is.
+//! fails is an error result, as a ref a page no longer has is. Where the session's browser is
+//! its user's ([`browsing`]), the abin drives that one, over CDP, instead of its own Chromium.
 
 use futures::StreamExt as _;
 use virtx::Sandbox;
@@ -26,6 +27,41 @@ const TIMEOUT_MS: u64 = 120_000;
 static DRIVING: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
 > = std::sync::LazyLock::new(Default::default);
+
+/// A session's user browser, as its sandbox reaches it.
+pub trait CdpEndpoint: Send + Sync {
+    /// The URL of the browser's CDP WebSocket in `sandbox`: an `Err`, the call's error, where
+    /// it is not connected.
+    fn reach<'a>(
+        &'a self,
+        sandbox: &'a Sandbox,
+    ) -> futures::future::BoxFuture<'a, Result<String, String>>;
+}
+
+tokio::task_local! {
+    /// The user's browser of the session a tool is called in.
+    static USER_BROWSER: Option<std::sync::Arc<dyn CdpEndpoint>>;
+}
+
+/// Run `call` with `browser` as the session's user browser: the browser tools drive it, not
+/// the sandbox's own, where there is one.
+pub(crate) async fn browsing<F: Future>(
+    browser: Option<std::sync::Arc<dyn CdpEndpoint>>,
+    call: F,
+) -> F::Output {
+    USER_BROWSER.scope(browser, call).await
+}
+
+/// The abin's words before a command's: `--cdp` and the user's browser where the session's is
+/// theirs.
+async fn driven(sandbox: &Sandbox) -> Result<Vec<String>, String> {
+    let browser = USER_BROWSER.try_with(Clone::clone).ok().flatten();
+    let mut argv = vec![BROWSER_ABIN.to_owned()];
+    if let Some(browser) = browser {
+        argv.extend(["--cdp".to_owned(), browser.reach(sandbox).await?]);
+    }
+    Ok(argv)
+}
 
 /// The browser of `sandbox`, once the calls that asked for it before have let it go.
 async fn drive(sandbox: &Sandbox) -> tokio::sync::OwnedMutexGuard<()> {
@@ -405,9 +441,10 @@ async fn run(
 ) -> Result<String, String> {
     let commands = commands?;
     let _browser = drive(sandbox).await;
+    let abin = driven(sandbox).await?;
     let mut printed = String::new();
     for words in commands {
-        let argv = std::iter::once(BROWSER_ABIN.to_owned()).chain(words);
+        let argv = abin.iter().cloned().chain(words);
         let out = crate::console::exec(sandbox, argv, Some(TIMEOUT_MS)).await;
         let out = out.map_err(|e| e.to_string())?;
         if out.timed_out {
@@ -446,8 +483,12 @@ fn screenshot_tool_func() -> ToolFunc {
                 return error_message(id, e);
             }
             let _browser = drive(sandbox).await;
+            let mut argv = match driven(sandbox).await {
+                Ok(abin) => abin,
+                Err(e) => return error_message(id, e),
+            };
             let path = format!("/tmp/ailoy-screenshot-{}.png", uuid::Uuid::new_v4());
-            let mut argv = vec![BROWSER_ABIN.to_owned(), "screenshot".into(), path.clone()];
+            argv.extend(["screenshot".into(), path.clone()]);
             for flag in ["full", "annotate"] {
                 if args.pointer(&format!("/{flag}")).and_then(|v| v.as_bool()) == Some(true) {
                     argv.push(format!("--{flag}"));

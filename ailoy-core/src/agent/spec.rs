@@ -290,6 +290,28 @@ pub struct SandboxSpec {
     /// virtx's own programs it gets at `/abin`, by name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub abins: Vec<String>,
+
+    /// The browser its browser tools drive.
+    #[serde(default, skip_serializing_if = "SandboxBrowser::is_sandbox")]
+    pub browser: SandboxBrowser,
+}
+
+/// The browser a session's browser tools drive, the tools alike for either.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxBrowser {
+    /// The `browser` abin's own Chromium, in the sandbox.
+    #[default]
+    Sandbox,
+    /// The user's Chrome, connected by the Ailoy extension: until it is, a call is answered
+    /// that it is not connected.
+    User,
+}
+
+impl SandboxBrowser {
+    fn is_sandbox(&self) -> bool {
+        *self == SandboxBrowser::Sandbox
+    }
 }
 
 fn on() -> bool {
@@ -315,6 +337,7 @@ impl SandboxSpec {
             gpu_memory_mib: None,
             volumes: Vec::new(),
             abins: Vec::new(),
+            browser: SandboxBrowser::Sandbox,
         }
     }
 
@@ -384,6 +407,11 @@ impl SandboxSpec {
         self
     }
 
+    pub fn browser(mut self, browser: SandboxBrowser) -> Self {
+        self.browser = browser;
+        self
+    }
+
     /// What virtx's `POST /sandboxes/` takes to make it of `image`, the image built of its
     /// [`image`](Self::image) on virtx.
     pub fn create_args(&self, image: virtx_core::ImageName) -> virtx_core::SandboxCreateArgs {
@@ -397,6 +425,13 @@ impl SandboxSpec {
         args.gpu_memory_mib = self.gpu_memory_mib;
         args.volumes = self.volumes.clone();
         args.abins = self.abins.clone();
+        if self.browser == SandboxBrowser::User {
+            args.ports.push(virtx_core::PortSpec {
+                port: crate::browser::USER_BROWSER_PORT,
+                on: virtx_core::PortSide::Local,
+                label: Some("the user's browser".into()),
+            });
+        }
         args
     }
 }

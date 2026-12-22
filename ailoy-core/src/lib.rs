@@ -8,6 +8,7 @@
 //! runs, are the `client` feature; reaching a server in this process is `embed`.
 
 pub mod agent;
+pub mod browser;
 #[cfg(feature = "client")]
 mod client;
 pub mod datatype;

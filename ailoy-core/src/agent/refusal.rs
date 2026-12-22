@@ -22,6 +22,8 @@ pub enum Refusal {
     NoClientKey(String),
     /// The spec's sandbox mounts a volume named by its user, and the session has none.
     NoUser,
+    /// The session of this id drives its sandbox's browser, not its user's.
+    NoUserBrowser(String),
 }
 
 impl fmt::Display for Refusal {
@@ -43,6 +45,12 @@ impl fmt::Display for Refusal {
                 f,
                 "the spec's sandbox mounts a volume of its user, and the session has none"
             ),
+            Refusal::NoUserBrowser(id) => {
+                write!(
+                    f,
+                    "the session '{id}' drives its sandbox's browser, not its user's"
+                )
+            }
         }
     }
 }
