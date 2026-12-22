@@ -918,6 +918,17 @@ mod tests {
         })
     }
 
+    /// A reply the model refused after it had begun it with `text`.
+    fn refusal(text: &str) -> anyhow::Result<MessageOutput> {
+        Ok(MessageOutput {
+            message: Message::new(Role::Assistant).with_contents([Part::text(text)]),
+            finish_reason: FinishReason::Refusal {
+                reason: "content_filtered".into(),
+            },
+            usage: Some(TokenUsage::default()),
+        })
+    }
+
     fn refused() -> anyhow::Result<MessageOutput> {
         Err(RequestRefused {
             status: 400,
@@ -1384,6 +1395,87 @@ mod tests {
             roles(agent.history()),
             [Role::System, Role::User, Role::Assistant]
         );
+    }
+
+    /// A refused reply goes out and ends the turn with an error saying why, and what it was
+    /// refused for is in no request after it.
+    #[tokio::test]
+    async fn test_a_refused_reply_takes_its_query_back() {
+        let script = [refusal("I"), answer("up"), refusal(""), answer("again")];
+        let (model, spec) = scripted("test-agent-refusal", script);
+        let mut agent = AgentRuntime::try_new(spec).await.unwrap();
+
+        let outputs: Vec<_> = agent.run(user("bad")).collect().await;
+        assert_eq!(outputs.len(), 2);
+        assert_eq!(text_of(&outputs[0].as_ref().unwrap().message), "I");
+        let error = outputs[1].as_ref().unwrap_err().to_string();
+        assert!(error.contains("content_filtered"), "{error}");
+        assert_eq!(roles(agent.history()), [Role::System]);
+
+        let deltas: Vec<_> = agent.run_stream(user("good")).collect().await;
+        assert!(deltas.iter().all(Result::is_ok));
+        let tokens = agent.state.context_tokens;
+
+        agent.state.queue = vec![user("waited")];
+        let deltas: Vec<_> = agent.run_stream(user("bad")).collect().await;
+        let last = deltas[deltas.len() - 2].as_ref().unwrap();
+        assert!(matches!(
+            last.finish_reason,
+            Some(FinishReason::Refusal { .. })
+        ));
+        let error = deltas.last().unwrap().as_ref().unwrap_err().to_string();
+        assert!(error.contains("content_filtered"), "{error}");
+        assert_eq!(text_of(&agent.state.queue[0]), "waited");
+        assert_eq!(agent.state.context_tokens, tokens);
+
+        let deltas: Vec<_> = agent.run_stream(user("better")).collect().await;
+        assert!(deltas.iter().all(Result::is_ok));
+        let seen = model.seen.lock().unwrap();
+        let texts: Vec<_> = seen[3][1..].iter().map(text_of).collect();
+        assert_eq!(texts, ["good", "up", "waited", "better"]);
+    }
+
+    /// A reply refused in the middle of a turn takes back the step that led to it, the calls
+    /// and their results, and leaves those before it; a message that came meanwhile goes to the
+    /// queue.
+    #[tokio::test]
+    async fn test_a_reply_refused_after_tools_takes_their_step_back() {
+        use Role::{Assistant, System, Tool, User};
+        let steps = || [calls(&[("c1", "echo")]), calls(&[("c2", "echo")])];
+        let script = steps().into_iter().chain([refusal("")]);
+        let (_, spec) = scripted("test-agent-refusal-step", script);
+        let mut agent = AgentRuntime::try_new(spec).await.unwrap();
+        let outputs: Vec<_> = agent.run(user("hi")).collect().await;
+        assert!(outputs.last().unwrap().is_err());
+        assert_eq!(roles(agent.history()), [System, User, Assistant, Tool]);
+
+        let script = steps().into_iter().chain([refusal(""), answer("done")]);
+        let (_, spec) = scripted("test-agent-refusal-step-stream", script);
+        let mut agent = AgentRuntime::try_new(spec).await.unwrap();
+        let (steering, steered) = futures::channel::mpsc::unbounded();
+        agent.on_steer(steered);
+        let mut results = 0;
+        let mut turn = agent.run_stream(user("hi"));
+        let mut failed = false;
+        while let Some(delta) = turn.next().await {
+            failed = delta.is_err();
+            // As the second call's result is out, the last before the refusal.
+            let role = delta.ok().and_then(|delta| delta.delta.role);
+            results += usize::from(role == Some(Tool));
+            if results == 2 && role == Some(Tool) {
+                steering.unbounded_send(user("came")).unwrap();
+            }
+        }
+        drop(turn);
+        assert!(failed);
+        assert_eq!(roles(agent.history()), [System, User, Assistant, Tool]);
+        let queue: Vec<_> = agent.state.queue.iter().map(text_of).collect();
+        assert_eq!(queue, ["came"]);
+
+        let deltas: Vec<_> = agent.run_queue_stream().collect().await;
+        assert!(deltas.iter().all(Result::is_ok));
+        let texts: Vec<_> = agent.history()[4..].iter().map(text_of).collect();
+        assert_eq!(texts, ["came", "done"]);
     }
 
     #[tokio::test]

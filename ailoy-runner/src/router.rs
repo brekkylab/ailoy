@@ -917,6 +917,7 @@ pub(crate) mod tests {
     /// is asked; or, if it `relays`, posts to the messenger what follows the first `say:` of
     /// the message it is asked, its first `+` as `@`. A relaying one fails each time it is
     /// asked a message with `boom` in it, and the first time it is asked one with `flaky` in it.
+    /// Any refuses to reply while a message of the history has `forbidden` in it.
     struct Parrot {
         fails: bool,
         slow: bool,
@@ -972,8 +973,17 @@ pub(crate) mod tests {
             let stepped = stepped.is_some_and(|before| before.role == Role::Tool);
             let heard = asked.filter(|_| self.steps && stepped);
             let heard = heard.map(|asked| format!("heard: {asked}"));
+            let mut parts = messages.iter().flat_map(|message| &message.contents);
+            let refuses = parts.any(|part| part.as_text().is_some_and(|t| t.contains("forbidden")));
             let output = match (fails, self.calls, relayed) {
                 (true, ..) => Err(anyhow::anyhow!("no words today")),
+                _ if refuses => Ok(MessageDeltaOutput::from(MessageOutput {
+                    message: Message::new(Role::Assistant),
+                    finish_reason: FinishReason::Refusal {
+                        reason: "content_filtered".to_owned(),
+                    },
+                    usage: None,
+                })),
                 (_, true, _) => call("nap", crate::to_value!({})),
                 _ if self.steps && asked.is_some() && !stepped => {
                     call("wait", crate::to_value!({}))
@@ -1439,6 +1449,42 @@ pub(crate) mod tests {
         // With no turn running it begins one, as before.
         let third = said(&run("three").await.unwrap());
         assert_eq!(third.len(), 3);
+    }
+
+    /// A message a turn took as it ran, which the model then refused to reply to, waits in the
+    /// queue again and is out of the history, with the step it came in.
+    #[tokio::test]
+    async fn test_a_message_refused_as_a_turn_runs_waits_in_the_queue_again() {
+        let spec = AgentSpec::new("parrot/steps").tools(["wait"]);
+        let client = Arc::new(Client::embed(admin_router(one(parrots(spec, None)))));
+        let args = SessionCreateArgs::new();
+        let id = client.create_session("p", &args).await.unwrap().id;
+        let run = |text: &'static str| {
+            let (client, id) = (client.clone(), id.clone());
+            tokio::spawn(async move {
+                let query = Message::new(Role::User).with_contents([Part::text(text)]);
+                let deltas: Vec<_> = client.run_stream("p", &id, &query).collect().await;
+                deltas.into_iter().find_map(Result::err).unwrap()
+            })
+        };
+        let first = run("one");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let second = run("forbidden");
+        for error in [first.await.unwrap(), second.await.unwrap()] {
+            assert_eq!(error.code(), Some("turn_failed"));
+            assert!(error.to_string().contains("content_filtered"), "{error}");
+        }
+
+        let state = client.get_session("p", &id).await.unwrap();
+        let texts = |messages: &[Message]| -> Vec<String> {
+            let text = |message: &Message| Some(message.contents.first()?.as_text()?.to_owned());
+            messages.iter().filter_map(text).collect()
+        };
+        assert_eq!(
+            (state.history.len(), texts(&state.history)),
+            (1, vec!["one".to_owned()])
+        );
+        assert_eq!(texts(&state.queue), ["forbidden"]);
     }
 
     /// A webhook on the loopback, answering `503` to its first `failing` requests: its URL, and
@@ -2156,6 +2202,44 @@ pub(crate) mod tests {
         assert_eq!(said[4], ("a".to_owned(), "back".to_owned()));
         let idle = idle_swarm(&client, &swarm.id).await;
         assert_eq!(idle.members[0].error, None);
+    }
+
+    /// A member whose model refuses to reply to a message gives up on it as on any failure,
+    /// saying why, and replies to the next: its history holds nothing of the one refused.
+    #[tokio::test]
+    async fn test_a_member_refused_a_reply_answers_the_next_message() {
+        let (client, swarm) = parrot_swarm("parrot/relay").await;
+        let post = |text: &str| {
+            let args = MessengerPostArgs {
+                text: text.to_owned(),
+                tags: Vec::new(),
+            };
+            let (client, id) = (&client, &swarm.id);
+            async move { client.post_swarm_message(id, &args).await.unwrap() }
+        };
+        post("@a forbidden").await;
+        let said = swarm_messages(&client, &swarm.id, 3).await;
+        let (from, text) = &said[2];
+        assert_eq!(from, "a");
+        assert!(
+            text.starts_with("[runner] a stopped: ") && text.contains("content_filtered"),
+            "{text}"
+        );
+        let idle = idle_swarm(&client, &swarm.id).await;
+        assert_eq!(idle.state, SwarmState::Idle);
+        let a = idle.members[0].clone();
+        assert!(a.error.is_some_and(|why| why.contains("content_filtered")));
+
+        post("@a say:back").await;
+        let said = swarm_messages(&client, &swarm.id, 5).await;
+        assert_eq!(said[4], ("a".to_owned(), "back".to_owned()));
+        let idle = idle_swarm(&client, &swarm.id).await;
+        assert_eq!(idle.members[0].error, None);
+        let kept = said_in(&client, &a.session).await;
+        assert!(
+            !kept.iter().any(|text| text.contains("forbidden")),
+            "{kept:?}"
+        );
     }
 
     /// One subscribed to a swarm is told of the turns of each member, with whose each is.
