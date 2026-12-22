@@ -101,7 +101,7 @@ In Rust, joining streamed pieces fails on two different roles, a message with no
 | --- | --- | --- |
 | `AgentBuilder.build()` | The org has no backend; an API key isn't set; a skill's `SKILL.md` is missing or invalid; conflicting browser options. | [Model providers troubleshooting](/docs/guides/model-providers/#troubleshooting), [Skills troubleshooting](/docs/guides/skills/#troubleshooting) |
 | The first turn | The CLI isn't installed or logged in; the model server isn't reachable. | [Model providers troubleshooting](/docs/guides/model-providers/#troubleshooting) |
-| During a turn | The model fails before replying; the reply is cut off at the output limit; the API rejects an image twice. | [Handle errors](/docs/guides/running/#handle-errors) |
+| During a turn | The model fails before replying; the reply is cut off at the output limit; the model refuses to reply; the API rejects an image twice. | [Handle errors](/docs/guides/running/#handle-errors) |
 | Reading `history` or calling `start_browser` during a turn | Python and Node.js only allow these between turns. | [Agent](/docs/sdk/agent/#history) |
 | Using an agent after `close()` | The agent has been closed. | [Agent](/docs/sdk/agent/#close) |
 | `register_mcp_stdio` | The command isn't installed, or the server exited at startup. | [MCP troubleshooting](/docs/guides/using-mcp/#troubleshooting) |

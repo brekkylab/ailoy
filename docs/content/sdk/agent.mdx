@@ -65,7 +65,7 @@ while let Some(output) = stream.next().await {
 
 **Returns** an async iterator of [`MessageOutput`](/docs/sdk/types/#messageoutput).
 
-**Raises** while iterating, if the model fails before its first message (your query is removed from the history so you can retry), or if the model's reply is cut off at its output limit (the cut reply is returned first). A failing tool doesn't end the turn. See [Handle errors](/docs/guides/running/#handle-errors).
+**Raises** while iterating, if the model fails before its first message (your query is removed from the history so you can retry), or if the model's reply is cut off at its output limit or refused (the reply is returned first). A failing tool doesn't end the turn. See [Handle errors](/docs/guides/running/#handle-errors).
 
 One agent runs one turn at a time. A second `run` or `run_stream` on the same agent waits until the first turn ends. To run turns in parallel, build one agent for each. In Rust, the compiler enforces this, since `run` and `run_stream` borrow the agent mutably.
 

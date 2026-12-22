@@ -127,6 +127,7 @@ A turn ends with an error, instead of a message, in these cases. The agent stays
 | The agent's model can't be built as the turn begins, for example because a key is not set | Refuses the turn before anything is added to the history. |
 | The model fails before its first message, for example because its API is down or a key is wrong | Removes your query from the history, so you can run the same query again. |
 | The model hits its output limit | Returns the cut-off reply and keeps it in the history, then raises an error. Your next query can ask for the rest. |
+| The model refuses to reply, or its API filters the reply | Returns the reply with the `refusal` finish reason, then raises an error with the reason. The history keeps neither the reply nor what it was refused for: your query, or, after a tool call, that call and its result. |
 | The model's API rejects an image in a tool result | Replaces the image with a note and sends the request again, once per batch of tool results. A second rejection ends the turn. |
 
 A failing tool doesn't end the turn. An unknown tool, a missing sandbox, an exception in your function or a failed command becomes that call's result, and the model can try something else.

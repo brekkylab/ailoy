@@ -1068,7 +1068,7 @@ impl Project {
             let mut queued = session.state.queue.len();
             tokio::spawn(async move {
                 while let Some(keep) = kept.next().await {
-                    let state = match keep {
+                    let mut state = match keep {
                         Keep::State(state) => state,
                         Keep::Steered(taken) => {
                             let left = store.dequeue_messages(&agent, &id, taken).await;
@@ -1083,6 +1083,12 @@ impl Project {
                         true => std::mem::take(&mut queued),
                         false => 0,
                     };
+                    // With those out of the store's queue, what the turn gives back came as it
+                    // ran, and has left that queue too.
+                    let given_back = match queued {
+                        0 => std::mem::take(&mut state.queue),
+                        _ => Vec::new(),
+                    };
                     session.state = state;
                     match store.update_session(&agent, &session).await {
                         Ok(true) => {}
@@ -1094,6 +1100,11 @@ impl Project {
                         && let Err(e) = store.dequeue_messages(&agent, &id, taken).await
                     {
                         log::warn!("keeping the queue of the session '{id}': {e:#}");
+                    }
+                    for message in &given_back {
+                        if let Err(e) = store.enqueue_message(&agent, &id, message).await {
+                            log::warn!("keeping the queue of the session '{id}': {e:#}");
+                        }
                     }
                 }
             })

@@ -54,6 +54,18 @@ pub(crate) const MAX_TOOL_RESULT_CHARS: usize = 30_000;
 /// stays in the history, so the next query can ask for the rest.
 const CUT_OFF: &str = "the model's reply was cut off at its output limit";
 
+/// The error a turn ends with when the model stopped before its reply was whole: at its output
+/// limit, or as it, or its API's filter, refused to go on.
+fn stopped_short(reason: &FinishReason) -> Option<anyhow::Error> {
+    match reason {
+        FinishReason::Length {} => Some(anyhow::anyhow!(CUT_OFF)),
+        FinishReason::Refusal { reason } => {
+            Some(anyhow::anyhow!("the model refused to reply ({reason})"))
+        }
+        FinishReason::Stop {} | FinishReason::ToolCall {} => None,
+    }
+}
+
 /// An agent that drives an [`InferLangModel`] through multi-turn, tool-augmented
 /// conversations.
 ///
@@ -275,21 +287,28 @@ impl AgentRuntime {
     fn commit(&mut self, output: &MessageOutput) {
         if let Some(usage) = &output.usage {
             self.state.context_tokens = Some(usage.input_tokens);
-            for (kind, tokens) in [
-                ("input", usage.input_tokens),
-                ("output", usage.output_tokens),
-            ] {
-                tracing::event!(
-                    target: METRICS_TARGET,
-                    tracing::Level::INFO,
-                    histogram.gen_ai.client.token.usage = tokens,
-                    gen_ai.token.type = kind,
-                    gen_ai.operation.name = "chat",
-                    gen_ai.request.model = %self.spec.model,
-                );
-            }
         }
         self.push(output.message.clone());
+    }
+
+    /// Report the tokens `output` took, as [`METRICS_TARGET`] says.
+    fn meter(&self, output: &MessageOutput) {
+        let Some(usage) = &output.usage else {
+            return;
+        };
+        for (kind, tokens) in [
+            ("input", usage.input_tokens),
+            ("output", usage.output_tokens),
+        ] {
+            tracing::event!(
+                target: METRICS_TARGET,
+                tracing::Level::INFO,
+                histogram.gen_ai.client.token.usage = tokens,
+                gen_ai.token.type = kind,
+                gen_ai.operation.name = "chat",
+                gen_ai.request.model = %self.spec.model,
+            );
+        }
     }
 
     /// Run one turn, yielding each model message and tool result as it completes.
@@ -298,7 +317,9 @@ impl AgentRuntime {
     /// model fails before its first message of the turn, they are taken back out of the
     /// history, the queue's to the queue, so the agent can be run again. What the model's API refuses in a tool
     /// result goes back to the model as an error saying so, once per batch. A reply the
-    /// model's output limit cut short is yielded and then ends the turn with an error.
+    /// model's output limit cut short is yielded and then ends the turn with an error. So does
+    /// one the model refused, and the history keeps neither it nor what came since the last
+    /// request the model replied to.
     pub fn run(
         &mut self,
         query: impl Into<Message>,
@@ -350,14 +371,19 @@ impl AgentRuntime {
                 }
                 drop(chat);
                 refused = None;
-                self.commit(&output);
-                committed = true;
+                self.meter(&output);
+                if matches!(output.finish_reason, FinishReason::Refusal { .. }) {
+                    self.take_back_refused(begun, committed);
+                } else {
+                    self.commit(&output);
+                    committed = true;
+                }
 
                 let calls = tool_calls(&output);
-                let cut_off = matches!(output.finish_reason, FinishReason::Length {});
+                let short = stopped_short(&output.finish_reason);
                 yield output;
-                if cut_off {
-                    Err(anyhow::anyhow!(CUT_OFF))?;
+                if let Some(e) = short {
+                    Err(e)?;
                 }
                 if calls.is_empty() {
                     break;
@@ -462,10 +488,15 @@ impl AgentRuntime {
                 last.finish_reason = Some(output.finish_reason.clone());
                 yield last;
                 refused = None;
-                self.commit(&output);
-                committed = true;
-                if matches!(output.finish_reason, FinishReason::Length {}) {
-                    Err(anyhow::anyhow!(CUT_OFF))?;
+                self.meter(&output);
+                if matches!(output.finish_reason, FinishReason::Refusal { .. }) {
+                    self.take_back_refused(begun, committed);
+                } else {
+                    self.commit(&output);
+                    committed = true;
+                }
+                if let Some(e) = stopped_short(&output.finish_reason) {
+                    Err(e)?;
                 }
 
                 // Already streamed as deltas.
@@ -518,6 +549,24 @@ impl AgentRuntime {
         let mut added = history.split_off(history.len() - begun.added);
         added.truncate(begun.queued);
         self.state.queue.splice(0..0, added);
+    }
+
+    /// Take what the model refused to reply to back out of the history, for the requests after
+    /// it not to be refused for the same: all that came since the last request the model replied
+    /// to. That is what the turn began with, or, once it has `committed` a message of the
+    /// model's, the last of those, its calls' results and the messages that came meanwhile,
+    /// which go to the queue.
+    fn take_back_refused(&mut self, begun: Begun, committed: bool) {
+        if !committed {
+            return self.take_back(begun);
+        }
+        let history = &mut self.state.history;
+        if let Some(at) = history.iter().rposition(|m| m.role == Role::Assistant) {
+            let step = history.split_off(at).into_iter();
+            self.state
+                .queue
+                .extend(step.filter(|m| m.role == Role::User));
+        }
     }
 
     /// Run `calls` concurrently, yielding each result as a [`Role::Tool`] message as it
