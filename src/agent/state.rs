@@ -1,6 +1,11 @@
 use std::sync::Arc;
 
-use crate::{browser::BrowserSession, console::Sandbox, message::Message};
+use crate::{
+    browser::BrowserSession,
+    console::Sandbox,
+    message::Message,
+    tool::{ToolPostHook, ToolPreHook},
+};
 
 /// What an [`Agent`](super::Agent) carries from one turn to the next.
 #[derive(Default)]
@@ -19,6 +24,12 @@ pub struct AgentState {
 
     /// The browser this agent drives; `None` means no browser tools.
     pub(crate) browser: Option<Arc<BrowserSession>>,
+
+    /// Asked, in order, whether each tool call runs; the first to deny stops it.
+    pub(crate) tool_pre_hooks: Vec<Arc<dyn ToolPreHook>>,
+
+    /// Each tool result passes through these, in order, before it reaches the history.
+    pub(crate) tool_post_hooks: Vec<Arc<dyn ToolPostHook>>,
 }
 
 impl AgentState {
@@ -34,6 +45,18 @@ impl AgentState {
     /// Run sandbox tools in `sandbox`.
     pub fn with_sandbox(mut self, sandbox: Sandbox) -> Self {
         self.sandbox = Some(sandbox);
+        self
+    }
+
+    /// Ask `hook` whether each tool call runs, after the hooks already added.
+    pub fn with_tool_pre_hook(mut self, hook: Arc<dyn ToolPreHook>) -> Self {
+        self.tool_pre_hooks.push(hook);
+        self
+    }
+
+    /// Pass each tool result through `hook`, after the hooks already added.
+    pub fn with_tool_post_hook(mut self, hook: Arc<dyn ToolPostHook>) -> Self {
+        self.tool_post_hooks.push(hook);
         self
     }
 
