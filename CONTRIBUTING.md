@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for your interest in improving **Ailoy**. One Rust crate carries the behaviour; the Python and Node packages are bindings over it, so a change usually touches the crate and then each binding. [`AGENTS.md`](AGENTS.md) says where each kind of change goes.
+Thanks for your interest in improving **Ailoy**. One Rust crate carries the behaviour; the Python and Node packages are bindings over it, so a change usually touches the crate and then each binding. [`ARCHITECTURE.md`](ARCHITECTURE.md) says which package each kind of code belongs in.
 
 ## Development setup
 
