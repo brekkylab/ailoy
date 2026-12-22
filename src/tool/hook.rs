@@ -7,7 +7,7 @@
 
 use futures::future::BoxFuture;
 
-use super::ToolEnv;
+use super::{ToolEnv, func::tool_error};
 use crate::{datatype::Value, message::Message};
 
 /// One tool call, as a [`ToolPreHook`] or [`ToolPostHook`] is asked of it.
@@ -30,6 +30,16 @@ impl ToolCall {
             args,
         }
     }
+
+    /// The result of this call when a [`ToolPostHook`] failed on the one it was handed: an error
+    /// saying so, with nothing of that result or of why the hook failed, which may quote it.
+    pub fn post_hook_failed(&self) -> Message {
+        let reason = format!(
+            "tool '{}' ran, but a hook failed on its result, which is withheld",
+            self.name
+        );
+        tool_error(self.id.clone(), reason)
+    }
 }
 
 /// Whether a call runs.
@@ -51,7 +61,8 @@ pub trait ToolPreHook: Send + Sync {
 
 /// A host's say over what an agent's tool result says. Its hooks run in order, each on what the
 /// last returned, for every call no [`ToolPreHook`] refused, one that failed included. May wait.
-/// A hook that panics leaves the result as it was.
+/// A hook that panics puts [`ToolCall::post_hook_failed`] in the result's place, so one that was to
+/// hide something never lets it through; the hooks after it are given that error.
 ///
 /// The first hook is given the tool's result whole: long text is cut and large images are scaled
 /// down after the last one.
