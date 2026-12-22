@@ -1230,7 +1230,7 @@ mod tests {
         use futures::StreamExt as _;
         let (_, func) = tools.iter().find(|(d, _)| d.name == name).unwrap();
         let args: Value = serde_json::from_value(args).unwrap();
-        let mut stream = func.call_pure(args, "1").expect("browser tools are pure");
+        let mut stream = func.call_pure(args, "1");
         let mut last = None;
         while let Some(output) = stream.next().await {
             last = Some(output.message);
@@ -1744,7 +1744,7 @@ mod tests {
         };
         async fn run(func: ToolFunc, args: Value, sandbox: &Sandbox) -> String {
             use futures::StreamExt as _;
-            let mut stream = func.call(args, "1", sandbox);
+            let mut stream = func.call(args, "1", crate::tool::ToolEnv::new(Some(sandbox), None));
             let mut last = None;
             while let Some(output) = stream.next().await {
                 last = Some(output.message);
