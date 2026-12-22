@@ -262,6 +262,153 @@ Tools are registered by name for the whole process, including the built-in ones.
 - `set_tool_provider(name, func)` (`setToolProvider`) replaces only the function. Use it when a saved spec already has the tool's description.
 - `remove_tool_provider(name)` (`removeToolProvider`) removes the tool.
 
+## Hooks
+
+A hook lets your program watch each tool call the agent makes, refuse it, or rewrite its result — without changing the tool. You add hooks on the `AgentBuilder`, and they run for every tool, the built-in ones included.
+
+- A **pre-hook** is asked before a call runs, with the call (`id`, `name`, `args`) and the run's [context](#the-run-context). Return `ToolVerdict.deny(reason)` to refuse the call — the model gets the reason as the result and can try something else — or `ToolVerdict.allow()` (or nothing) to let it run. Pre-hooks run in the order you add them, and the first to refuse stops the call.
+- A **post-hook** is asked after a call that ran, with the call, its result, and the context. Return a message to put in the result's place, or nothing to keep it. Post-hooks run in order, each one rewriting what the last returned. A call a pre-hook refused is not passed to them.
+
+A hook may be async (Python), return a promise (Node.js), or return a `BoxFuture` (Rust). A pre-hook that throws refuses the call with its error; a post-hook that throws keeps the result. In Rust you implement the `ToolPreHook` or `ToolPostHook` trait and add it as an `Arc<dyn …>`, and a pre-hook returns a `ToolVerdict` directly.
+
+### Gate tool calls
+
+This pre-hook lets a call run only when the run's context lists its tool, so the same agent can be opened up or locked down per turn:
+
+<Tabs syncKey="lang">
+
+<TabItem label="Python" icon="seti:python">
+
+```python
+from ailoy import ToolVerdict
+
+
+def gate(call, context):
+    if call["name"] not in (context or {}).get("allow", []):
+        return ToolVerdict.deny(f"{call['name']} is off limits on this run")
+
+
+agent = await AgentBuilder("anthropic/claude-haiku-5-5").tool(desc).tool_pre_hook(gate).build()
+
+async for output in agent.run("When does order A-1001 arrive?", context={"allow": ["order_status"]}):
+    ...
+```
+
+</TabItem>
+<TabItem label="Node.js" icon="seti:javascript">
+
+```js
+const gate = (call, context) =>
+  (context?.allow ?? []).includes(call.name)
+    ? ToolVerdict.allow()
+    : ToolVerdict.deny(`${call.name} is off limits on this run`)
+
+const agent = await new AgentBuilder('anthropic/claude-haiku-5-5').tool(desc).toolPreHook(gate).build()
+
+for await (const output of agent.run('When does order A-1001 arrive?', { context: { allow: ['order_status'] } })) {
+  // ...
+}
+```
+
+</TabItem>
+<TabItem label="Rust" icon="seti:rust">
+
+```rust
+use std::sync::Arc;
+
+use ailoy::tool::{ToolCall, ToolEnv, ToolPreHook, ToolVerdict};
+use futures::future::{BoxFuture, FutureExt as _};
+
+struct Gate;
+
+impl ToolPreHook for Gate {
+    fn before(&self, call: &ToolCall, env: ToolEnv<'_>) -> BoxFuture<'static, ToolVerdict> {
+        let allowed = env
+            .context::<Vec<String>>()
+            .is_some_and(|allow| allow.contains(&call.name));
+        let name = call.name.clone();
+        async move {
+            match allowed {
+                true => ToolVerdict::Allow,
+                false => ToolVerdict::Deny(format!("{name} is off limits on this run")),
+            }
+        }
+        .boxed()
+    }
+}
+
+let mut agent = AgentBuilder::new("anthropic/claude-haiku-5-5")
+    .tool(desc)
+    .tool_pre_hook(Arc::new(Gate))
+    .build()
+    .await?;
+
+let allow: Arc<dyn std::any::Any + Send + Sync> = Arc::new(vec!["order_status".to_string()]);
+let mut stream = agent.run_with_ctx("When does order A-1001 arrive?", allow);
+```
+
+</TabItem>
+</Tabs>
+
+### The run context
+
+`run` and `run_stream` take a context you pass per turn, handed to every hook. Use it to decide by what a run is for — who asked, what's in scope, a budget — instead of building a new agent each time. Python hands the object back to the hook as it is; Node.js crosses it as JSON (a structured copy), as a message already crosses, so a hook that needs a live handle closes over it instead; Rust wraps it in `Arc<dyn Any>` with `run_with_ctx`, and a hook reads it with `env.context::<T>()`. A run with no context hands the hook `None` / `null`.
+
+### Rewrite a result
+
+A post-hook returns a message to replace a tool's result before the model sees it — to trim it, redact it, or add a note:
+
+<Tabs syncKey="lang">
+
+<TabItem label="Python" icon="seti:python">
+
+```python
+def redact(call, result, context):
+    for part in result.get("contents", []):
+        if part.get("type") == "value" and "secret" in str(part.get("value", "")):
+            part["value"] = "[redacted]"
+    return result
+
+
+agent = await AgentBuilder("anthropic/claude-haiku-5-5").tool(desc).tool_post_hook(redact).build()
+```
+
+</TabItem>
+<TabItem label="Node.js" icon="seti:javascript">
+
+```js
+const redact = (call, result, context) => {
+  for (const part of result.contents ?? []) {
+    if (part.type === 'value' && String(part.value).includes('secret')) part.value = '[redacted]'
+  }
+  return result
+}
+
+const agent = await new AgentBuilder('anthropic/claude-haiku-5-5').tool(desc).toolPostHook(redact).build()
+```
+
+</TabItem>
+<TabItem label="Rust" icon="seti:rust">
+
+```rust
+use ailoy::{message::Message, tool::{ToolCall, ToolEnv, ToolPostHook}};
+use futures::future::{BoxFuture, FutureExt as _};
+
+struct Redact;
+
+impl ToolPostHook for Redact {
+    fn after(&self, _call: &ToolCall, result: Message, _env: ToolEnv<'_>) -> BoxFuture<'static, Message> {
+        // Inspect or rebuild `result`, then hand back the message the model should see.
+        async move { result }.boxed()
+    }
+}
+
+// .tool_post_hook(Arc::new(Redact))
+```
+
+</TabItem>
+</Tabs>
+
 ## How long tool results are handled
 
 The agent keeps at most 30,000 characters of each part of a tool result, for built-in tools and your own:

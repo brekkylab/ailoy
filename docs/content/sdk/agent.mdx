@@ -13,6 +13,7 @@ When a call fails, Python raises `ailoy.AiloyError`, Node.js throws an `Error` w
 | --- | --- |
 | [`run`](#run) | Runs one turn and returns each complete message. |
 | [`run_stream`](#run_stream) | Runs one turn and returns the reply in pieces. |
+| [`run_with_ctx`](#run_with_ctx) | Rust: runs a turn with a context for its hooks. |
 | [`history`](#history) | The conversation so far. |
 | [`start_browser`](#start_browser) | Connects the browser now. |
 | [`close`](#close) | Releases the model, browser and sandbox connection. |
@@ -27,7 +28,7 @@ Runs one turn and returns each message as it completes: the model's tool calls, 
 <TabItem label="Python" icon="seti:python">
 
 ```python
-agent.run(query: str | Message) -> AgentRun[MessageOutput]
+agent.run(query: str | Message, *, context: Any = None) -> AgentRun[MessageOutput]
 
 async for output in agent.run("What is 2 + 2?"):
     print(output["message"])
@@ -37,7 +38,7 @@ async for output in agent.run("What is 2 + 2?"):
 <TabItem label="Node.js" icon="seti:javascript">
 
 ```js
-agent.run(query: string | Message): AsyncIterableIterator<MessageOutput>
+agent.run(query: string | Message, options?: { context?: unknown }): AsyncIterableIterator<MessageOutput>
 
 for await (const output of agent.run('What is 2 + 2?')) {
   console.log(output.message)
@@ -62,6 +63,7 @@ while let Some(output) = stream.next().await {
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `query` | string or [`Message`](/docs/sdk/types/#message) | A string becomes a user message with one text part. Rust accepts `&str`, `String`, or `Message`. |
+| `context` | any (Python, Node.js) | Handed to every [hook](/docs/guides/tools/#hooks) this turn, so a hook can decide by it. Optional; with none, a hook gets `None`/`null`. Rust supplies it with [`run_with_ctx`](#run_with_ctx). |
 
 **Returns** an async iterator of [`MessageOutput`](/docs/sdk/types/#messageoutput).
 
@@ -77,14 +79,14 @@ Runs one turn like `run`, but returns the model's output in pieces as it's writt
 <TabItem label="Python" icon="seti:python">
 
 ```python
-agent.run_stream(query: str | Message) -> AgentRun[MessageDeltaOutput]
+agent.run_stream(query: str | Message, *, context: Any = None) -> AgentRun[MessageDeltaOutput]
 ```
 
 </TabItem>
 <TabItem label="Node.js" icon="seti:javascript">
 
 ```js
-agent.runStream(query: string | Message): AsyncIterableIterator<MessageDeltaOutput>
+agent.runStream(query: string | Message, options?: { context?: unknown }): AsyncIterableIterator<MessageDeltaOutput>
 ```
 
 </TabItem>
@@ -100,6 +102,8 @@ fn run_stream(&mut self, query: impl Into<Message>) -> BoxStream<'_, anyhow::Res
 **Returns** an async iterator of [`MessageDeltaOutput`](/docs/sdk/types/#messagedeltaoutput). A non-null `finish_reason` marks the end of a message. See [Stream the reply](/docs/guides/running/#stream-the-reply).
 
 **Raises** while iterating, under the same conditions as `run`.
+
+Takes a `context` like [`run`](#run).
 
 
 **Example**
@@ -138,6 +142,21 @@ while let Some(output) = stream.next().await {
 
 </TabItem>
 </Tabs>
+
+## run_with_ctx
+
+Rust only. Runs a turn like `run`, with a context — any `Send + Sync` value — handed to every [hook](/docs/guides/tools/#hooks), which reads it with `env.context::<T>()`. `run_stream_with_ctx` is the streaming form. In Python and Node.js, pass `context` to [`run`](#run)/[`run_stream`](#run_stream) instead.
+
+```rust
+fn run_with_ctx(
+    &mut self,
+    query: impl Into<Message>,
+    context: Arc<dyn Any + Send + Sync>,
+) -> BoxStream<'_, anyhow::Result<MessageOutput>>
+
+let budget: Arc<dyn Any + Send + Sync> = Arc::new(5u32);
+let mut stream = agent.run_with_ctx("Spend wisely.", budget);
+```
 
 ## history
 
