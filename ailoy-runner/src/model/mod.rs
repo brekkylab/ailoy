@@ -1,3 +1,5 @@
+//! Model traits, backends, and the provider registry.
+
 pub(crate) mod r#impl;
 mod infer_decision_model;
 mod infer_lang_model;

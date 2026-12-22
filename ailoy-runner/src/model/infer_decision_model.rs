@@ -7,6 +7,7 @@ use crate::datatype::Value;
 /// A typed question put to an [`InferDecisionModel`] about a state, in the shape Jev and Laya take.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum DecisionQuestion {
     /// Pick one of the labels, with a probability for each.
     Choice {
@@ -47,6 +48,7 @@ pub struct DecisionAction {
 /// The model's answer to one [`DecisionQuestion`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum DecisionAnswer {
     Choice {
         /// The label picked.

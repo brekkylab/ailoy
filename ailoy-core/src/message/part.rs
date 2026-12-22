@@ -172,3 +172,151 @@ impl fmt::Display for Part {
         write!(f, "Part {}", s)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::datatype::{Bytes, Value};
+
+    #[test]
+    fn text_constructor_accessors_and_mutators() {
+        let mut part = Part::text("hi");
+        assert!(part.is_text());
+        assert!(!part.is_function());
+        assert!(!part.is_value());
+        assert!(!part.is_image());
+        assert_eq!(part.as_text(), Some("hi"));
+        assert!(part.as_function().is_none());
+        assert!(part.as_value().is_none());
+        *part.as_text_mut().unwrap() = "bye".into();
+        assert_eq!(part.as_text(), Some("bye"));
+    }
+
+    #[test]
+    fn function_constructor_accessors_and_mutators() {
+        let arguments = Value::object([("city", Value::string("Seoul"))]);
+        let mut part = Part::function("call_1", "get_weather", arguments.clone());
+        assert!(part.is_function());
+        assert!(!part.is_text());
+        let (id, name, args) = part.as_function().unwrap();
+        assert_eq!(id, "call_1");
+        assert_eq!(name, "get_weather");
+        assert_eq!(args, &arguments);
+        assert!(part.as_text().is_none());
+        let (id, name, arguments) = part.as_function_mut().unwrap();
+        *id = "call_2".into();
+        *name = "get_time".into();
+        *arguments = Value::object_empty();
+        let (id, name, args) = part.as_function().unwrap();
+        assert_eq!(id, "call_2");
+        assert_eq!(name, "get_time");
+        assert_eq!(args, &Value::object_empty());
+    }
+
+    #[test]
+    fn value_constructor_accessors_and_mutators() {
+        let value = Value::unsigned(42);
+        let mut part = Part::value(value.clone());
+        assert!(part.is_value());
+        assert_eq!(part.as_value(), Some(&value));
+        *part.as_value_mut().unwrap() = Value::string("changed");
+        assert_eq!(part.as_value(), Some(&Value::string("changed")));
+    }
+
+    #[test]
+    fn each_kind_answers_only_its_own_is_check() {
+        let cases: [(&str, Part, bool, bool, bool, bool); 4] = [
+            ("text", Part::text("hi"), true, false, false, false),
+            (
+                "function",
+                Part::function("call_1", "get_weather", Value::object_empty()),
+                false,
+                true,
+                false,
+                false,
+            ),
+            (
+                "value",
+                Part::value(Value::null()),
+                false,
+                false,
+                true,
+                false,
+            ),
+            (
+                "image_url",
+                Part::image_url("https://example.com".into()).unwrap(),
+                false,
+                false,
+                false,
+                true,
+            ),
+        ];
+        for (label, part, text, function, value, image) in cases {
+            assert_eq!(part.is_text(), text, "{label}: is_text");
+            assert_eq!(part.is_function(), function, "{label}: is_function");
+            assert_eq!(part.is_value(), value, "{label}: is_value");
+            assert_eq!(part.is_image(), image, "{label}: is_image");
+        }
+    }
+
+    #[test]
+    fn image_url_normalizes_and_rejects_invalid() {
+        let part = Part::image_url("https://example.com".into()).unwrap();
+        assert!(part.is_image());
+        let Part::Image {
+            image: PartImage::Url { url },
+        } = part
+        else {
+            panic!("expected URL image part");
+        };
+        assert_eq!(url, "https://example.com/");
+        assert!(Part::image_url("not a url".into()).is_err());
+    }
+
+    #[test]
+    fn image_embedded_keeps_mime_type_and_bytes() {
+        let bytes = Bytes::from(vec![0x89, 0x50, 0x4e, 0x47]);
+        let part = Part::image_embedded("image/png", bytes.clone()).unwrap();
+        assert!(part.is_image());
+        let Part::Image {
+            image: PartImage::Embedded { mime_type, data },
+        } = part
+        else {
+            panic!("expected embedded image part");
+        };
+        assert_eq!(mime_type, "image/png");
+        assert_eq!(data, bytes);
+    }
+
+    #[test]
+    fn serde_round_trip_for_each_kind() {
+        let text = Part::text("hi");
+        assert_eq!(
+            serde_json::to_string(&text).unwrap(),
+            r#"{"type":"text","text":"hi"}"#
+        );
+
+        let samples = [
+            Part::text("hi"),
+            Part::function(
+                "call_1",
+                "get_weather",
+                Value::object([("city", Value::string("Seoul"))]),
+            ),
+            Part::value(Value::bool(true)),
+            Part::image_embedded("image/png", Bytes::from(vec![1, 2, 3])).unwrap(),
+        ];
+        for part in samples {
+            let json = serde_json::to_string(&part).unwrap();
+            let back: Part = serde_json::from_str(&json).unwrap();
+            assert_eq!(part, back);
+        }
+    }
+
+    #[test]
+    fn display_formats_json() {
+        let part = Part::text("hi");
+        assert_eq!(part.to_string(), r#"Part {"type":"text","text":"hi"}"#);
+    }
+}

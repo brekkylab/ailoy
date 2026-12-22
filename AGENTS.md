@@ -7,7 +7,7 @@
 
 ## Tests and lint
 
-Run these before pushing. The code has no pull-request CI, so your local run is the gate.
+Run these before pushing. A pull request runs them too, on Linux and without provider keys (`ci`); `docs/` has its own build (`docs`).
 
 ```bash
 cargo fmt --all --check

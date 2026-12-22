@@ -1,21 +1,23 @@
 ---
-title: "Giving an agent a sandbox"
+title: "Give an agent a sandbox"
 description: "Have Ailoy make an agent its virtx sandbox: what it is made of, what it brings, what lives where, and where virtx's docs take over."
 ---
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
 
-The computer an agent works on is a sandbox: a Linux microVM on a [virtx](https://virtx.sh/docs/) server. Your code gives Ailoy a client of that server, made with virtx's own package, and Ailoy makes each agent's sandbox there as the agent is made, and removes it as the agent closes:
+The computer an agent works on is a sandbox: a Linux microVM on a [virtx](https://virtx.sh/docs/) server. Your code gives Ailoy a client of that server, made with virtx's own package, and Ailoy makes each agent's sandbox there as the agent is made, and removes it as the agent closes. The Ailoy install already includes the virtx package, except in Rust, where you add the crate beside `ailoy`:
 
-- **Python:** the `virtx` package (`import virtx`), which `pip install ailoy-py` installs too
-- **Node.js:** `@brekkylab/virtx`, which `npm install @brekkylab/ailoy` installs too
-- **Rust:** the `virtx` crate, added beside `ailoy` (`ailoy::console::Sandbox` is `virtx::Sandbox`)
+| Language | virtx package |
+| --- | --- |
+| Python | `virtx` (`from virtx import Client`) |
+| Node.js | `@brekkylab/virtx` |
+| Rust | The `virtx` crate. `ailoy::console::Sandbox` is the same type as `virtx::Sandbox`. |
 
-This page covers what an agent needs from a sandbox. [virtx's docs](https://virtx.sh/docs/) cover the sandbox itself: servers, images, volumes and GPUs.
+This page covers what an agent needs from a sandbox. For everything else about sandboxes (servers, images, volumes, GPUs), see [virtx's docs](https://virtx.sh/docs/).
 
 ## Making an agent's sandbox
 
-`set_virtx(client)` (`setVirtx` in Node.js; the default provider's `virtx` in Rust) gives Ailoy the virtx client it makes sandboxes with. A spec with a `sandbox` then works in a sandbox made as it says, and gets a shell and file tools that run there; [Tools](/docs/guides/tools/#a-shell-and-files) lists them. The spec carries the image's recipe, so it makes the same sandbox on any server. Here the agent's sandbox is made of an image with matplotlib, and the agent's chart is read out of the sandbox before the agent closes:
+`set_virtx(client)` (`setVirtx` in Node.js) gives Ailoy the virtx client it makes sandboxes with. A spec with a `sandbox` then works in a sandbox made as it says, and gets a shell and file tools that run there; [Tools](/docs/guides/tools/#shell-and-file-tools) lists them. The spec carries the image's recipe, so it makes the same sandbox on any server. Here the agent's sandbox is made of an image with matplotlib, and the agent's chart is read out of the sandbox before the agent closes:
 
 <Tabs syncKey="lang">
 
@@ -59,7 +61,6 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-
 </TabItem>
 <TabItem label="Node.js" icon="seti:javascript">
 
@@ -97,14 +98,13 @@ async function main() {
 main()
 ```
 
-
 </TabItem>
 <TabItem label="Rust" icon="seti:rust">
 
 ```rust
 use ailoy::{
     Agent,
-    agent::{AgentSpec, SandboxSpec, default_provider},
+    agent::{AgentSpec, SandboxSpec, set_virtx},
     message::{Message, Part, Role},
 };
 use futures::StreamExt as _;
@@ -113,7 +113,7 @@ use virtx::{Client, Files as _, Recipe};
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let client = Client::spawn_virtx([] as [&str; 0]).await?;
-    default_provider().write().unwrap().virtx = Some(client.clone());
+    set_virtx(client.clone());
 
     // Built the first time a sandbox needs it, and kept on the server for the next.
     let recipe = Recipe::new("python:3.12-slim-trixie").step("pip install --no-cache-dir matplotlib");
@@ -135,7 +135,6 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 ```
-
 
 </TabItem>
 </Tabs>
@@ -161,89 +160,93 @@ A volume the spec names is made, empty, when virtx does not have it yet. `{user}
 
 The user is given as the session starts (`user` in a session's args on a server). An agent made with `from_spec` has no user, so a spec with `{user}` in a volume's name fails there.
 
-## What lives where
+## Decide where files go
 
-A sandbox's files come from three places, and they last differently:
+Files in a sandbox come from three places, and each lasts a different amount of time:
 
-| Where | What it holds for the agent | How long it lasts | virtx docs |
+| Location | What to put there | How long it lasts | virtx docs |
 | --- | --- | --- | --- |
-| The image | The programs and packages its commands find | Until you remove the image; every sandbox booted from it starts with it | [Images](https://virtx.sh/docs/guides/images/) |
-| A volume | Inputs, skills, results you want back | Until you remove the volume; several sandboxes can mount it, and your code reads and writes it while they do | [Mounting volumes](https://virtx.sh/docs/guides/mounting-volumes/) |
-| The sandbox's own files | What the agent writes anywhere else, such as packages it installs | Until the agent closes, which removes the sandbox | [Removing a sandbox](https://virtx.sh/docs/guides/setting-sandboxes/#remove-a-sandbox) |
+| The image | Programs and packages | Until you remove the image. Every sandbox created from it starts with these files. | [Working with images](https://virtx.sh/docs/tutorials/images/) |
+| A volume | Inputs, skills, and results you want back | Until you remove the volume. Several sandboxes can mount it, and your code can read and write it while they run. | [Mounting volumes](https://virtx.sh/docs/tutorials/mounting-volumes/) |
+| The sandbox's own disk | Everything else the agent writes, such as packages it installs | Until the agent closes, which removes the sandbox | [Removing a sandbox](https://virtx.sh/docs/tutorials/setting-sandboxes/#remove-a-sandbox) |
 
-So:
+As a rule:
 
-- A package every run needs goes in the image, not in a step the agent repeats.
-- The files you hand the agent or want back go on a volume.
+- Install packages that every run needs in the **image**, so the agent doesn't install them each time.
+- Put files you give the agent, and files you want back, on a **volume**.
 
-The examples in `examples/` all work this way: they build their image once, put their skill and inputs on named volumes, and copy the results back at the end.
+The examples in [ailoy-examples](https://github.com/brekkylab/ailoy-examples) all follow this pattern: they build the image once, put the skill and inputs on named volumes, and copy results out at the end.
 
-### Building an image from its recipe
+### Build an image from its recipe
 
 The spec's `image` is a recipe, built the first time a sandbox needs it, and kept on the server under a tag named by what it declares, `ailoy-recipe:<hash>`: a later sandbox of the same recipe boots it without building again, and a changed recipe is built anew. A recipe with no steps, such as `{"v": 1, "base": "python:3.12-slim-trixie", "steps": []}`, is its base image as a registry has it. The first agent of a recipe waits for its build.
 
-### Building an image from a shell
+### Build an image from the command line
 
-The `virtx` command builds the same images from a Dockerfile, with `docker`'s spelling. The virtx packages install it: `pip install ailoy-py` puts it in the environment's `bin/`, and `@brekkylab/virtx` in `node_modules/.bin`. Without either, run it with `uvx virtx` or `npx @brekkylab/virtx`.
+The `virtx` command builds images from a Dockerfile, with the same syntax as `docker`. It comes with the virtx package: `pip install ailoy-py` puts it in your environment's `bin/` folder, and `@brekkylab/virtx` puts it in `node_modules/.bin`. You can also run it with `uvx virtx` or `npx @brekkylab/virtx`.
 
 ```sh
 virtx build -t plot:latest .    # from ./Dockerfile
 virtx images                    # the images on the server
 ```
 
-A sandbox then boots from `plot:latest`. virtx's [Images](https://virtx.sh/docs/guides/images/) covers the rest of the command.
+Then create sandboxes from `plot:latest`. See virtx's [Working with images](https://virtx.sh/docs/tutorials/images/) for the full command.
 
-## Inputs and results
+## Pass files in and get results out
 
-- Before a turn, write what the agent should read onto a volume mounted in its sandbox, read-only if it should not change it.
-- After the turn, read what it wrote, from the volume or from the sandbox, before the agent closes.
-- Say where in the instruction, so the agent knows where to look and where to write.
+1. Before the turn, write the agent's input files to a volume mounted in its sandbox. Mount it read-only if the agent shouldn't change them.
+2. In the instruction, tell the agent where to read inputs and where to save results.
+3. After the turn, read the results from the volume or from the sandbox, before the agent closes, as the example above does with `read_file`.
 
-virtx's [Reading and writing files](https://virtx.sh/docs/guides/reading-writing-files/) covers doing this from your code.
+See virtx's [Reading and writing files](https://virtx.sh/docs/tutorials/reading-writing-files/) for the calls.
 
-## Picking up later
+## Continue the work later
 
-An agent's work is in two places: its history, and its sandbox's files. To carry on where a run stopped:
+An agent's progress lives in two places: its history and its sandbox's files. To continue where a run stopped:
 
-- Make an agent with the same history (`from_spec`'s `history`).
-- Its sandbox is a new one, so put what a later run starts from on a volume the spec mounts.
+1. Save the agent's history (`agent.history()`).
+2. Make a new agent with the same history (`from_spec`'s `history`).
+
+Its sandbox is a new one, so put what a later run starts from on a volume the spec mounts.
 
 ## Sandbox options
 
 `sandbox` takes its `image` and these options, with the same snake_case keys in Python and Node.js. Rust sets them on `SandboxSpec`. Past `image` and `processes`, they are virtx's sandbox args, but a `name`. What each means for an agent:
 
-| Option | For the agent | virtx docs |
+| Option | Use it for | virtx docs |
 | --- | --- | --- |
-| `image` | What its commands find installed: a recipe as virtx writes one, `{"v": 1, "base": "...", "steps": [{"run": "..."}]}`. Rust takes virtx's `Recipe`. | [Images](https://virtx.sh/docs/guides/images/) |
+| `image` | What its commands find installed: a recipe as virtx writes one, `{"v": 1, "base": "...", "steps": [{"run": "..."}]}`. Rust takes virtx's `Recipe`. | [Working with images](https://virtx.sh/docs/tutorials/images/) |
 | `processes` (`.process(cmd)` in Rust) | Commands started in the background as the sandbox is made, such as a server it works against, each an argv. The agent starts without waiting for them. | |
-| `volumes` | Where it reads your files and leaves its results. | [Mounting volumes](https://virtx.sh/docs/guides/mounting-volumes/) |
-| `network` | Whether its commands reach the internet. On unless turned off. `web_search` and `web_fetch` run in your program, not the sandbox, so they work either way. | [Networks and ports](https://virtx.sh/docs/guides/networks-ports/) |
-| `ports` | A server it starts in the sandbox, reached from outside. | [Networks and ports](https://virtx.sh/docs/guides/networks-ports/) |
-| `vcpus`, `memory_mib`, `disk_gib` | Room for heavy commands, and for what it installs or writes outside its volumes. | [Setting up sandboxes](https://virtx.sh/docs/guides/setting-sandboxes/) |
-| `gpu`, `gpu_memory_mib` | A GPU through Vulkan, for work such as deep learning. | [Using GPUs](https://virtx.sh/docs/guides/using-gpus/) |
-| `abins` (`.abin(name)` in Rust) | virtx's own programs at `/abin`, such as `index`, `docread` and `display`. Each one with a `SKILL.md` becomes one of the agent's [skills](/docs/guides/skills/). | [Setting up sandboxes](https://virtx.sh/docs/guides/setting-sandboxes/) |
+| `volumes` | Folders where the agent reads your files and saves its results. | [Mounting volumes](https://virtx.sh/docs/tutorials/mounting-volumes/) |
+| `network` | Whether commands in the sandbox can reach the internet. On by default. `web_search` and `web_fetch` run in your program, so they work either way. | [Networks and ports](https://virtx.sh/docs/tutorials/networks-ports/) |
+| `ports` | Reaching a server the agent starts in the sandbox. | [Networks and ports](https://virtx.sh/docs/tutorials/networks-ports/) |
+| `vcpus`, `memory_mib`, `disk_gib` | CPU, memory and disk for heavy commands and for files outside volumes. | [Setting up sandboxes](https://virtx.sh/docs/tutorials/setting-sandboxes/) |
+| `gpu`, `gpu_memory_mib` | A GPU through Vulkan, for work such as deep learning. | [Using GPUs](https://virtx.sh/docs/tutorials/using-gpus/) |
+| `abins` (`.abin(name)` in Rust) | virtx's built-in programs at `/abin`, such as `index`, `docread` and `display`. Each one that has a `SKILL.md` becomes one of the agent's [skills](/docs/guides/skills/#skills-from-built-in-programs). | [Using built-in programs](https://virtx.sh/docs/tutorials/built-in-programs/) |
 
-virtx's [Hello world](https://virtx.sh/docs/hello-world/) covers which server to run, on your machine or elsewhere.
+virtx's [Quick start](https://virtx.sh/docs/hello-world/) covers which server to run, on your machine or elsewhere.
 
 ## Troubleshooting
 
-virtx's errors carry a `source` (`server`, `job`, `transport` or `client`) and, from the server, an HTTP `status`. Tell them apart by those, not by the message ([Errors](https://virtx.sh/docs/reference/api/#errors)). A sandbox virtx refuses to make fails `from_spec` with the same status, and a message that starts with `virtx:`.
+virtx errors have a `source` (`server`, `job`, `transport` or `client`) and, when they come from the server, an HTTP `status`. Use those to tell errors apart, not the message text ([Errors](https://virtx.sh/docs/sdk/errors/)). A sandbox virtx refuses to make fails `from_spec` with the same status, and a message that starts with `virtx:`.
 
-| What you see | Why, and what to do |
+| Error | Cause and fix |
 | --- | --- |
-| `` `<command>` exited with <code> `` from `from_spec` | A step of the spec's recipe failed. The job's log, printed above it by step (`STEP 1/2: …`), shows the command's output. |
+| `` `<command>` exited with <code> `` from `from_spec` | A step of the spec's recipe failed. The build log above the error shows each step's output (`STEP 1/2: …`). |
 | `<image>: not found, or private and pulled without credentials` | The recipe's base is misnamed, or the image is private. |
 | `this server has no virtx to make or reach a sandbox on` (status `422`) | Give Ailoy a virtx client with `set_virtx` before making an agent with a sandbox. |
 | `the spec's sandbox mounts a volume of its user, and the session has none` (status `422`) | Start the session with a `user`, or take `{user}` out of the volume's name. |
-| `status` `400`, such as `abins: this server has no program called …` | An option is out of range or unknown. The message names it. |
-| `status` `409` | The name is taken, the volume is in use, or the sandbox's VM has exited. |
-| `this server was built without a GPU` (status `422`) | This server can't give a GPU. Use a release build of virtx's server. |
-| Vulkan in a GPU sandbox finds no device | The host has no Vulkan driver. Install the GPU maker's driver on Linux or Windows; on macOS, virtx brings its own. |
-| A command in the sandbox can't resolve or reach a host | The sandbox was made with `network` off, which leaves it no network device. Turn it on, or fetch the data in your program and write it in. `web_search` and `web_fetch` work either way. |
-| The agent's file isn't in `/artifacts` | The agent wrote it somewhere else. Name the folder in the instruction, as the examples do, and check the agent's last message for the path it used. |
-| The first sandbox fails to boot, with `boot_failed` | See [Installation](/docs/guides/installation/#troubleshooting). |
+| Status `400`, such as `abins: this server has no program called …` | An option is unknown or out of range. The message names it. |
+| Status `409` | The name is taken, the volume is in use, or the sandbox's VM has exited. |
+| `this server was built without a GPU` (status `422`) | This server can't provide a GPU. Use a release build of the virtx server. |
+| Vulkan finds no device in a GPU sandbox | The host has no Vulkan driver. On Linux or Windows, install your GPU maker's driver. On macOS, virtx includes its own. |
+| A command in the sandbox can't reach a host | The sandbox was created with `network` off. Turn it on, or fetch the data in your program and write it into the sandbox. |
+| The agent's file isn't in `/artifacts` | The agent saved it somewhere else. Name the folder in the instruction, as the examples do, and check the agent's last message for the path. |
+| `boot_failed` when the first sandbox starts | See [Installation troubleshooting](/docs/guides/installation/#troubleshooting). |
 
-## Next
+## Next steps
 
-- [Running an agent](/docs/guides/running/): run a turn whole or streamed, and many turns.
+- [Run an agent](/docs/guides/running/): read results, stream replies and continue conversations.
 - [Tools](/docs/guides/tools/): what the agent can do in its sandbox.
+- [AI agent sandbox](https://ailoy.co/blog/ai-agent-sandbox/): how a microVM compares with containers and gVisor, on the Ailoy blog.
+- [GPU in the sandbox](https://ailoy.co/features/gpu/): what runs on the GPU and what doesn't.

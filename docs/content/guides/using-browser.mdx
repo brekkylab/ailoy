@@ -1,5 +1,5 @@
 ---
-title: "Using a browser"
+title: "Use a browser"
 description: "Let an agent drive the Chromium in its sandbox."
 ---
 
@@ -89,7 +89,7 @@ main()
 ```rust
 use ailoy::{
     Agent,
-    agent::{AgentSpec, SandboxSpec, default_provider},
+    agent::{AgentSpec, SandboxSpec, set_virtx},
     message::{Message, Part, Role},
 };
 use futures::StreamExt as _;
@@ -98,7 +98,7 @@ use virtx::{Client, Recipe};
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let client = Client::spawn_virtx([] as [&str; 0]).await?;
-    default_provider().write().unwrap().virtx = Some(client.clone());
+    set_virtx(client.clone());
 
     let sandbox = SandboxSpec::new(Recipe::new("python:3.12-slim-trixie"))
         .network(true)
@@ -141,4 +141,9 @@ What the commands are is in the abin's `SKILL.md`, which Ailoy lists in the syst
 
 Every command uses the same browser, with its tabs, cookies and refs, for as long as the sandbox's machine is up. A machine nothing runs in is parked after a few minutes, and the browser goes with it: the next command answers as a new browser would. The abin's own `state save` and `--state` keep a sign-in past that.
 
-Screenshots count toward the images the history keeps, as in [Images past the cap](/docs/guides/truncation/#images-past-the-cap).
+Screenshots count toward the images the history keeps, as in [How the image cap works](/docs/guides/truncation/#how-the-image-cap-works).
+
+## Next steps
+
+- [Skills](/docs/guides/skills/): give the agent instructions for a kind of task.
+- [Computer use](https://ailoy.co/features/computer-use/): what an agent can do with a shell and a browser, at a glance.

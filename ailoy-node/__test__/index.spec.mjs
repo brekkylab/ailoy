@@ -13,7 +13,7 @@ const {
   registerTool,
   getLangModelProvider,
   removeLangModelProvider,
-  removeToolProvider,
+  removeTool,
   setLangModelProvider,
 } = ailoy
 const { Client } = virtx
@@ -193,7 +193,7 @@ test('a tool that throws answers with the error, and the turn goes on', async (t
   for await (const output of agent.run({ role: 'user', contents: [{ type: 'text', text: '2 + 3?' }] })) {
     outputs.push(output)
   }
-  assert.equal(outputs[1].message.contents[0].value, 'error: no adding today')
+  assert.deepEqual(outputs[1].message.contents, [{ type: 'text', text: 'error: no adding today' }])
   assert.equal(outputs.length, 3)
 })
 
@@ -342,8 +342,10 @@ class StreamingEcho extends Echo {
 const textOf = (outputs) => outputs.map((o) => o.message.contents[0].text)
 
 test('a provider reads back as it was set', () => {
-  assert.equal(getLangModelProvider('anthropic'), 'cli')
-  assert.equal(getLangModelProvider('anthropic/claude-sonnet-5-5'), 'cli')
+  // Decided by the CLI's login and the key, then kept.
+  const preset = getLangModelProvider('anthropic')
+  assert.ok(['cli', 'api'].includes(preset))
+  assert.equal(getLangModelProvider('anthropic/claude-sonnet-5-5'), preset)
   setLangModelProvider('read-back', 'bedrock')
   assert.equal(getLangModelProvider('read-back/some-model'), 'bedrock')
   setLangModelProvider('read-back', (org, name) => new Echo(name))
@@ -402,14 +404,14 @@ test('a custom provider may hand back a built-in model', async (t) => {
   assert.equal((await model.infer(messages, [ADD])).finish_reason.type, 'tool_call')
 })
 
-test('a removed tool provider no longer builds', async (t) => {
+test('a removed tool no longer builds', async (t) => {
   setLangModelProvider('tooled', (org, name) => new Echo(name))
   t.after(() => removeLangModelProvider('tooled'))
   const name = registerTool({ name: 'fleeting', parameters: { type: 'object' } }, () => null)
 
   await Agent.fromSpec({ model: 'tooled/x', tools: [name] })
-  assert.equal(removeToolProvider(name), true)
-  assert.equal(removeToolProvider(name), false)
+  assert.equal(removeTool(name), true)
+  assert.equal(removeTool(name), false)
   await assert.rejects(Agent.fromSpec({ model: 'tooled/x', tools: [name] }), { message: /fleeting/ })
 })
 

@@ -2,21 +2,41 @@
 //! changing them takes: what everything a server keeps belongs to, named by each request in
 //! [`PROJECT_HEADER`](crate::agent::PROJECT_HEADER), and reached by whom it gives a [`Role`].
 
+use std::cmp::Ordering;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// What a member of a project may do there: an `Owner` all a `Member` may, and more, so it
-/// orders above it.
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
-)]
+/// orders above it. A role this version does not know orders below both and beside any other
+/// such role, so it lets its member do nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Role {
     /// Reaches everything the project keeps: its agents, their sessions, its MCP servers and
     /// its model keys; and reads its members.
     Member,
     /// Also gives and takes members' roles, and removes the project.
     Owner,
+    /// One this version does not know, as a server answered it. A server refuses giving a
+    /// member one.
+    #[serde(untagged)]
+    Other(String),
+}
+
+impl PartialOrd for Role {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        if self == other {
+            Some(Ordering::Equal)
+        } else if matches!((self, other), (Self::Other(_), Self::Other(_))) {
+            None
+        } else if matches!(self, Self::Other(_)) || *other == Self::Owner {
+            Some(Ordering::Less)
+        } else {
+            Some(Ordering::Greater)
+        }
+    }
 }
 
 /// A project, as the server answers it, with the role of whoever asked: none for the server's
@@ -99,6 +119,18 @@ mod tests {
     fn test_a_role_is_spelled_in_lower_case_and_an_owner_outranks_a_member() {
         assert_eq!(serde_json::to_value(Role::Owner).unwrap(), "owner");
         assert!(Role::Owner > Role::Member);
+    }
+
+    #[test]
+    fn test_a_role_this_version_does_not_know_is_kept_and_ranks_below_a_member() {
+        let role: Role = serde_json::from_value(serde_json::json!("viewer")).unwrap();
+        assert_eq!(role, Role::Other("viewer".into()));
+        assert_eq!(serde_json::to_value(&role).unwrap(), "viewer");
+        assert!(role < Role::Member && role < Role::Owner);
+        assert!(Role::Member > role && Role::Owner > role);
+        let writer = Role::Other("writer".into());
+        assert_eq!(role.partial_cmp(&writer), None);
+        assert_eq!(writer.partial_cmp(&role), None);
     }
 
     #[test]

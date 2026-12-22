@@ -1,4 +1,13 @@
-//! Agents that drive a language model through tool-augmented turns, in a virtx console.
+//! Ailoy is an open-source, model-agnostic agent SDK with the sandbox built in. Name a model
+//! (Claude, GPT, Gemini, DeepSeek, Kimi, GLM, Qwen, EXAONE, or one on your own server), give the
+//! agent tools, and Ailoy runs the agent loop. Give it a
+//! [virtx](https://docs.rs/virtx/latest/virtx/) sandbox and its shell and file tools run in a Linux
+//! microVM of its own, which on your own machine can use the host GPU through Vulkan. The same SDK
+//! is on PyPI as `ailoy-py` and on npm as `@brekkylab/ailoy`.
+//!
+//! Start with [`Agent::from_spec`]. See the
+//! [Rust quickstart in the README](https://github.com/brekkylab/ailoy#quickstart),
+//! [how an agent works](https://ailoy.co/docs/concepts/) and the [guides](https://ailoy.co/docs/).
 //!
 //! An [`Agent`] is reached over HTTP, from a server in this process that serves the
 //! [`default_provider`](agent::default_provider): its model and tools are made there, its
@@ -104,10 +113,11 @@ mod tests {
     use ailoy_core::{
         agent::SandboxSpec,
         message::{FinishReason, Part, Role},
-        model::{InferLangModel, LangModelOptions},
+        model::LangModelOptions,
         tool::ToolDesc,
     };
     use futures::{future::BoxFuture, stream::BoxStream};
+    use model::InferLangModel;
 
     use super::*;
 
@@ -141,7 +151,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_an_agent_runs_on_this_process_s_provider_and_keeps_its_history() {
-        agent::default_provider().write().unwrap().models.set(
+        model::set_lang_model_provider(
             "facade-parrot",
             |_: &str, _: Option<&str>| -> anyhow::Result<Arc<dyn InferLangModel>> {
                 Ok(Arc::new(Parrot))
@@ -181,16 +191,13 @@ mod tests {
     async fn test_an_agent_s_sandbox_is_made_for_it_and_goes_with_it() {
         const IMAGE: &str = "python:3.12-slim";
         let virtx = virtx::Client::spawn_virtx([] as [&str; 0]).await.unwrap();
-        {
-            let mut provider = agent::default_provider().write().unwrap();
-            provider.virtx = Some(virtx.clone());
-            provider.models.set(
-                "sandboxed-parrot",
-                |_: &str, _: Option<&str>| -> anyhow::Result<Arc<dyn InferLangModel>> {
-                    Ok(Arc::new(Parrot))
-                },
-            );
-        }
+        agent::set_virtx(virtx.clone());
+        model::set_lang_model_provider(
+            "sandboxed-parrot",
+            |_: &str, _: Option<&str>| -> anyhow::Result<Arc<dyn InferLangModel>> {
+                Ok(Arc::new(Parrot))
+            },
+        );
 
         let mut made = SandboxSpec::new(virtx::Recipe::new(IMAGE));
         made.memory_mib = Some(1024);

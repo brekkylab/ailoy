@@ -26,7 +26,9 @@ cargo test -p ailoy -p ailoy-core -p ailoy-runner -p ailoy-server
 (cd ailoy-node && npm test)     # after `npm run build:debug`
 ```
 
-There is no pull-request CI, so what you run locally is the gate. `git config core.hooksPath .githooks` installs the hooks in `.githooks/`: the format check on every commit, and clippy plus the library's tests on every push. `SKIP_HOOKS=1 git push` skips the hook for that one command. A run without provider keys covers less than the suite: say which keys were set when you report one.
+A pull request runs the same checks on Linux, without provider keys, so run them locally first. `git config core.hooksPath .githooks` installs the hooks in `.githooks/`: the format check on every commit, and clippy plus the library's tests on every push. `SKIP_HOOKS=1 git push` skips the hook for that one command. A run without provider keys covers less than the suite: say which keys were set when you report one.
+
+Browser tests (`src/browser/mod.rs`) are marked `#[ignore]` and need Chrome; `cargo test --lib browser::tests -- --ignored` runs them (a bare `cargo test -- --ignored` runs the network tests too). The ones that call `TestChrome::start` launch headless Chrome from `AILOY_TEST_CHROME`, which defaults to `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome` on every platform, and panic on spawn with `NotFound` when nothing is at that path: set it to your Chrome or Chromium binary on Linux and Windows. `an_isolated_browser_starts_and_stops_with_the_agent` does not read `AILOY_TEST_CHROME`; it looks for an installed Chrome, Chromium, Edge or Brave the way `Browser::isolated` does, which on Linux means by command name on the `PATH` (`google-chrome`, `chromium` and the like).
 
 ## Pull requests
 

@@ -1,19 +1,21 @@
 ---
 title: "Skills"
-description: "Give an agent folders of instructions for one kind of task, in the Agent Skills format."
+description: "Give an agent step-by-step instructions for a kind of task, as a folder in its sandbox."
 ---
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
 
 :::note[Needs a sandbox]
-The agent reads its skills through its sandbox, so an agent with skills needs one: a `sandbox` in its spec ([Giving an agent a sandbox](/docs/guides/sandbox/)).
+The agent reads its skills through its sandbox, so an agent with skills needs one: a `sandbox` in its spec ([Give an agent a sandbox](/docs/guides/sandbox/)).
 :::
 
-A skill is a folder of instructions for one kind of task, with the files those instructions use, in the [Agent Skills](https://agentskills.io/specification) format. The agent is told which skills it has and what each is for, and to read a skill's instructions when a task matches it.
+A skill is a folder with instructions for one kind of task, plus any files those instructions use. Skills follow the [Agent Skills](https://agentskills.io/specification) format. The agent is told which skills it has and what each is for, and reads a skill's full instructions when a task matches it.
 
-## What a skill folder holds
+## Write a skill
 
-A `SKILL.md`, and anything it refers to: scripts, references, data. `SKILL.md` opens with YAML frontmatter giving the skill's `name` and a `description` of what it does and when to use it, and the instructions follow. This is the start of the one in `examples/laya/shared`, whose instructions tell the agent to run `run_laya.py` from the same folder:
+A skill folder contains a `SKILL.md` file and anything it refers to, such as scripts, reference documents or data. `SKILL.md` starts with YAML frontmatter that gives the skill's `name` and a `description` of what it does and when to use it. The instructions follow.
+
+This is the start of the skill in [`laya/shared`](https://github.com/brekkylab/ailoy-examples/tree/main/laya/shared) in ailoy-examples. Its instructions tell the agent to run `run_laya.py` from the same folder:
 
 ````markdown
 ---
@@ -38,11 +40,13 @@ python3 run_laya.py bf16 '{"state": "...", "questions": {...}}'
 ```
 ````
 
-Ailoy reads `name` and `description` and nothing else from the frontmatter, each as one line: keep each on a single line, without YAML's `>` or `|`.
+:::caution[Keep `name` and `description` on one line each]
+Ailoy reads only `name` and `description` from the frontmatter, and each must fit on a single line. Don't use YAML's multi-line `>` or `|` syntax: Ailoy won't raise an error, but the description will be just `>` or `|`.
+:::
 
-## Giving the agent a skill
+## Give the agent a skill
 
-The spec's `skills` lists each skill's folder (`skill(dir)` in Rust, once for each skill), by its path in the agent's sandbox, not on your machine. Put the folder in the sandbox Ailoy makes for the agent, with whatever its instructions expect to find there: Laya's instructions read its model from `/models`, which `examples/laya` puts on a volume of its own. A volume, as below, keeps the skill on the virtx server between runs, and the `sandbox` given to `from_spec` mounts it. Baking it into the image works too ([Mounting volumes](https://virtx.sh/docs/guides/mounting-volumes/), [Images](https://virtx.sh/docs/guides/images/)).
+The spec's `skills` lists each skill's folder (`skill(dir)` in Rust, once for each skill), by its path in the agent's sandbox, not on your machine. Put the folder in the sandbox Ailoy makes for the agent, with whatever its instructions expect to find there: Laya's instructions read its model from `/models`, which the [laya example](https://github.com/brekkylab/ailoy-examples/tree/main/laya) puts on a volume of its own. A volume, as below, keeps the skill on the virtx server between runs, and the `sandbox` given to `from_spec` mounts it. Baking it into the image works too ([Mounting volumes](https://virtx.sh/docs/tutorials/mounting-volumes/), [Working with images](https://virtx.sh/docs/tutorials/images/)).
 
 <Tabs syncKey="lang">
 
@@ -98,7 +102,7 @@ for entry in std::fs::read_dir("skills/laya")? {
         .await?;
 }
 
-default_provider().write().unwrap().virtx = Some(client.clone());
+ailoy::agent::set_virtx(client.clone());
 let sandbox =
     SandboxSpec::new(Recipe::new("python:3.12-slim-trixie")).readonly_volume(skill.name(), "/skills/laya");
 let spec = AgentSpec::new("anthropic/claude-haiku-5-5")
@@ -110,9 +114,13 @@ let agent = Agent::from_spec(spec, Vec::new()).await?;
 </TabItem>
 </Tabs>
 
-When the agent writes the system message itself, its first turn reads the frontmatter of each `SKILL.md` through the sandbox before the model is called, and fails if the `SKILL.md` of a folder in `skills` is missing or has no `name` or `description`. The system message gets a list of the skills after the instruction: each one's name, description and location, and a line telling the model to read a skill's `SKILL.md` in full before using it. The rest of `SKILL.md` stays out of the system message; the agent reads it with its own tools. So an agent with skills needs a `sandbox`, which brings a tool that reads files, such as `read`.
+## What the model sees
 
-For `anthropic` models the list is an XML block:
+When the agent writes the system message itself, its first turn reads the frontmatter of each `SKILL.md` through the sandbox before the model is called, and fails if the `SKILL.md` of a folder in `skills` is missing or has no `name` or `description`. So an agent with skills needs a `sandbox`, which brings a tool that reads files, such as `read`.
+
+The system message lists the skills after your instruction: each skill's name, description and location, plus a line telling the model to read a skill's `SKILL.md` in full before using it. The rest of `SKILL.md` isn't in the system message. The agent reads it with its file tools when it needs it.
+
+For `anthropic` models, the list is an XML block:
 
 ```text
 # Skills
@@ -128,7 +136,7 @@ The following skills provide specialized instructions for specific tasks. When a
 </available_skills>
 ```
 
-For any other org, the same preamble is followed by a Markdown list, one line per skill:
+For other orgs, the same text is followed by a Markdown list, one line per skill:
 
 ```text
 - `laya` at /skills/laya/SKILL.md. Answer typed questions about a text with Laya, a machine learning model for decisions. Use it to classify, score or answer yes or no about a message, an email or a ticket, with calibrated probabilities.
@@ -136,9 +144,17 @@ For any other org, the same preamble is followed by a Markdown list, one line pe
 
 Skills are added only to the system message the agent writes itself. A `history` given to `from_spec` that brings a system message keeps it: the skills are not read or added.
 
-## Skills from the sandbox's abins
+## Skills from built-in programs
 
-A sandbox can be made with some of virtx's own programs, its abins, at `/abin`: `index` indexes document files and searches them, `docread` reads a Word, PDF or text file a window at a time, and `display` runs GUI programs on a screen watched over VNC. Each comes with a `SKILL.md` at `/abin/skills/{name}/`, and the agent lists it among its skills without it being in `skills`. The abins go in the spec's `sandbox`:
+virtx can add built-in programs, called abins, to a sandbox at `/abin`:
+
+| Program | What it does |
+| --- | --- |
+| `index` | Indexes document files and searches them. |
+| `docread` | Reads a Word, PDF or text file one section at a time. |
+| `display` | Runs GUI programs on a screen you can watch over VNC. |
+
+Each comes with a `SKILL.md` at `/abin/skills/<name>/`. The agent lists these skills automatically, without them being in `skills`. The abins go in the spec's `sandbox`:
 
 <Tabs syncKey="lang">
 
@@ -168,14 +184,19 @@ let sandbox = SandboxSpec::new(Recipe::new("python:3.12-slim-trixie")).abin("ind
 </TabItem>
 </Tabs>
 
-An abin with no `SKILL.md` is left out of the list rather than failing the turn. [Setting up sandboxes](https://virtx.sh/docs/guides/setting-sandboxes/) covers the `abins` option.
+An abin with no `SKILL.md` is left out of the list rather than failing the turn. [Using built-in programs](https://virtx.sh/docs/tutorials/built-in-programs/) covers the `abins` option.
 
 ## Troubleshooting
 
-| What you see | Why, and what to do |
+| Error | Cause and fix |
 | --- | --- |
 | `reading the skill <dir>/SKILL.md` when the first turn starts | The `SKILL.md` of a folder in `skills` isn't in the sandbox. `dir` is a path in the sandbox, not on your machine: check that the volume holding it is mounted there. |
 | ``the frontmatter has no `name` ``, or ``no `description` `` | Add the field to the frontmatter, on one line. |
 | ``a SKILL.md opens with a `---` line`` | The file must start with the frontmatter, between two `---` lines. |
 | `an agent with skills needs a sandbox to read them from` | Give the spec a `sandbox` (`sandbox(args)` in Rust). |
-| A skill's description in the system message is just `>` or `\|` | YAML's multi-line values aren't read, and no error is raised: put the description on one line. |
+| A skill's description in the system message is just `>` or `\|` | Multi-line YAML values aren't supported. Put the description on one line. |
+
+## Next steps
+
+- [SDK reference](/docs/sdk/): every class, method and type.
+- [ailoy-examples](https://github.com/brekkylab/ailoy-examples): complete agents that use skills. The [CAD designer](https://ailoy.co/use-cases/cad/) is one, with a recorded run.

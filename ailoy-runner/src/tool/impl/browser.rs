@@ -171,7 +171,7 @@ mod tests {
     use futures::StreamExt;
 
     use super::*;
-    use crate::{console::Sandbox, test_sandbox, to_value};
+    use crate::{test_sandbox, to_value};
 
     /// A 1x1 PNG.
     const PNG: &[u8] = &[
@@ -185,7 +185,7 @@ mod tests {
     /// A sandbox whose `browser` prints its arguments, one per line, and for `screenshot`
     /// writes [`PNG`] where it is told and says so: the tools are checked against what they
     /// run, not against Chromium.
-    async fn sandbox_with_fake_browser() -> Sandbox {
+    async fn sandbox_with_fake_browser() -> crate::TestSandbox {
         let sandbox = test_sandbox().await;
         crate::console::write(&sandbox, "/tmp/shot.png", PNG)
             .await

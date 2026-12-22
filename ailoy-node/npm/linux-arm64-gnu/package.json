@@ -1,6 +1,6 @@
 {
   "name": "@brekkylab/ailoy-linux-arm64-gnu",
-  "version": "0.3.2",
+  "version": "0.3.4",
   "cpu": [
     "arm64"
   ],
@@ -8,8 +8,8 @@
   "files": [
     "ailoy.linux-arm64-gnu.node"
   ],
-  "description": "Agents that drive a language model through tool-augmented turns, in a virtx console.",
-  "homepage": "https://github.com/brekkylab/ailoy#readme",
+  "description": "Agents that drive a language model through tool-augmented turns, in a virtx sandbox.",
+  "homepage": "https://ailoy.co",
   "license": "Apache-2.0",
   "engines": {
     "node": ">= 22"

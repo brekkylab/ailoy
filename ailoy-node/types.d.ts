@@ -154,6 +154,15 @@ export interface SandboxSpec {
   abins?: Array<string>
 }
 
+/**
+ * A folder on this host whose `MEMORY.md` the agent keeps notes on the user in, and how many
+ * characters the file may hold (3,000 by default).
+ */
+export interface Memory {
+  dir: string
+  limit?: number
+}
+
 export interface AgentSpec {
   model: string
   instruction?: string
@@ -162,6 +171,7 @@ export interface AgentSpec {
   skills?: Array<string>
   sandbox?: SandboxSpec
   truncation?: TruncationPolicy
+  memory?: Memory
 }
 
 export type Backend = 'cli' | 'api' | 'bedrock' | 'openrouter' | 'self-hosted'

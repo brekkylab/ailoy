@@ -9,8 +9,8 @@ description = "An Ailoy server over TCP, keeping its agents and their sessions i
 publish = false
 
 [dependencies]
-ailoy-core = { path = "../ailoy-core", version = "0.3.2" }
-ailoy-runner = { path = "../ailoy-runner", version = "0.3.2" }
+ailoy-core = { path = "../ailoy-core", version = "0.3.3" }
+ailoy-runner = { path = "../ailoy-runner", version = "0.3.3" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 dirs = "7"

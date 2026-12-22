@@ -23,6 +23,7 @@ indexmap = { version = "2", features = ["serde"] }
 ordered-float = { version = "5.0.0", features = ["serde"] }
 schemars = { version = "1", features = ["preserve_order", "url2"] }
 serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0.15"
 serde_bytes = "0.11"
 serde_json = { version = "1.0", features = ["preserve_order"] }
 sse-stream = { version = "0.2", optional = true }
@@ -31,7 +32,7 @@ tokio = { version = "1.0", default-features = false, features = ["rt"], optional
 tower-service = { version = "0.3", optional = true }
 url = { version = "2.5", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
-virtx = { workspace = true }
+virtx-core = { workspace = true }
 
 [dev-dependencies]
 ailoy-core = { path = ".", features = ["client"] }

@@ -14,8 +14,8 @@ Work the steps below in order. Step 3 is the one that gets skipped: an agent giv
 | Language | Install | The sandbox comes from |
 |---|---|---|
 | Python | `pip install ailoy-py` | `from virtx import Client, Recipe, SandboxVolume` |
-| Node.js | `npm install @brekkylab/ailoy @brekkylab/virtx` | `require('@brekkylab/virtx')` |
-| Rust | `ailoy = "0.3"`, `virtx = "0.2"` in `Cargo.toml` | `virtx::{Client, SandboxCreateArgs}` |
+| Node.js | `npm install @brekkylab/ailoy`, which also installs `@brekkylab/virtx` (with pnpm: `pnpm add @brekkylab/ailoy @brekkylab/virtx@0.3`) | `require('@brekkylab/virtx')` |
+| Rust | `ailoy = "0.3"`, `virtx = "0.3"` in `Cargo.toml` | `virtx::{Client, SandboxCreateArgs}` |
 
 The sandbox is [virtx](https://github.com/brekkylab/virtx)'s: Ailoy takes a `Sandbox` made with virtx's own package and adds no sandbox API of its own. A sandbox runs on virtx's server, which `Client.spawn()` (`Client::spawn_virtx` in Rust) starts, fetching it into virtx's cache the first time. The sandboxes a spawned server holds go when its client is closed or the program ends.
 
@@ -41,7 +41,7 @@ ailoy.set_lang_model_provider("anthropic", "api")   # every anthropic/ model bui
 
 Node is `setLangModelProvider('anthropic', 'api')`; Rust is `ailoy::model::set_lang_model_provider("anthropic", Backend::Api)`. A server per org, instead of the one in the environment, is the backend with its URL, and `models` when the server calls a model something else: `ailoy.set_lang_model_provider("meta-llama", {"backend": "self-hosted", "base_url": "http://localhost:11434/v1", "models": {"Llama-3.3-70B-Instruct": "llama3.3:70b"}})` runs `meta-llama/Llama-3.3-70B-Instruct` on Ollama.
 
-Keys are read from the environment when the model is built, so set them before that; a missing one fails at `build()` with `ANTHROPIC_API_KEY is not set`. A CLI that is not installed fails only at the first turn, with `failed to start the claude CLI`. Pick the CLI when the user is running it on their own machine with a subscription, and a key when it runs unattended (CI, servers) where nobody can log in. [`docs/content/guides/model-providers.mdx`](../../docs/content/guides/model-providers.mdx) has which org runs on which backend.
+Keys are read from the environment when the model is built, so set them before that; a missing one fails at `build()` with `ANTHROPIC_API_KEY is not set`. A CLI that is not installed fails only at the first turn, with `failed to start the claude CLI`. Pick the CLI when the user is running it on their own machine with a Claude or ChatGPT plan, or a Gemini Code Assist license, and a key when it runs unattended (CI, servers) where nobody can log in. [`docs/content/guides/model-providers.mdx`](../../docs/content/guides/model-providers.mdx) has which org runs on which backend.
 
 ## 3. Give it a computer
 
@@ -91,6 +91,7 @@ What else the builder takes, by what the task needs:
 | call your own function | `name = register_tool({"name": ..., "description": ..., "parameters": <JSON schema>}, func)`, then `.tool(name)` |
 | drive a web browser | a spec `sandbox` with the `browser` abin (`"abins": ["browser"]`), a network and 2 GiB of memory; the browser is a headless Chromium in the sandbox |
 | follow a procedure you wrote | `.skill("/skills/<name>")`, a directory holding a `SKILL.md`, on a volume mounted into the sandbox |
+| keep notes on the user across sessions | `.memory("./memory/user1")`, a folder on this host whose `MEMORY.md` the agent writes with its `memory` tool and the system message shows as it was at `build()`; `limit=` bounds it in characters (3,000 by default). In a spec it is `"memory": {"dir": ..., "limit": ...}` |
 | pick up an earlier conversation | `.history(messages)`, e.g. a previous agent's `agent.history` |
 | keep long runs within the context window | `.truncation(max_input_tokens=..., preserve_recent_turns=..., max_images=..., preserve_recent_images=...)`, which blanks old tool results past `max_input_tokens` (off unless given) and old screenshots past `max_images` (30, `0` for off) |
 | think harder, or less | `.thinking_effort("low" \| "medium" \| "high")` |
@@ -117,13 +118,4 @@ Read the file back from the volume, not the model's last sentence: a turn that e
 
 ## Examples
 
-Each lives in `examples/<name>/` with a folder per language and a `shared/` folder for what the three have in common, and runs with the commands in its `README.md`.
-
-| Example | Shows |
-|---|---|
-| [`hello`](../../examples/hello) | one turn, no tools, no sandbox |
-| [`browser-use`](../../examples/browser-use) | the browser in the agent's sandbox |
-| [`cad`](../../examples/cad) | a skill on a volume, a volume for artifacts, a model that looks at its own renders |
-| [`offshore_leaks`](../../examples/offshore_leaks) | a large dataset on a read-only volume, analysed with SQL and Python the agent writes |
-| [`retail_bench`](../../examples/retail_bench) | a simulator the agent drives one turn at a time |
-| [`gameplay`](../../examples/gameplay), [`sam3`](../../examples/sam3), [`tts`](../../examples/tts), [`laya`](../../examples/laya) | the GPU inside the sandbox: a game over VNC, a vision model, speech, a local LLM |
+The examples in Ailoy's [`examples/`](https://github.com/brekkylab/ailoy/tree/main/examples) are small, each showing one thing in Rust, Python and Node, starting with `hello`: one turn, no tools, no sandbox. Fuller agents that use a sandbox (skills and data on volumes, artifacts handed back, the GPU, a browser) are in [ailoy-examples](https://github.com/brekkylab/ailoy-examples), whose README lists them.

@@ -1,5 +1,5 @@
 ---
-title: "Defining an agent"
+title: "Define an agent"
 description: "Everything a spec can give an agent, making an agent of one with its history and sandbox, and closing it."
 ---
 
@@ -14,19 +14,20 @@ In Python and Node.js a spec is a plain dict or object in its JSON form; in Rust
 | Key | Rust | What the agent gets | Where it is covered |
 | --- | --- | --- | --- |
 | `model` | `AgentSpec::new(model)` | The model, by name. | [Model providers](/docs/guides/model-providers/) |
-| `instruction` | `instruction(text)` | The system message's text. | [Below](#instruction) |
-| `sandbox` | `sandbox(args)` | The sandbox each session works in, and a shell and file tools there. | [Giving an agent a sandbox](/docs/guides/sandbox/) |
-| `tools` | `tool(name)`, `tools(names)` | Tools by name: your own functions, or a registered MCP server's. | [Tools](/docs/guides/tools/#your-own-functions), [Using MCP](/docs/guides/using-mcp/) |
-| `tools`: `web_search`, `web_fetch` | `web_search_tool()`, `web_fetch_tool()` | Searching the web and reading a page, from your program. | [Tools](/docs/guides/tools/#the-web) |
+| `instruction` | `instruction(text)` | The system message's text. | [Below](#write-the-instruction) |
+| `sandbox` | `sandbox(args)` | The sandbox each session works in, and a shell and file tools there. | [Give an agent a sandbox](/docs/guides/sandbox/) |
+| `tools` | `tool(name)`, `tools(names)` | Tools by name: your own functions, or a registered MCP server's. | [Tools](/docs/guides/tools/#add-your-own-function), [Use MCP servers](/docs/guides/using-mcp/) |
+| `tools`: `web_search`, `web_fetch` | `web_search_tool()`, `web_fetch_tool()` | Searching the web and reading a page, from your program. | [Tools](/docs/guides/tools/#web-search-and-fetch) |
 | `skills` | `skill(dir)` | A folder of instructions in its sandbox, for one kind of task. | [Skills](/docs/guides/skills/) |
+| `memory` | `memory(dir)` | Notes about the user that last between sessions. | [Memory](/docs/guides/memory/) |
 | `truncation` | `truncation(...)` | Old tool results and images cut once a run's input grows past a limit. | [Truncation](/docs/guides/truncation/) |
 | `model_options` | `thinking_effort(effort)`, `output_schema(schema)` | How much the model thinks, and a JSON schema its answers must match. | [Model providers](/docs/guides/model-providers/#model-options) |
 
-Beside the spec, `from_spec` takes the history to continue ([Running an agent](/docs/guides/running/#many-turns)).
+Beside the spec, `from_spec` takes the history to continue ([Run an agent](/docs/guides/running/#continue-a-conversation)).
 
-## Instruction
+## Write the instruction
 
-`instruction` is the system message's text: who the agent is, what it is for, and where in its sandbox to find inputs and leave results. The agent writes the system message from this text and the list of its [skills](/docs/guides/skills/), those of `skills` and those of its sandbox's abins, and puts that message at the front of its history, unless the history you give it already has one.
+`instruction` is the system message's text: who the agent is, what it is for, and where in its sandbox to find inputs and leave results. The agent writes the system message from this text, the list of its [skills](/docs/guides/skills/), those of `skills` and those of its sandbox's abins, and the notes in its [memory](/docs/guides/memory/), and puts that message at the front of its history, unless the history you give it already has one.
 
 ## Making an agent
 
@@ -50,7 +51,6 @@ spec = {
 agent = await Agent.from_spec(spec, history=saved_messages)
 ```
 
-
 </TabItem>
 <TabItem label="Node.js" icon="seti:javascript">
 
@@ -67,18 +67,17 @@ const spec = {
 const agent = await Agent.fromSpec(spec, { history: savedMessages })
 ```
 
-
 </TabItem>
 <TabItem label="Rust" icon="seti:rust">
 
 ```rust
 use ailoy::{
     Agent,
-    agent::{AgentSpec, default_provider},
+    agent::{AgentSpec, set_virtx},
 };
 use serde_json::json;
 
-default_provider().write().unwrap().virtx = Some(client.clone());
+set_virtx(client.clone());
 
 let spec: AgentSpec = serde_json::from_value(json!({
     "model": "anthropic/claude-haiku-5-5",
@@ -88,19 +87,18 @@ let spec: AgentSpec = serde_json::from_value(json!({
 let agent = Agent::from_spec(spec, saved_messages).await?;
 ```
 
-
 </TabItem>
 </Tabs>
 
-A spec says what sandbox the agent works in (`sandbox`): the recipe of the image it is made of, what runs in it in the background, and how it is set up. A sandbox brings the shell and file tools without the spec listing them, and one with the `browser` abin the `browser` and `browser_screenshot` tools ([Using a browser](/docs/guides/using-browser/)). A tool the spec names itself, such as its own `shell`, is used in place of the sandbox's.
+A spec says what sandbox the agent works in (`sandbox`): the recipe of the image it is made of, what runs in it in the background, and how it is set up. A sandbox brings the shell and file tools without the spec listing them, and one with the `browser` abin the `browser` and `browser_screenshot` tools ([Use a browser](/docs/guides/using-browser/)). A tool the spec names itself, such as its own `shell`, is used in place of the sandbox's.
 
-The sandbox is made on the virtx server of the client given to `set_virtx` (`setVirtx` in Node.js, the default provider's `virtx` in Rust); [Giving an agent a sandbox](/docs/guides/sandbox/) covers what it can be made of.
+The sandbox is made on the virtx server of the client given to `set_virtx` (`setVirtx` in Node.js); [Give an agent a sandbox](/docs/guides/sandbox/) covers what it can be made of.
 
-## Closing
+## Close the agent
 
 `close()` lets go of the agent and its history, and removes its sandbox. It waits for a turn being iterated to finish. Read what you need from the sandbox before closing the agent. In Python, `async with agent:` closes it at the end of the block. In Rust, call `close().await` too: dropping the agent keeps it, and its sandbox, until the process ends.
 
-## Next
+## Next steps
 
-- [Giving an agent a sandbox](/docs/guides/sandbox/): the computer the agent works in.
-- [Model providers](/docs/guides/model-providers/): naming a model and choosing how it runs.
+- [Give an agent a sandbox](/docs/guides/sandbox/): the computer the agent works in.
+- [Model providers](/docs/guides/model-providers/): choose a model and how it runs.

@@ -11,20 +11,21 @@ use futures::{
     stream::{self, BoxStream},
 };
 
+use super::next_event;
 use crate::{
     datatype::Value,
     message::{
         Delta as _, FinishReason, Message, MessageDeltaOutput, MessageOutput, Part, PartDelta,
         PartDeltaFunction, PartFunction, PartImage, Role, TokenUsage,
     },
-    model::{InferLangModel, LangModelOptions, ThinkingEffort, api_error},
+    model::{InferLangModel, LangModelOptions, api_error},
     to_value,
     tool::ToolDesc,
 };
 
 /// Runs a model on a server of the OpenAI-compatible Chat Completions API.
 ///
-/// - A [`ThinkingEffort`] is sent two ways, since servers read
+/// - A [`ThinkingEffort`](crate::model::ThinkingEffort) is sent two ways, since servers read
 ///   different ones: as `reasoning_effort` (`low`, `medium` or `high`), and as the chat
 ///   template's `enable_thinking` (read by Qwen's and GLM's) and `thinking` (read by
 ///   DeepSeek's) through `chat_template_kwargs`, which turn thinking on rather than grade it.
@@ -117,12 +118,8 @@ impl OpenAiCompatibleModel {
             obj.insert("tool_choice".into(), "auto".into());
         }
         // Unset keeps the model's default.
-        if let Some(effort) = options.thinking_effort {
-            let effort = match effort {
-                ThinkingEffort::Low => "low",
-                ThinkingEffort::Medium => "medium",
-                ThinkingEffort::High => "high",
-            };
+        if let Some(effort) = &options.thinking_effort {
+            let effort = effort.as_ref();
             obj.insert("reasoning_effort".into(), effort.into());
             obj.insert(
                 "chat_template_kwargs".into(),
@@ -256,37 +253,13 @@ async fn send(
     unreachable!("retry loop returns or bails on every path")
 }
 
-/// Cuts the next complete SSE event out of `buf` and returns its joined `data:` lines;
-/// `None` until a blank line ends one. Comments (keep-alives) and events without data come
-/// back empty.
-fn next_event(buf: &mut Vec<u8>) -> Option<String> {
-    let (pos, len) = buf
-        .windows(2)
-        .position(|w| w == b"\n\n")
-        .map(|p| (p, 2))
-        .or_else(|| {
-            buf.windows(4)
-                .position(|w| w == b"\r\n\r\n")
-                .map(|p| (p, 4))
-        })?;
-    let raw: Vec<u8> = buf.drain(..pos + len).collect();
-    Some(
-        String::from_utf8_lossy(&raw)
-            .lines()
-            .filter_map(|line| line.strip_prefix("data:"))
-            .map(|data| data.strip_prefix(' ').unwrap_or(data))
-            .collect::<Vec<_>>()
-            .join("\n"),
-    )
-}
-
 /// Parses one stream chunk into a delta; chunks that carry nothing give `None`.
 fn parse_chunk(data: &str) -> anyhow::Result<Option<MessageDeltaOutput>> {
     if data.is_empty() || data == "[DONE]" {
         return Ok(None);
     }
     let val: serde_json::Value = serde_json::from_str(data)?;
-    if let Some(error) = val.get("error") {
+    if let Some(error) = val.get("error").filter(|e| !e.is_null()) {
         bail!(
             "chat completions stream error: {}",
             error["message"].as_str().unwrap_or("(no message)")
@@ -462,6 +435,7 @@ fn value_text(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::ThinkingEffort;
 
     fn body(thinking_effort: Option<ThinkingEffort>) -> serde_json::Value {
         let messages = [Message::new(Role::User).with_contents([Part::text("hi")])];
@@ -472,6 +446,24 @@ mod tests {
         OpenAiCompatibleModel::new("m", "http://localhost:8000/v1")
             .body(&messages, &[], &options)
             .unwrap()
+    }
+
+    #[test]
+    fn parse_chunk_ignores_null_error() {
+        let out = parse_chunk(r#"{"error":null,"choices":[{"delta":{"content":"hi"}}]}"#)
+            .unwrap()
+            .expect("chunk with null error and content should parse");
+        assert_eq!(out.delta.role, Some(Role::Assistant));
+        assert_eq!(
+            out.delta.contents,
+            vec![PartDelta::Text { text: "hi".into() }]
+        );
+
+        assert!(
+            parse_chunk(r#"{"error":null,"choices":[{"delta":{}}]}"#)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -492,5 +484,285 @@ mod tests {
         let body = body(None);
         assert!(body.get("reasoning_effort").is_none());
         assert!(body.get("chat_template_kwargs").is_none());
+    }
+
+    #[test]
+    fn parse_chunk_returns_none_for_empty_and_done_markers() {
+        assert!(parse_chunk("").unwrap().is_none());
+        assert!(parse_chunk("[DONE]").unwrap().is_none());
+        assert!(
+            parse_chunk(
+                r#"{"choices":[{"delta":{"role":"assistant","content":"","reasoning":""}}],"usage":null}"#
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn parse_chunk_parses_content_delta() {
+        let out = parse_chunk(r#"{"choices":[{"delta":{"role":"assistant","content":"hello"}}]}"#)
+            .unwrap()
+            .expect("content delta should produce output");
+
+        assert_eq!(out.delta.role, Some(Role::Assistant));
+        assert_eq!(
+            out.delta.contents,
+            vec![PartDelta::Text {
+                text: "hello".into(),
+            }]
+        );
+        assert!(out.delta.thinking.is_none());
+        assert!(out.delta.tool_calls.is_empty());
+        assert!(out.finish_reason.is_none());
+        assert!(out.usage.is_none());
+    }
+
+    #[test]
+    fn parse_chunk_parses_reasoning_and_reasoning_content_deltas() {
+        let reasoning = parse_chunk(r#"{"choices":[{"delta":{"reasoning":"step 1"}}]}"#)
+            .unwrap()
+            .expect("reasoning delta should produce output");
+        assert_eq!(reasoning.delta.role, Some(Role::Assistant));
+        assert_eq!(reasoning.delta.thinking.as_deref(), Some("step 1"));
+
+        let legacy = parse_chunk(r#"{"choices":[{"delta":{"reasoning_content":"step 2"}}]}"#)
+            .unwrap()
+            .expect("reasoning_content delta should produce output");
+        assert_eq!(legacy.delta.role, Some(Role::Assistant));
+        assert_eq!(legacy.delta.thinking.as_deref(), Some("step 2"));
+    }
+
+    #[test]
+    fn parse_chunk_returns_provider_error_message() {
+        let err = parse_chunk(r#"{"error":{"message":"model overloaded","code":503}}"#)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "chat completions stream error: model overloaded");
+
+        let fallback = parse_chunk(r#"{"error":{}}"#).unwrap_err().to_string();
+        assert_eq!(fallback, "chat completions stream error: (no message)");
+    }
+
+    #[test]
+    fn parse_chunk_parses_tool_call_delta() {
+        let out = parse_chunk(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Seoul\"}"}}]}}]}"#,
+        )
+        .unwrap()
+        .expect("tool call delta should produce output");
+
+        assert_eq!(out.delta.role, Some(Role::Assistant));
+        assert_eq!(
+            out.delta.tool_calls,
+            vec![PartDelta::Function {
+                id: Some("call_1".into()),
+                function: PartDeltaFunction::WithStringArgs {
+                    name: "get_weather".into(),
+                    arguments: r#"{"city":"Seoul"}"#.into(),
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn parse_chunk_accumulates_fragmented_tool_call() {
+        let chunks = [
+            r#"{"choices":[{"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_42","type":"function","function":{"name":"get_","arguments":"{\"city\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"","function":{"name":"weather","arguments":"\"Seoul\","}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"unit\":\"c\"}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            "[DONE]",
+        ];
+
+        let mut acc = MessageDeltaOutput::new();
+        for chunk in chunks {
+            if let Some(out) = parse_chunk(chunk).unwrap() {
+                acc = acc.accumulate(out).unwrap();
+            }
+        }
+
+        let finished = acc.finish().unwrap();
+        assert_eq!(finished.finish_reason, FinishReason::ToolCall {});
+        let tool_calls = finished.message.tool_calls.unwrap();
+        assert_eq!(tool_calls.len(), 1);
+        assert_eq!(
+            tool_calls[0].as_function(),
+            Some((
+                "call_42",
+                "get_weather",
+                &to_value!({"city": "Seoul", "unit": "c"}),
+            ))
+        );
+    }
+
+    #[test]
+    fn parse_chunk_maps_finish_reasons() {
+        let cases = [
+            ("stop", FinishReason::Stop {}),
+            ("tool_calls", FinishReason::ToolCall {}),
+            ("length", FinishReason::Length {}),
+            (
+                "content_filter",
+                FinishReason::Refusal {
+                    reason: "reason: content_filter".into(),
+                },
+            ),
+        ];
+
+        for (raw, expected) in cases {
+            let chunk = format!(r#"{{"choices":[{{"delta":{{}},"finish_reason":"{raw}"}}]}}"#);
+            let out = parse_chunk(&chunk)
+                .unwrap()
+                .expect("finish_reason chunk should produce output");
+            assert_eq!(out.finish_reason, Some(expected));
+        }
+    }
+
+    #[test]
+    fn parse_chunk_parses_usage() {
+        let out = parse_chunk(
+            r#"{"choices":[],"usage":{"prompt_tokens":120,"completion_tokens":45,"prompt_tokens_details":{"cached_tokens":30}}}"#,
+        )
+        .unwrap()
+        .expect("usage chunk should produce output");
+
+        assert_eq!(
+            out.usage,
+            Some(TokenUsage {
+                input_tokens: 120,
+                output_tokens: 45,
+                cache_creation_input_tokens: None,
+                cache_read_input_tokens: Some(30),
+            })
+        );
+    }
+
+    #[test]
+    fn parse_chunk_returns_error_for_invalid_json() {
+        assert!(parse_chunk("{not valid json").is_err());
+    }
+
+    #[test]
+    fn chat_messages_serializes_user_and_assistant_text_messages() {
+        let messages = [
+            Message::new(Role::User).with_contents([Part::text("hello")]),
+            Message::new(Role::Assistant).with_contents([Part::text("hi there")]),
+        ];
+
+        let serialized = chat_messages(&messages).unwrap();
+        assert_eq!(
+            serialized,
+            vec![
+                to_value!({"role": "user", "content": [{"type": "text", "text": "hello"}]}),
+                to_value!({"role": "assistant", "content": "hi there"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn chat_messages_serializes_assistant_tool_call() {
+        let messages = [Message::new(Role::Assistant)
+            .with_contents([Part::text("checking")])
+            .with_tool_calls([Part::function(
+                "call_1",
+                "get_weather",
+                to_value!({"city": "Seoul"}),
+            )])];
+
+        let serialized = chat_messages(&messages).unwrap();
+        assert_eq!(
+            serialized,
+            vec![to_value!({
+                "role": "assistant",
+                "content": "checking",
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "arguments": "{\"city\":\"Seoul\"}",
+                    },
+                }],
+            })]
+        );
+    }
+
+    #[test]
+    fn chat_messages_serializes_tool_result() {
+        let messages = [Message::new(Role::Tool)
+            .with_id("call_1")
+            .with_contents([Part::value(to_value!({"temp_c": 22}))])];
+
+        let serialized = chat_messages(&messages).unwrap();
+        assert_eq!(
+            serialized,
+            vec![to_value!({
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": "{\"temp_c\":22}",
+            })]
+        );
+    }
+
+    #[test]
+    fn chat_messages_preserves_order_and_omits_system_messages() {
+        let messages = [
+            Message::new(Role::System).with_contents([Part::text("be concise")]),
+            Message::new(Role::User).with_contents([Part::text("weather in Seoul?")]),
+            Message::new(Role::Assistant).with_tool_calls([Part::function(
+                "call_1",
+                "get_weather",
+                to_value!({"city": "Seoul"}),
+            )]),
+            Message::new(Role::Tool)
+                .with_id("call_1")
+                .with_contents([Part::text("sunny, 22C")]),
+            Message::new(Role::Assistant).with_contents([Part::text("It is sunny and 22C.")]),
+        ];
+
+        let serialized = chat_messages(&messages).unwrap();
+        assert_eq!(
+            serialized,
+            vec![
+                to_value!({"role": "user", "content": [{"type": "text", "text": "weather in Seoul?"}]}),
+                to_value!({
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "arguments": "{\"city\":\"Seoul\"}",
+                        },
+                    }],
+                }),
+                to_value!({
+                    "role": "tool",
+                    "tool_call_id": "call_1",
+                    "content": "sunny, 22C",
+                }),
+                to_value!({"role": "assistant", "content": "It is sunny and 22C."}),
+            ]
+        );
+    }
+
+    #[test]
+    fn chat_messages_rejects_tool_message_without_id() {
+        let messages = [Message::new(Role::Tool).with_contents([Part::text("result")])];
+        let err = chat_messages(&messages).unwrap_err().to_string();
+        assert_eq!(err, "a tool message has no id to match its call");
+    }
+
+    #[test]
+    fn value_text_returns_plain_string_and_serializes_non_string_values() {
+        assert_eq!(value_text(&to_value!("hello")), "hello");
+        assert_eq!(value_text(&to_value!({"a": 1})), r#"{"a":1}"#);
+        assert_eq!(value_text(&to_value!([1, "two"])), r#"[1,"two"]"#);
+        assert_eq!(value_text(&to_value!(42)), "42");
+        assert_eq!(value_text(&to_value!(true)), "true");
+        assert_eq!(value_text(&to_value!(false)), "false");
+        assert_eq!(value_text(&to_value!(null)), "null");
     }
 }

@@ -13,11 +13,10 @@ use std::{
 
 use ailoy_core::{
     agent::{
-        AgentListOutputItem, AgentProvider, AgentPutArgs, AgentState, AgentStore, MemoryStore,
-        Refusal, SandboxSpec, SessionListOutputItem, SessionRecord,
+        AgentListOutputItem, AgentPutArgs, AgentState, Refusal, SandboxSpec, SessionListOutputItem,
     },
     message::{Message, MessageDeltaOutput},
-    model::{ModelKeyProvider, ModelListOutputItem},
+    model::{ModelKeyProvider, ModelListOutputItem, ThinkingEffort},
     project::{AppAuth, ProjectListOutputItem, ProjectMemberListOutputItem, Role, is_project_name},
     tool::{MCPServerListOutputItem, MCPServerPutArgs, ToolDesc},
 };
@@ -26,7 +25,7 @@ use sha2::{Digest as _, Sha256};
 use tracing::{Instrument as _, Span, field::Empty};
 
 use crate::{
-    agent::AgentRuntime,
+    agent::{AgentProvider, AgentRuntime, AgentStore, MemoryStore, SessionRecord},
     membership::{Caller, Membership, MemoryMembership, ProjectRecord},
     serve::{AppAuthenticator, Jwt},
     tool::{MCPServer, MCPTransport},
@@ -34,6 +33,7 @@ use crate::{
 
 /// Why a [`Project`] did not do what was asked.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     #[error(transparent)]
     Refused(#[from] Refusal),
@@ -140,7 +140,7 @@ impl Projects {
         let listed = all.into_iter().filter_map(|project| {
             let role = match caller {
                 Caller::Admin => None,
-                Caller::User(user) => Some(*project.members.get(user)?),
+                Caller::User(user) => Some(project.members.get(user)?.clone()),
             };
             Some(ProjectListOutputItem {
                 name: project.name,
@@ -222,6 +222,9 @@ impl Projects {
         user: &str,
         role: Option<Role>,
     ) -> Result<(), Error> {
+        if let Some(Role::Other(role)) = &role {
+            return Err(Error::InvalidArgs(format!("no role is {role:?}")));
+        }
         let mut project = self.record(caller, name, Role::Owner).await?;
         let owned = project.members.values().any(|had| *had == Role::Owner);
         match role {
@@ -431,8 +434,16 @@ impl Project {
     }
 
     /// Keep the agent `args` describes under `name`: refused where it names a model or a tool
-    /// this project is not provided.
+    /// this project is not provided, or a thinking effort this version does not know.
     pub async fn put_agent(&self, name: &str, args: &AgentPutArgs) -> Result<(), Error> {
+        let options = args.spec.model_options.as_ref();
+        if let Some(ThinkingEffort::Other(effort)) =
+            options.and_then(|o| o.thinking_effort.as_ref())
+        {
+            return Err(Error::InvalidArgs(format!(
+                "no thinking effort is {effort:?}"
+            )));
+        }
         self.provider.read().unwrap().check_agent(args)?;
         self.store()
             .put_agent(name, args)
@@ -1013,7 +1024,7 @@ mod tests {
         assert!(projects.get(&bob, "acme", Role::Member).await.is_ok());
         let listed = projects.list(&bob).await.unwrap();
         assert_eq!(
-            (listed[0].name.as_str(), listed[0].role),
+            (listed[0].name.as_str(), listed[0].role.clone()),
             ("acme", Some(Role::Member))
         );
         let refused = projects
@@ -1025,6 +1036,11 @@ mod tests {
 
         let refused = projects.set_member(&alice, "acme", "alice", None).await;
         assert!(matches!(refused, Err(Error::NoOwner(_))));
+        let role = Role::Other("viewer".into());
+        let refused = projects
+            .set_member(&alice, "acme", "carol", Some(role))
+            .await;
+        assert!(matches!(refused, Err(Error::InvalidArgs(_))));
         let members = projects.members(&bob, "acme").await.unwrap();
         assert_eq!(members.len(), 2);
 
@@ -1032,7 +1048,7 @@ mod tests {
         let all = projects.list(&Caller::Admin).await.unwrap();
         let names: Vec<_> = all
             .iter()
-            .map(|project| (project.name.as_str(), project.role))
+            .map(|project| (project.name.as_str(), project.role.clone()))
             .collect();
         assert_eq!(names, [("acme", None), ("default", None)]);
 

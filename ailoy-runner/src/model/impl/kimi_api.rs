@@ -11,6 +11,7 @@ use futures::{
     stream::{self, BoxStream},
 };
 
+use super::next_event;
 use crate::{
     datatype::Value,
     message::{
@@ -253,37 +254,13 @@ async fn send(api_key: &str, body: &serde_json::Value) -> anyhow::Result<reqwest
     unreachable!("retry loop returns or bails on every path")
 }
 
-/// Cuts the next complete SSE event out of `buf` and returns its joined `data:` lines;
-/// `None` until a blank line ends one. Comments (keep-alives) and events without data come
-/// back empty.
-fn next_event(buf: &mut Vec<u8>) -> Option<String> {
-    let (pos, len) = buf
-        .windows(2)
-        .position(|w| w == b"\n\n")
-        .map(|p| (p, 2))
-        .or_else(|| {
-            buf.windows(4)
-                .position(|w| w == b"\r\n\r\n")
-                .map(|p| (p, 4))
-        })?;
-    let raw: Vec<u8> = buf.drain(..pos + len).collect();
-    Some(
-        String::from_utf8_lossy(&raw)
-            .lines()
-            .filter_map(|line| line.strip_prefix("data:"))
-            .map(|data| data.strip_prefix(' ').unwrap_or(data))
-            .collect::<Vec<_>>()
-            .join("\n"),
-    )
-}
-
 /// Parses one stream chunk into a delta; chunks that carry nothing give `None`.
 fn parse_chunk(data: &str) -> anyhow::Result<Option<MessageDeltaOutput>> {
     if data.is_empty() || data == "[DONE]" {
         return Ok(None);
     }
     let val: serde_json::Value = serde_json::from_str(data)?;
-    if let Some(error) = val.get("error") {
+    if let Some(error) = val.get("error").filter(|e| !e.is_null()) {
         bail!(
             "Kimi stream error: {}",
             error["message"].as_str().unwrap_or("(no message)")
@@ -360,8 +337,12 @@ fn parse_usage(usage: &serde_json::Value) -> TokenUsage {
     TokenUsage {
         input_tokens: count("prompt_tokens").unwrap_or(0),
         output_tokens: count("completion_tokens").unwrap_or(0),
-        cache_creation_input_tokens: None,
-        cache_read_input_tokens: count("cached_tokens"),
+        cache_creation_input_tokens: usage["prompt_tokens_details"]["cache_write_tokens"].as_u64(),
+        // The API documents the cache count both in `prompt_tokens_details` and as a flat
+        // `cached_tokens`; the breakdown is the one that sums with the cache-write count.
+        cache_read_input_tokens: usage["prompt_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .or_else(|| count("cached_tokens")),
     }
 }
 
@@ -464,5 +445,307 @@ fn value_text(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
         other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn accumulate(chunks: &[&str]) -> anyhow::Result<MessageOutput> {
+        let mut acc = MessageDeltaOutput::new();
+        for chunk in chunks {
+            if let Some(out) = parse_chunk(chunk)? {
+                acc = acc.accumulate(out)?;
+            }
+        }
+        acc.finish()
+    }
+
+    fn json(messages: Vec<Value>) -> serde_json::Value {
+        Value::Array(messages).into()
+    }
+
+    #[test]
+    fn parse_chunk_skips_done_and_empty() {
+        assert!(parse_chunk("[DONE]").unwrap().is_none());
+        assert!(parse_chunk("").unwrap().is_none());
+    }
+
+    #[test]
+    fn parse_chunk_skips_chunks_that_carry_nothing() {
+        let chunk = r#"{"choices":[{"delta":{"role":"assistant","content":""}}]}"#;
+        assert!(parse_chunk(chunk).unwrap().is_none());
+    }
+
+    #[test]
+    fn parse_chunk_fails_with_the_error_message() {
+        let chunk = r#"{"error":{"message":"Invalid Authentication","type":"invalid_authentication_error"}}"#;
+        let err = parse_chunk(chunk).unwrap_err();
+        assert_eq!(err.to_string(), "Kimi stream error: Invalid Authentication");
+    }
+
+    #[test]
+    fn parse_chunk_fails_on_an_error_without_a_message() {
+        let err = parse_chunk(r#"{"error":{"type":"overloaded"}}"#).unwrap_err();
+        assert_eq!(err.to_string(), "Kimi stream error: (no message)");
+    }
+
+    #[test]
+    fn parse_chunk_ignores_null_error() {
+        let out = parse_chunk(r#"{"error":null,"choices":[{"delta":{"content":"hi"}}]}"#)
+            .unwrap()
+            .expect("chunk with null error and content should parse");
+        assert_eq!(out.delta.role, Some(Role::Assistant));
+        assert_eq!(
+            out.delta.contents,
+            vec![PartDelta::Text { text: "hi".into() }]
+        );
+
+        assert!(
+            parse_chunk(r#"{"error":null,"choices":[{"delta":{}}]}"#)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn text_deltas_accumulate_into_one_message() {
+        let out = accumulate(&[
+            r#"{"choices":[{"delta":{"role":"assistant","content":"Hel"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"lo, "}}]}"#,
+            r#"{"choices":[{"delta":{"content":"world"}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":3}}"#,
+            "[DONE]",
+        ])
+        .unwrap();
+        assert_eq!(out.message.role, Role::Assistant);
+        assert_eq!(out.message.contents, vec![Part::text("Hello, world")]);
+        assert_eq!(out.message.tool_calls, Some(vec![]));
+        assert_eq!(out.finish_reason, FinishReason::Stop {});
+        let usage = out.usage.unwrap();
+        assert_eq!(usage.input_tokens, 11);
+        assert_eq!(usage.output_tokens, 3);
+    }
+
+    #[test]
+    fn reasoning_and_a_tool_call_accumulate_over_chunks() {
+        let out = accumulate(&[
+            r#"{"choices":[{"delta":{"role":"assistant","reasoning_content":"The user "}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_content":"wants weather."}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"get_weather","arguments":""}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"city\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"Seoul\"}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls","usage":{"prompt_tokens":20,"completion_tokens":9,"cached_tokens":16}}]}"#,
+            "[DONE]",
+        ])
+        .unwrap();
+        assert_eq!(
+            out.message.thinking.as_deref(),
+            Some("The user wants weather.")
+        );
+        assert!(out.message.contents.is_empty());
+        assert_eq!(
+            out.message.tool_calls,
+            Some(vec![Part::function(
+                "call_1",
+                "get_weather",
+                to_value!({"city": "Seoul"})
+            )])
+        );
+        assert_eq!(out.finish_reason, FinishReason::ToolCall {});
+        assert_eq!(
+            out.usage,
+            Some(TokenUsage {
+                input_tokens: 20,
+                output_tokens: 9,
+                cache_creation_input_tokens: None,
+                cache_read_input_tokens: Some(16),
+            })
+        );
+    }
+
+    #[test]
+    fn two_tool_calls_stay_separate() {
+        let out = accumulate(&[
+            r#"{"choices":[{"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"a","arguments":"{\"x\":\"y\"}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_2","type":"function","function":{"name":"b","arguments":"{}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+        ])
+        .unwrap();
+        assert_eq!(
+            out.message.tool_calls,
+            Some(vec![
+                Part::function("call_1", "a", to_value!({"x": "y"})),
+                Part::function("call_2", "b", to_value!({})),
+            ])
+        );
+    }
+
+    #[test]
+    fn an_empty_id_on_a_continuation_chunk_continues_the_call() {
+        let out = accumulate(&[
+            r#"{"choices":[{"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"f","arguments":"{\"a\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"","function":{"arguments":"\"b\"}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+        ])
+        .unwrap();
+        assert_eq!(
+            out.message.tool_calls,
+            Some(vec![Part::function("call_1", "f", to_value!({"a": "b"}))])
+        );
+    }
+
+    #[test]
+    fn finish_reasons_map_to_the_message_finish_reasons() {
+        let finish = |reason: &str| {
+            let chunk = format!(r#"{{"choices":[{{"delta":{{}},"finish_reason":"{reason}"}}]}}"#);
+            parse_chunk(&chunk).unwrap().unwrap().finish_reason
+        };
+        assert_eq!(finish("stop"), Some(FinishReason::Stop {}));
+        assert_eq!(finish("tool_calls"), Some(FinishReason::ToolCall {}));
+        assert_eq!(finish("length"), Some(FinishReason::Length {}));
+        assert_eq!(
+            finish("content_filter"),
+            Some(FinishReason::Refusal {
+                reason: "reason: content_filter".into()
+            })
+        );
+    }
+
+    #[test]
+    fn parse_usage_maps_the_token_counts() {
+        let usage = parse_usage(&serde_json::json!({
+            "prompt_tokens": 120,
+            "completion_tokens": 45,
+            "total_tokens": 165,
+            "cached_tokens": 100,
+        }));
+        assert_eq!(
+            usage,
+            TokenUsage {
+                input_tokens: 120,
+                output_tokens: 45,
+                cache_creation_input_tokens: None,
+                cache_read_input_tokens: Some(100),
+            }
+        );
+    }
+
+    #[test]
+    fn parse_usage_counts_missing_keys_as_zero() {
+        let usage = parse_usage(&serde_json::json!({}));
+        assert_eq!(usage.input_tokens, 0);
+        assert_eq!(usage.output_tokens, 0);
+        assert_eq!(usage.cache_creation_input_tokens, None);
+        assert_eq!(usage.cache_read_input_tokens, None);
+    }
+
+    #[test]
+    fn parse_usage_reads_cached_tokens_from_prompt_tokens_details() {
+        let usage = parse_usage(&serde_json::json!({
+            "prompt_tokens": 1000,
+            "completion_tokens": 10,
+            "prompt_tokens_details": { "cached_tokens": 800 }
+        }));
+        assert_eq!(usage.input_tokens, 1000);
+        assert_eq!(usage.cache_read_input_tokens, Some(800));
+    }
+
+    #[test]
+    fn parse_usage_prefers_the_breakdown_over_the_top_level_count() {
+        let usage = parse_usage(&serde_json::json!({
+            "prompt_tokens": 1000,
+            "completion_tokens": 10,
+            "cached_tokens": 300,
+            "prompt_tokens_details": { "cached_tokens": 800 }
+        }));
+        assert_eq!(usage.cache_read_input_tokens, Some(800));
+    }
+
+    #[test]
+    fn parse_usage_leaves_cache_reads_unset_when_no_count_is_sent() {
+        let usage = parse_usage(&serde_json::json!({
+            "prompt_tokens": 19,
+            "completion_tokens": 13,
+            "prompt_tokens_details": {}
+        }));
+        assert_eq!(usage.cache_read_input_tokens, None);
+    }
+
+    #[test]
+    fn parse_usage_reads_cache_writes_from_prompt_tokens_details() {
+        // The final chunk's usage in the streaming example of Kimi's Chat Completions docs.
+        let usage = parse_usage(&serde_json::json!({
+            "prompt_tokens": 373,
+            "completion_tokens": 93,
+            "total_tokens": 466,
+            "completion_tokens_details": { "reasoning_tokens": 71 },
+            "prompt_tokens_details": { "cache_write_tokens": 256 }
+        }));
+        assert_eq!(usage.input_tokens, 373);
+        assert_eq!(usage.cache_creation_input_tokens, Some(256));
+        assert_eq!(usage.cache_read_input_tokens, None);
+    }
+
+    #[test]
+    fn chat_messages_orders_user_tool_call_and_tool_result() {
+        let messages = [
+            Message::new(Role::System).with_contents([Part::text("Be brief.")]),
+            Message::new(Role::User).with_contents([Part::text("Weather in Seoul?")]),
+            Message::new(Role::Assistant)
+                .with_thinking("Look it up.")
+                .with_tool_calls([Part::function(
+                    "call_1",
+                    "get_weather",
+                    to_value!({"city": "Seoul"}),
+                )]),
+            Message::new(Role::Tool)
+                .with_id("call_1")
+                .with_contents([Part::text("Sunny, 21C")]),
+        ];
+        assert_eq!(
+            json(chat_messages(&messages).unwrap()),
+            serde_json::json!([
+                {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "Weather in Seoul?"}],
+                },
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning_content": "Look it up.",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "arguments": "{\"city\":\"Seoul\"}",
+                        },
+                    }],
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": "Sunny, 21C"},
+            ])
+        );
+    }
+
+    #[test]
+    fn chat_messages_rejects_a_tool_message_without_an_id() {
+        let messages = [Message::new(Role::Tool).with_contents([Part::text("result")])];
+        let err = chat_messages(&messages).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "a tool message has no id to match its call"
+        );
+    }
+
+    #[test]
+    fn chat_messages_leaves_out_an_empty_user_text() {
+        let messages = [Message::new(Role::User).with_contents([Part::text(""), Part::text("Hi")])];
+        assert_eq!(
+            json(chat_messages(&messages).unwrap()),
+            serde_json::json!([{"role": "user", "content": [{"type": "text", "text": "Hi"}]}])
+        );
     }
 }

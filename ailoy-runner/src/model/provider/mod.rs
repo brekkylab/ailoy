@@ -7,7 +7,8 @@
 //! ```ignore
 //! use ailoy_runner::model::*;
 //!
-//! // By default, each model runs through its CLI.
+//! // By default, Claude and GPT run through their CLI when it is logged in, else through
+//! // their API when its key is set; Gemini runs through its CLI.
 //! let model = create_lang_model("anthropic/claude-sonnet-5-5").await?;
 //! let output = model.infer(&messages, &tools, &LangModelOptions::default()).await?;
 //!
@@ -61,8 +62,10 @@
 //! | any other     | —                  | [`BedrockApiModel`], [`OpenRouterApiModel`], [`OpenAiCompatibleModel`]                       |
 //!
 //! `cli` and `api` know the orgs in the table; `bedrock`, `openrouter` and `self-hosted` build
-//! a model for any org. The default is the CLI where there is one, otherwise the org's own
-//! API. The own APIs read their key from `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
+//! a model for any org. An org without a provider set takes its default (see
+//! [`get_lang_model_provider`]). Claude Code and Codex run on their login, not on keys in the
+//! environment.
+//! The own APIs read their key from `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
 //! `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`, `KIMI_API_KEY`, `ZAI_API_KEY`, `DASHSCOPE_API_KEY`
 //! and `EXAONE_API_KEY`; Bedrock from `AWS_BEARER_TOKEN_BEDROCK` (and `AWS_REGION`);
 //! OpenRouter from `OPENROUTER_API_KEY`; a server you run yourself from
@@ -72,11 +75,12 @@
 //! but the CLIs need a name in the desc.
 
 mod catalog;
+mod registry;
 
 use std::{collections::HashMap, sync::Arc};
 
-pub use ailoy_core::model::{LangModelProvider, LangModelSet};
 use futures::future::BoxFuture;
+pub use registry::*;
 
 use anyhow::{Context as _, bail};
 
@@ -95,6 +99,7 @@ use crate::agent::default_provider;
 )]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
+#[non_exhaustive]
 pub enum Backend {
     /// The org's CLI: Claude Code, Codex or Gemini CLI.
     Cli,
@@ -513,6 +518,80 @@ async fn build(
     })
 }
 
+/// The backend an org with a CLI and an API of its own runs through by default: the CLI when
+/// it is logged in, else the API when its key is set, else the CLI.
+fn default_backend(org: &str) -> Backend {
+    let (logged_in, key) = match org {
+        "anthropic" => (ClaudeCliModel::new().logged_in(), "ANTHROPIC_API_KEY"),
+        "openai" => (CodexCliModel::new().logged_in(), "OPENAI_API_KEY"),
+        _ => return Backend::Cli,
+    };
+    choose_backend(logged_in, env_var(key).is_some())
+}
+
+fn choose_backend(logged_in: bool, has_key: bool) -> Backend {
+    if !logged_in && has_key {
+        Backend::Api
+    } else {
+        Backend::Cli
+    }
+}
+
+/// The models of an org run through its [`default_backend`], decided on the set's first use
+/// and kept: what Claude and GPT start with in the
+/// [`builtin_provider`](crate::agent::builtin_provider).
+#[derive(Clone, Debug, Default)]
+pub struct LoginOrKey(Arc<std::sync::OnceLock<Backend>>);
+
+impl LoginOrKey {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Runs the CLI on the first call, so an async caller goes through `spawn_blocking`.
+    fn backend(&self, org: &str) -> Backend {
+        *self.0.get_or_init(|| default_backend(org))
+    }
+
+    async fn decided(&self, org: &str) -> anyhow::Result<Backend> {
+        let (set, org) = (self.clone(), org.to_owned());
+        Ok(tokio::task::spawn_blocking(move || set.backend(&org)).await?)
+    }
+}
+
+impl LangModelSet for LoginOrKey {
+    /// `"cli"` until its first use decides.
+    fn name(&self) -> String {
+        self.0.get().copied().unwrap_or(Backend::Cli).to_string()
+    }
+
+    fn make(
+        &self,
+        org: &str,
+        name: Option<&str>,
+    ) -> BoxFuture<'static, anyhow::Result<Arc<dyn InferLangModel>>> {
+        let (set, org, name) = (self.clone(), org.to_owned(), name.map(str::to_owned));
+        Box::pin(async move {
+            let backend = set.decided(&org).await?;
+            build(backend, &org, name.as_deref(), None).await
+        })
+    }
+
+    /// A caller's key goes to the API whatever the default is.
+    fn takes_key(&self, _org: &str) -> bool {
+        true
+    }
+
+    fn make_with_key(
+        &self,
+        org: &str,
+        name: Option<&str>,
+        key: &str,
+    ) -> BoxFuture<'static, anyhow::Result<Arc<dyn InferLangModel>>> {
+        Backend::Api.make_with_key(org, name, key)
+    }
+}
+
 /// Makes the models of `org` through `set` in the
 /// [`default_provider`](crate::agent::default_provider), in place of the set it had: a
 /// [`Backend`], a [`LangModelServer`], or a function of your own.
@@ -578,10 +657,23 @@ mod tests {
     }
 
     #[test]
+    fn test_the_default_takes_the_api_only_for_a_key_without_a_login() {
+        assert_eq!(choose_backend(true, true), Backend::Cli);
+        assert_eq!(choose_backend(true, false), Backend::Cli);
+        assert_eq!(choose_backend(false, true), Backend::Api);
+        assert_eq!(choose_backend(false, false), Backend::Cli);
+    }
+
+    #[test]
     fn test_a_provider_reads_back_as_it_was_set() {
         let is = |org| get_lang_model_provider(org).map(|set| set.name());
-        assert_eq!(is("anthropic").as_deref(), Some("cli"));
-        assert_eq!(is("anthropic/claude-sonnet-5-5").as_deref(), Some("cli"));
+        // The default depends on the CLI's login and the key, but is kept once decided.
+        let default = is("anthropic");
+        assert!(
+            matches!(default.as_deref(), Some("cli" | "api")),
+            "{default:?}"
+        );
+        assert_eq!(is("anthropic/claude-sonnet-5-5"), default);
         assert_eq!(is("LGAI-EXAONE/k-exaone_v2.5").as_deref(), Some("api"));
         for backend in [
             Backend::Cli,
