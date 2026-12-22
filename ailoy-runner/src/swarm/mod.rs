@@ -14,8 +14,8 @@ use std::{
 
 pub use ailoy_core::swarm::{
     Member, MemberInfo, MemberSpec, MessageTag, MessengerPostArgs, MessengerReadArgs,
-    MessengerReadOutput, SwarmCreateArgs, SwarmEvent, SwarmInfo, SwarmMessage, SwarmRecord,
-    SwarmState, TagSpec,
+    MessengerReadOutput, SwarmEvent, SwarmInfo, SwarmMessage, SwarmRecord, SwarmSpec,
+    SwarmSpecListOutputItem, SwarmState, TagSpec,
 };
 use futures::{
     FutureExt as _,
@@ -81,6 +81,8 @@ pub enum Notice {
 /// A swarm as it runs: its members, which stay as made, and what they share.
 pub struct Swarm {
     pub id: String,
+    /// The name of the spec it is made of.
+    pub spec: String,
     pub members: Vec<Member>,
     /// The tags its messages may carry, beyond `guide`.
     pub tags: Vec<TagSpec>,
@@ -99,10 +101,11 @@ pub struct Swarm {
 }
 
 impl Swarm {
-    /// The swarm `id` of `members`, its messenger started with `guide`, or the default one,
-    /// which notifies nobody; and what it hands on, in order.
+    /// The swarm `id` of the spec `spec`, of `members`, its messenger started with `guide`, or
+    /// the default one, which notifies nobody; and what it hands on, in order.
     pub fn new(
         id: String,
+        spec: String,
         members: Vec<Member>,
         tags: Vec<TagSpec>,
         guide: Option<&str>,
@@ -118,6 +121,7 @@ impl Swarm {
             .replace("{tags}", &meant.join("\n"));
         let record = SwarmRecord {
             id,
+            spec,
             members,
             tags,
             ..Default::default()
@@ -140,6 +144,7 @@ impl Swarm {
     ) -> (Swarm, mpsc::UnboundedReceiver<Notice>) {
         let SwarmRecord {
             id,
+            spec,
             members,
             read,
             stopped,
@@ -163,6 +168,7 @@ impl Swarm {
         };
         let swarm = Swarm {
             id,
+            spec,
             members,
             tags,
             messenger,
@@ -242,6 +248,7 @@ impl Swarm {
     pub fn record(&self) -> SwarmRecord {
         SwarmRecord {
             id: self.id.clone(),
+            spec: self.spec.clone(),
             members: self.members.clone(),
             read: self.messenger.positions(),
             stopped: self.stopped(),

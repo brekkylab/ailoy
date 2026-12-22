@@ -18,7 +18,8 @@ use ailoy_core::{
         ProjectMemberSetArgs, Role,
     },
     swarm::{
-        MessengerPostArgs, MessengerReadArgs, MessengerReadOutput, SwarmCreateArgs, SwarmInfo,
+        MessengerPostArgs, MessengerReadArgs, MessengerReadOutput, SwarmInfo, SwarmSpec,
+        SwarmSpecListOutputItem,
     },
     tool::{MCPServerListOutputItem, MCPServerPutArgs, ToolDesc},
     webhook::{WebhookListOutputItem, WebhookPutArgs},
@@ -105,12 +106,25 @@ pub fn admin_router(projects: Arc<Projects>) -> Router {
         )
         .route("/agents/{name}/sessions/{id}/cancel", post(cancel))
         .route("/agents/{name}/sessions/{id}/events", get(subscribe))
-        .route("/swarms/", post(create_swarm))
-        .route("/swarms/{id}", get(get_swarm).delete(remove_swarm))
-        .route("/swarms/{id}/cancel", post(cancel_swarm))
-        .route("/swarms/{id}/events", get(subscribe_swarm))
+        .route("/swarms/", get(list_swarm_specs))
         .route(
-            "/swarms/{id}/messages",
+            "/swarms/{name}",
+            get(get_swarm_spec)
+                .put(put_swarm_spec)
+                .delete(remove_swarm_spec),
+        )
+        .route(
+            "/swarms/{name}/sessions/",
+            post(create_swarm).get(list_swarms),
+        )
+        .route(
+            "/swarms/{name}/sessions/{id}",
+            get(get_swarm).delete(remove_swarm),
+        )
+        .route("/swarms/{name}/sessions/{id}/cancel", post(cancel_swarm))
+        .route("/swarms/{name}/sessions/{id}/events", get(subscribe_swarm))
+        .route(
+            "/swarms/{name}/sessions/{id}/messages",
             post(post_swarm_message).get(read_swarm_messages),
         )
         .with_state(projects)
@@ -143,9 +157,12 @@ impl From<Error> for Refused {
     fn from(error: Error) -> Self {
         let message = error.to_string();
         let (status, code) = match &error {
-            Error::Refused(Refusal::NoAgent(_) | Refusal::NoSession(_) | Refusal::NoSwarm(_)) => {
-                (StatusCode::NOT_FOUND, "not_found")
-            }
+            Error::Refused(
+                Refusal::NoAgent(_)
+                | Refusal::NoSession(_)
+                | Refusal::NoSwarm(_)
+                | Refusal::NoSwarmSpec(_),
+            ) => (StatusCode::NOT_FOUND, "not_found"),
             Error::Refused(Refusal::SwarmMember(_)) => (StatusCode::CONFLICT, "swarm_member"),
             Error::Refused(Refusal::NoTool(_)) => {
                 (StatusCode::UNPROCESSABLE_ENTITY, "unknown_tool")
@@ -458,42 +475,87 @@ async fn cancel(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn create_swarm(project: Project, body: Bytes) -> Result<Response, Refused> {
-    let args: SwarmCreateArgs = Refused::args(&body)?;
-    let swarm = project.create_swarm(&args).await?;
-    Ok((StatusCode::CREATED, Json(swarm)).into_response())
+async fn list_swarm_specs(project: Project) -> Result<Json<Vec<SwarmSpecListOutputItem>>, Refused> {
+    Ok(Json(project.list_swarm_specs().await?))
 }
 
-async fn get_swarm(project: Project, Path(id): Path<String>) -> Result<Json<SwarmInfo>, Refused> {
-    Ok(Json(project.get_swarm(&id).await?))
+async fn put_swarm_spec(
+    project: Project,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> Result<Json<SwarmSpecListOutputItem>, Refused> {
+    let spec: SwarmSpec = Refused::args(&body)?;
+    project.put_swarm_spec(&name, &spec).await?;
+    Ok(Json(SwarmSpecListOutputItem { name, spec }))
 }
 
-async fn remove_swarm(project: Project, Path(id): Path<String>) -> Result<StatusCode, Refused> {
-    project.remove_swarm(&id).await?;
+async fn get_swarm_spec(
+    project: Project,
+    Path(name): Path<String>,
+) -> Result<Json<SwarmSpecListOutputItem>, Refused> {
+    let spec = project.get_swarm_spec(&name).await?;
+    Ok(Json(SwarmSpecListOutputItem { name, spec }))
+}
+
+async fn remove_swarm_spec(
+    project: Project,
+    Path(name): Path<String>,
+) -> Result<StatusCode, Refused> {
+    project.remove_swarm_spec(&name).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn cancel_swarm(project: Project, Path(id): Path<String>) -> Result<StatusCode, Refused> {
-    project.cancel_swarm(&id).await?;
+async fn create_swarm(project: Project, Path(name): Path<String>) -> Result<Response, Refused> {
+    let swarm = project.create_swarm(&name).await?;
+    Ok((StatusCode::CREATED, Json(swarm)).into_response())
+}
+
+async fn list_swarms(
+    project: Project,
+    Path(name): Path<String>,
+) -> Result<Json<Vec<SwarmInfo>>, Refused> {
+    Ok(Json(project.list_swarms(&name).await?))
+}
+
+async fn get_swarm(
+    project: Project,
+    Path((name, id)): Path<(String, String)>,
+) -> Result<Json<SwarmInfo>, Refused> {
+    Ok(Json(project.get_swarm(&name, &id).await?))
+}
+
+async fn remove_swarm(
+    project: Project,
+    Path((name, id)): Path<(String, String)>,
+) -> Result<StatusCode, Refused> {
+    project.remove_swarm(&name, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn cancel_swarm(
+    project: Project,
+    Path((name, id)): Path<(String, String)>,
+) -> Result<StatusCode, Refused> {
+    project.cancel_swarm(&name, &id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn post_swarm_message(
     project: Project,
-    Path(id): Path<String>,
+    Path((name, id)): Path<(String, String)>,
     body: Bytes,
 ) -> Result<Response, Refused> {
     let args: MessengerPostArgs = Refused::args(&body)?;
-    let message = project.post_swarm_message(&id, args).await?;
+    let message = project.post_swarm_message(&name, &id, args).await?;
     Ok((StatusCode::CREATED, Json(message)).into_response())
 }
 
 async fn read_swarm_messages(
     project: Project,
-    Path(id): Path<String>,
+    Path((name, id)): Path<(String, String)>,
     Query(args): Query<MessengerReadArgs>,
 ) -> Result<Json<MessengerReadOutput>, Refused> {
-    Ok(Json(project.read_swarm_messages(&id, &args)?))
+    Ok(Json(project.read_swarm_messages(&name, &id, &args)?))
 }
 
 async fn create_app_session(
@@ -549,8 +611,11 @@ async fn subscribe(
     ))
 }
 
-async fn subscribe_swarm(project: Project, Path(id): Path<String>) -> Result<Response, Refused> {
-    let events = project.subscribe_swarm(&id)?;
+async fn subscribe_swarm(
+    project: Project,
+    Path((name, id)): Path<(String, String)>,
+) -> Result<Response, Refused> {
+    let events = project.subscribe_swarm(&name, &id)?;
     Ok(event_stream(
         events.map(|event| (event.name(), event.data())),
     ))

@@ -18,6 +18,8 @@ pub enum Refusal {
     NoUser,
     /// No swarm is kept under this id.
     NoSwarm(String),
+    /// No swarm's spec is kept under this name.
+    NoSwarmSpec(String),
     /// The session of this id is a swarm's member, which is reached through its messenger.
     SwarmMember(String),
 }
@@ -33,6 +35,7 @@ impl fmt::Display for Refusal {
                 write!(f, "the models of '{org}' are not made with a client's key")
             }
             Refusal::NoSwarm(id) => write!(f, "there is no swarm '{id}'"),
+            Refusal::NoSwarmSpec(name) => write!(f, "there is no swarm spec '{name}'"),
             Refusal::SwarmMember(id) => write!(
                 f,
                 "the session '{id}' is a swarm's member: write to the swarm's messenger"

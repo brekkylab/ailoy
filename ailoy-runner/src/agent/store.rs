@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use ailoy_core::{
     agent::{AgentPutArgs, AgentState},
     message::Message,
-    swarm::{SwarmMessage, SwarmRecord},
+    swarm::{SwarmMessage, SwarmRecord, SwarmSpec},
     tool::MCPServerPutArgs,
     webhook::WebhookPutArgs,
 };
@@ -148,24 +148,47 @@ pub trait AgentStore: Send + Sync {
     /// Keep the webhook `name` no longer: `false` where none is kept under it.
     fn remove_webhook<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<bool>>;
 
-    /// Keep `swarm` under its id, in place of what is kept of it but its messages.
+    /// Keep `swarm` under its spec and id, in place of what is kept of it but its messages.
     fn put_swarm<'a>(&'a self, swarm: &'a SwarmRecord) -> BoxFuture<'a, Result<()>>;
 
-    /// Keep `message` after the messages kept of the swarm `id`.
+    /// Keep `message` after the messages kept of the swarm `id` of the spec `spec`.
     fn append_swarm_message<'a>(
         &'a self,
+        spec: &'a str,
         id: &'a str,
         message: &'a SwarmMessage,
     ) -> BoxFuture<'a, Result<()>>;
 
-    /// The swarm kept under `id`, and its messages in the order kept.
-    fn get_swarm<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<KeptSwarm>>>;
+    /// The swarm `id` of the spec `spec`, and its messages in the order kept.
+    fn get_swarm<'a>(
+        &'a self,
+        spec: &'a str,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<KeptSwarm>>>;
 
-    /// The id of every swarm kept.
-    fn list_swarms(&self) -> BoxFuture<'_, Result<Vec<String>>>;
+    /// The spec and id of every swarm kept.
+    fn list_swarms(&self) -> BoxFuture<'_, Result<Vec<(String, String)>>>;
 
-    /// Keep the swarm `id` no longer, nor its messages: `false` where none is kept under it.
-    fn remove_swarm<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<bool>>;
+    /// Keep the swarm `id` of the spec `spec` no longer, nor its messages: `false` where none
+    /// is kept.
+    fn remove_swarm<'a>(&'a self, spec: &'a str, id: &'a str) -> BoxFuture<'a, Result<bool>>;
+
+    /// Keep the swarm's spec `spec` under `name`, in place of one already there.
+    fn put_swarm_spec<'a>(
+        &'a self,
+        name: &'a str,
+        spec: &'a SwarmSpec,
+    ) -> BoxFuture<'a, Result<()>>;
+
+    /// The swarm's spec kept under `name`.
+    fn get_swarm_spec<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Option<SwarmSpec>>>;
+
+    /// Every swarm's spec kept, by name.
+    fn list_swarm_specs(&self) -> BoxFuture<'_, Result<Vec<(String, SwarmSpec)>>>;
+
+    /// Keep the swarm's spec `name` no longer, but the swarms made of it: `false` where none is
+    /// kept under it.
+    fn remove_swarm_spec<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<bool>>;
 }
 
 type Result<T> = anyhow::Result<T>;
@@ -180,8 +203,9 @@ pub struct MemoryStore {
     mcp_servers: Mutex<IndexMap<String, MCPServerPutArgs>>,
     model_keys: Mutex<IndexMap<String, String>>,
     webhooks: Mutex<IndexMap<String, WebhookPutArgs>>,
-    /// Each swarm, once put, and its messages, by its id.
-    swarms: Mutex<IndexMap<String, KeptInMemory>>,
+    /// Each swarm, once put, and its messages, by its spec and id.
+    swarms: Mutex<IndexMap<(String, String), KeptInMemory>>,
+    swarm_specs: Mutex<IndexMap<String, SwarmSpec>>,
 }
 
 /// A swarm kept in memory, once put, and its messages.
@@ -405,38 +429,73 @@ impl AgentStore for MemoryStore {
 
     fn put_swarm<'a>(&'a self, swarm: &'a SwarmRecord) -> BoxFuture<'a, Result<()>> {
         let mut swarms = self.swarms.lock().unwrap();
-        swarms.entry(swarm.id.clone()).or_default().0 = Some(swarm.clone());
+        let key = (swarm.spec.clone(), swarm.id.clone());
+        swarms.entry(key).or_default().0 = Some(swarm.clone());
         futures::future::ready(Ok(())).boxed()
     }
 
     fn append_swarm_message<'a>(
         &'a self,
+        spec: &'a str,
         id: &'a str,
         message: &'a SwarmMessage,
     ) -> BoxFuture<'a, Result<()>> {
         let mut swarms = self.swarms.lock().unwrap();
-        let kept = swarms.entry(id.to_owned()).or_default();
+        let kept = swarms.entry((spec.to_owned(), id.to_owned())).or_default();
         kept.1.push(message.clone());
         futures::future::ready(Ok(())).boxed()
     }
 
-    fn get_swarm<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<KeptSwarm>>> {
+    fn get_swarm<'a>(
+        &'a self,
+        spec: &'a str,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<KeptSwarm>>> {
         let swarms = self.swarms.lock().unwrap();
         let kept = swarms
-            .get(id)
+            .get(&(spec.to_owned(), id.to_owned()))
             .and_then(|(swarm, messages)| Some((swarm.clone()?, messages.clone())));
         futures::future::ready(Ok(kept)).boxed()
     }
 
-    fn list_swarms(&self) -> BoxFuture<'_, Result<Vec<String>>> {
+    fn list_swarms(&self) -> BoxFuture<'_, Result<Vec<(String, String)>>> {
         let swarms = self.swarms.lock().unwrap();
         let put = swarms.iter().filter(|(_, (swarm, _))| swarm.is_some());
-        let ids = put.map(|(id, _)| id.clone()).collect();
-        futures::future::ready(Ok(ids)).boxed()
+        let keys = put.map(|(key, _)| key.clone()).collect();
+        futures::future::ready(Ok(keys)).boxed()
     }
 
-    fn remove_swarm<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<bool>> {
-        let removed = self.swarms.lock().unwrap().shift_remove(id);
+    fn remove_swarm<'a>(&'a self, spec: &'a str, id: &'a str) -> BoxFuture<'a, Result<bool>> {
+        let key = (spec.to_owned(), id.to_owned());
+        let removed = self.swarms.lock().unwrap().shift_remove(&key);
+        futures::future::ready(Ok(removed.is_some())).boxed()
+    }
+
+    fn put_swarm_spec<'a>(
+        &'a self,
+        name: &'a str,
+        spec: &'a SwarmSpec,
+    ) -> BoxFuture<'a, Result<()>> {
+        let mut specs = self.swarm_specs.lock().unwrap();
+        specs.insert(name.to_owned(), spec.clone());
+        futures::future::ready(Ok(())).boxed()
+    }
+
+    fn get_swarm_spec<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Option<SwarmSpec>>> {
+        let spec = self.swarm_specs.lock().unwrap().get(name).cloned();
+        futures::future::ready(Ok(spec)).boxed()
+    }
+
+    fn list_swarm_specs(&self) -> BoxFuture<'_, Result<Vec<(String, SwarmSpec)>>> {
+        let specs = self.swarm_specs.lock().unwrap();
+        let listed = specs
+            .iter()
+            .map(|(name, spec)| (name.clone(), spec.clone()));
+        futures::future::ready(Ok(listed.collect())).boxed()
+    }
+
+    fn remove_swarm_spec<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<bool>> {
+        let removed = self.swarm_specs.lock().unwrap().shift_remove(name);
         futures::future::ready(Ok(removed.is_some())).boxed()
     }
 }
