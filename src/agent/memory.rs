@@ -520,11 +520,7 @@ mod tests {
 
     /// One call of the tool, which needs no sandbox.
     async fn call(func: &ToolFunc, args: Value) -> Value {
-        let output = func
-            .call(args, "1", crate::tool::ToolEnv::new(None, None))
-            .next()
-            .await
-            .unwrap();
+        let output = func.call_pure(args, "1").next().await.unwrap();
         value(&output.message)
     }
 

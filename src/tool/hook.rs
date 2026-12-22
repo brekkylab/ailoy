@@ -1,12 +1,9 @@
 //! What a host decides of each tool call an agent makes: whether it runs (a [`ToolPreHook`]), and
 //! what its result says once it has (a [`ToolPostHook`]).
 //!
-//! An agent is given an ordered list of each. Before a call runs — the sandbox tools included — its
-//! [`ToolPreHook`]s are asked in order; the first to deny stops it, and the denial is the call's
-//! result, so the model gets one result per call as ever and can change course. The result of a
-//! call that ran passes through each [`ToolPostHook`] in order before it reaches the history. A
-//! hook that cares about only one phase implements only that trait; one that needs both, and to
-//! share state across them, implements both and is registered in both lists.
+//! An agent is given an ordered list of each, asked of every call, the sandbox tools' included. A
+//! refused call still gets one result, the refusal, so the model can change course. A hook that
+//! needs both phases implements both traits and is registered in both lists.
 
 use futures::future::BoxFuture;
 
@@ -46,21 +43,24 @@ pub enum ToolVerdict {
     Deny(String),
 }
 
-/// A host's say over whether an agent's tool call runs. Its hooks run in order before the tool,
-/// and the first [`ToolVerdict::Deny`] stops the call. May wait, on an operator for one.
+/// A host's say over whether an agent's tool call runs. Its hooks are asked in order before the
+/// tool runs, and the first [`ToolVerdict::Deny`] stops the call. May wait, on an operator for one.
+/// A hook that panics refuses the call.
 pub trait ToolPreHook: Send + Sync {
-    /// Whether `call` runs. `env` is what the call would run with — the same
-    /// [`ToolEnv`] the tool gets — so the hook can read the run's
-    /// [`context`](ToolEnv::context) and decide by it.
+    /// Whether `call` runs. `env` is what the call would run with, lent until this returns: what
+    /// the future needs of it, such as the run's [`context`](ToolEnv::context), is cloned out first.
     fn before(&self, call: &ToolCall, env: ToolEnv<'_>) -> BoxFuture<'static, ToolVerdict>;
 }
 
-/// A host's say over what an agent's tool result says. Its hooks run in order on the result of a
-/// call that ran, each rewriting it. Not asked of a call a [`ToolPreHook`] refused. May wait.
+/// A host's say over what an agent's tool result says. Its hooks run in order, each on what the
+/// last returned, for every call no [`ToolPreHook`] refused, one that failed included. May wait.
+/// A hook that panics leaves the result as it was.
+///
+/// The first hook is given the tool's result whole: long text is cut and large images are scaled
+/// down after the last one.
 pub trait ToolPostHook: Send + Sync {
-    /// The result `call` gives the model, from the one it was handed. `env` is the same
-    /// [`ToolEnv`] the call ran with, so the hook can read the run's
-    /// [`context`](ToolEnv::context) and rewrite by it.
+    /// The result `call` gives the model, from the one it was handed. It answers `call` whatever
+    /// id and role the message has. `env` is what the call ran with, lent until this returns.
     fn after(
         &self,
         call: &ToolCall,

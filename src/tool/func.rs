@@ -18,9 +18,9 @@ pub(crate) fn tool_error(id: String, reason: impl std::fmt::Display) -> Message 
         .with_id(id)
 }
 
-/// What ailoy lends a tool for the span of one call, and lends its hooks too. Each borrow
-/// lives as long as the returned stream. A tool or hook reads whichever it needs; one that
-/// needs a resource it is not given reports its own error.
+/// What an agent lends a tool, and the hooks around it, for one call: its sandbox and the run's
+/// context. Each reads what it needs; a tool that needs something it was not lent reports that as
+/// its own error.
 #[derive(Clone, Copy)]
 pub struct ToolEnv<'a> {
     sandbox: Option<&'a Sandbox>,
@@ -28,10 +28,20 @@ pub struct ToolEnv<'a> {
 }
 
 impl<'a> ToolEnv<'a> {
-    pub(crate) fn new(
-        sandbox: Option<&'a Sandbox>,
-        context: Option<&'a (dyn Any + Send + Sync)>,
-    ) -> Self {
+    /// The env of a call made outside an agent's run, as in a test of a tool or a hook.
+    ///
+    /// ```
+    /// # futures::executor::block_on(async {
+    /// use ailoy::{datatype::Value, tool::ToolEnv, tool_func};
+    /// use futures::StreamExt as _;
+    ///
+    /// let echo = tool_func!(|args: Value| -> Value { args });
+    /// let env = ToolEnv::new(None, None);
+    /// let output = echo.call(Value::bool(true), "call-1", env).next().await.unwrap();
+    /// assert_eq!(output.message.contents[0].as_value(), Some(&Value::bool(true)));
+    /// # });
+    /// ```
+    pub fn new(sandbox: Option<&'a Sandbox>, context: Option<&'a (dyn Any + Send + Sync)>) -> Self {
         Self { sandbox, context }
     }
 
@@ -40,14 +50,15 @@ impl<'a> ToolEnv<'a> {
         self.sandbox
     }
 
-    /// The embedder's per-run context, downcast to `T`; opaque to ailoy. `None` if unset or not a `T`.
+    /// The context the run was given ([`Agent::run_with_ctx`](crate::agent::Agent::run_with_ctx)),
+    /// as a `T`. `None` if the run has none, or it is not a `T`.
     pub fn context<T: Any>(&self) -> Option<&'a T> {
-        self.context.and_then(|e| e.downcast_ref::<T>())
+        self.context.and_then(|c| c.downcast_ref::<T>())
     }
 }
 
-/// A tool body: it takes the call's arguments, its id, and a [`ToolEnv`] it reads the
-/// sandbox and embedder context from. The returned stream borrows the env.
+/// A tool body: it takes the call's arguments, its id and its [`ToolEnv`], which the returned
+/// stream may borrow from.
 #[rustfmt::skip]
 type ToolFn =
     dyn for<'a> Fn(Value, String, ToolEnv<'a>) -> BoxStream<'a, MessageOutput> + Send + Sync;
@@ -62,8 +73,8 @@ impl ToolFunc {
     /// closure reads what it needs (`env.sandbox()`, `env.context::<T>()`) and reports its own
     /// error when a resource it needs is absent.
     ///
-    /// Prefer the [`crate::tool_func!`] macro; use `new` directly for a tool that reads the
-    /// embedder's [`context`](ToolEnv::context).
+    /// Prefer the [`crate::tool_func!`] macro; use `new` directly for a tool that reads the run's
+    /// [`context`](ToolEnv::context).
     pub fn new<F>(f: F) -> Self
     where
         F: for<'a> Fn(Value, String, ToolEnv<'a>) -> BoxStream<'a, MessageOutput>
@@ -109,8 +120,8 @@ impl ToolFunc {
         (self.f)(args, id.into(), env)
     }
 
-    /// Invoke the tool with an empty env (no sandbox, no context); a tool that needs one reports
-    /// its own error. Convenience for pure tools, chiefly in tests.
+    /// Invoke the tool with no sandbox and no context; a tool that needs either reports that as
+    /// its own error.
     pub fn call_pure(
         &self,
         args: Value,
@@ -604,22 +615,14 @@ mod tests {
         });
         let data = Value::string("error: this is data");
         for tool in [sync, late] {
-            let failed = tool
-                .call(Value::Null, "bad", ToolEnv::new(None, None))
-                .next()
-                .await
-                .unwrap();
+            let failed = tool.call_pure(Value::Null, "bad").next().await.unwrap();
             assert_eq!(failed.message.role, Role::Tool);
             assert_eq!(failed.message.id.as_deref(), Some("bad"));
             assert_eq!(
                 failed.message.contents[0].as_text(),
                 Some("error: missing input")
             );
-            let output = tool
-                .call(data.clone(), "ok", ToolEnv::new(None, None))
-                .next()
-                .await
-                .unwrap();
+            let output = tool.call_pure(data.clone(), "ok").next().await.unwrap();
             assert_eq!(output.message.contents[0].as_value(), Some(&data));
         }
     }
@@ -629,7 +632,7 @@ mod tests {
         let with_sandbox =
             tool_func!(|_args: Value, _sandbox: &Sandbox| -> Value { Value::bool(true) });
         let out = with_sandbox
-            .call(Value::object_empty(), "call-1", ToolEnv::new(None, None))
+            .call_pure(Value::object_empty(), "call-1")
             .next()
             .await
             .unwrap();
