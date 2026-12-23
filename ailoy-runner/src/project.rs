@@ -13,8 +13,8 @@ use std::{
 
 use ailoy_core::{
     agent::{
-        AgentListOutputItem, AgentPutArgs, AgentState, AgentVersionListOutputItem, Refusal,
-        SandboxSpec, SessionEvent, SessionListOutputItem,
+        AgentListOutputItem, AgentPutArgs, AgentState, AgentVersionListOutputItem, HistoryPage,
+        HistoryQuery, Refusal, SandboxSpec, SessionEvent, SessionListOutputItem,
     },
     message::{Message, MessageDeltaOutput, Role as MessageRole},
     model::{ModelKeyProvider, ModelListOutputItem, ThinkingEffort},
@@ -910,6 +910,18 @@ impl Project {
         Ok(session.ok_or_else(|| Refusal::NoSession(id.to_owned()))?)
     }
 
+    /// The messages of the session `id`'s history, of the agent `agent`, that `query` asks for:
+    /// those kept, which a subscriber is told of by [`SessionEvent::Kept`].
+    pub async fn get_history(
+        &self,
+        agent: &str,
+        id: &str,
+        query: &HistoryQuery,
+    ) -> Result<HistoryPage, Error> {
+        let session = self.get_session(agent, id).await?;
+        Ok(query.page(&session.state.history))
+    }
+
     /// Run the session `id` of the agent `agent` as the agent's version `version` from its next
     /// turn on, answering its state: refused while it has a turn running. Its sandbox stays as
     /// it was made.
@@ -950,6 +962,17 @@ impl Project {
         }
         self.events.close(id);
         Ok(())
+    }
+
+    /// Tell of each message of `history`, the session `id`'s as stored, from the position `from`.
+    fn tell_kept(&self, id: &str, history: &[Message], from: usize) {
+        for (seq, message) in history.iter().enumerate().skip(from) {
+            let kept = SessionEvent::Kept {
+                seq: seq as u64,
+                message: message.clone(),
+            };
+            self.events.publish(id, kept);
+        }
     }
 
     /// What happens in the session `id` of the agent `agent` from now, whoever begins its
@@ -1198,7 +1221,10 @@ impl Project {
         let (keeps, mut kept) = futures::channel::mpsc::unbounded::<Keep>();
         let keeper = {
             let (store, agent, id) = (self.store.clone(), agent.to_owned(), id.clone());
+            let project = self.clone();
             let mut queued = session.state.queue.len();
+            // How much of the history is told kept.
+            let mut told = session.state.history.len();
             tokio::spawn(async move {
                 while let Some(keep) = kept.next().await {
                     let state = match keep {
@@ -1218,7 +1244,11 @@ impl Project {
                     };
                     session.state = state;
                     match store.update_session(&agent, &session).await {
-                        Ok(true) => {}
+                        Ok(true) => {
+                            let history = &session.state.history;
+                            project.tell_kept(&id, history, told);
+                            told = history.len();
+                        }
                         // Removed while its turn ran: it stays removed.
                         Ok(false) => break,
                         Err(e) => log::warn!("keeping the session '{id}': {e:#}"),
@@ -1453,11 +1483,14 @@ impl Project {
             let unanswered = !(session.state.history.iter())
                 .any(|m| m.role == MessageRole::Tool && m.id.as_deref() == Some(&call));
             if unanswered && !turns.contains_key(id) {
+                let from = session.state.history.len();
                 close_dangling_calls(&mut session.state.history);
                 self.store()
                     .update_session(agent, &session)
                     .await
                     .map_err(Error::Store)?;
+                let history = &session.state.history;
+                self.tell_kept(id, history, from);
             }
         }
         let message = completion_message(&call, &open.name, answer);

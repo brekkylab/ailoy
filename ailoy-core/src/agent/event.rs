@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::message::MessageDeltaOutput;
+use crate::message::{Message, MessageDeltaOutput};
 
 /// What happens in a session, as one subscribed to it is told: over a server, an event of the
 /// stream each, [`name`](Self::name)d but for a turn's output, with [`data`](Self::data).
@@ -21,6 +21,8 @@ pub enum SessionEvent {
     TurnStarted { requests: Vec<String> },
     /// The turn running took the messages of `requests`, sent while it ran.
     Took { requests: Vec<String> },
+    /// The history keeps `message` for good at `seq`, its position there, which stays its own.
+    Kept { seq: u64, message: Message },
     /// What a turn produced: the model's output as it is generated, and each tool's result and
     /// each message the turn took as it ran, whole.
     Output(MessageDeltaOutput),
@@ -53,6 +55,7 @@ impl SessionEvent {
             SessionEvent::Snapshot { .. } => Some("snapshot"),
             SessionEvent::TurnStarted { .. } => Some("turn_started"),
             SessionEvent::Took { .. } => Some("took"),
+            SessionEvent::Kept { .. } => Some("kept"),
             SessionEvent::Output(_) => None,
             SessionEvent::Waiting(_) => Some("waiting"),
             SessionEvent::TurnEnded => Some("turn_ended"),
@@ -66,6 +69,7 @@ impl SessionEvent {
             SessionEvent::Snapshot { running, partial } => {
                 json!({"running": running, "partial": partial})
             }
+            SessionEvent::Kept { seq, message } => json!({"seq": seq, "message": message}),
             SessionEvent::TurnStarted { requests } | SessionEvent::Took { requests } => {
                 json!({"requests": requests})
             }
@@ -94,6 +98,10 @@ impl SessionEvent {
             Some("snapshot") => SessionEvent::Snapshot {
                 running: data["running"].as_bool().unwrap_or_default(),
                 partial: serde_json::from_value(data["partial"].clone()).ok(),
+            },
+            Some("kept") => SessionEvent::Kept {
+                seq: data["seq"].as_u64()?,
+                message: serde_json::from_value(data["message"].clone()).ok()?,
             },
             Some("turn_started") => SessionEvent::TurnStarted {
                 requests: requests("requests"),

@@ -13,7 +13,7 @@ use http_over_x::{Error, Members, full, http, json, refused};
 use sse_stream::SseStream;
 
 use crate::{
-    agent::{Accepted, SessionEvent},
+    agent::{Accepted, HistoryPage, HistoryQuery, SessionEvent},
     message::{Message, MessageDeltaOutput},
 };
 
@@ -82,6 +82,69 @@ fn run_stream<'a>(
                 }
             }
         }
+    }
+}
+
+/// The session at `path`, through `inner`, from the message after the position `after`, or
+/// its first: as [`session_events`], each message of its history, from the history read, then as
+/// it is kept, as [`SessionEvent::Kept`], once each and in order. Subscribed again, and the
+/// history read from the last message given, as its events end; each subscription begins with
+/// its [`SessionEvent::Snapshot`]. Ends on the error a subscription is refused with, as for the
+/// session removed.
+///
+/// The history is read once the subscription is in place, and a message is told kept once the
+/// history has it: each comes in the one, the other, or both.
+fn follow<'a>(
+    inner: &'a http_over_x::Client,
+    path: String,
+    after: Option<u64>,
+) -> impl Stream<Item = Result<SessionEvent, Error>> + Send + 'a {
+    async_stream::try_stream! {
+        let mut last = after;
+        loop {
+            let mut events = Box::pin(session_events(inner, format!("{path}/events")));
+            match events.next().await {
+                Some(Ok(snapshot @ SessionEvent::Snapshot { .. })) => yield snapshot,
+                Some(Err(e)) => Err(e)?,
+                _ => Err(Error::Transport(format!("no snapshot from {path}/events")))?,
+            }
+            loop {
+                let query = HistoryQuery { after: last, ..HistoryQuery::default() };
+                let page: HistoryPage = inner.get(&history_path(&path, &query)).await?;
+                for kept in page.messages {
+                    last = Some(kept.seq);
+                    yield SessionEvent::Kept { seq: kept.seq, message: kept.message };
+                }
+                if page.next.is_none() {
+                    break;
+                }
+            }
+            while let Some(Ok(event)) = events.next().await {
+                if let SessionEvent::Kept { seq, .. } = &event {
+                    if last.is_some_and(|last| *seq <= last) {
+                        continue;
+                    }
+                    last = Some(*seq);
+                }
+                yield event;
+            }
+        }
+    }
+}
+
+/// The path of the history of the session at `path`, as `query` asks for it.
+fn history_path(path: &str, query: &HistoryQuery) -> String {
+    let fields = [
+        ("after", query.after.map(|n| n.to_string())),
+        ("before", query.before.map(|n| n.to_string())),
+        ("limit", query.limit.map(|n| n.to_string())),
+    ];
+    let fields: Vec<_> = (fields.into_iter())
+        .filter_map(|(name, value)| Some(format!("{name}={}", value?)))
+        .collect();
+    match fields.is_empty() {
+        true => format!("{path}/history"),
+        false => format!("{path}/history?{}", fields.join("&")),
     }
 }
 

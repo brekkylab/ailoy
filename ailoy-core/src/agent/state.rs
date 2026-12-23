@@ -168,3 +168,97 @@ pub struct SessionListOutputItem {
     /// How many messages its history has.
     pub message_count: usize,
 }
+
+/// Which messages of a session's history to answer, by their positions in it, which stay
+/// theirs: `GET /sessions/{id}/history`'s query.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+pub struct HistoryQuery {
+    /// Those after this position; from the first, unless given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<u64>,
+
+    /// Those before this position, the last of them: to page back from the latest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<u64>,
+
+    /// How many at most: [`HistoryQuery::LIMIT`], unless given, and never more than
+    /// [`HistoryQuery::MAX_LIMIT`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+impl HistoryQuery {
+    pub const LIMIT: usize = 100;
+    pub const MAX_LIMIT: usize = 1000;
+
+    /// Those after the position `after`.
+    pub fn after(after: u64) -> Self {
+        Self {
+            after: Some(after),
+            ..Self::default()
+        }
+    }
+
+    /// The last of them all.
+    pub fn latest() -> Self {
+        Self::before(u64::MAX)
+    }
+
+    /// The last of those before the position `before`.
+    pub fn before(before: u64) -> Self {
+        Self {
+            before: Some(before),
+            ..Self::default()
+        }
+    }
+
+    pub fn limit(mut self, limit: usize) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+
+    /// The page of `history` this asks for.
+    pub fn page(&self, history: &[Message]) -> HistoryPage {
+        let limit = (self.limit.unwrap_or(Self::LIMIT)).clamp(1, Self::MAX_LIMIT);
+        let at = |seq: u64| usize::try_from(seq).unwrap_or(usize::MAX);
+        let low = self.after.map_or(0, |after| at(after).saturating_add(1));
+        let high = self.before.map_or(history.len(), at).min(history.len());
+        if low >= high {
+            return HistoryPage::default();
+        }
+        let (from, to, next) = match self.before {
+            Some(_) => {
+                let from = high.saturating_sub(limit).max(low);
+                (from, high, (from > low).then_some(from as u64))
+            }
+            None => {
+                let to = (low + limit).min(high);
+                (low, to, (to < high).then(|| to as u64 - 1))
+            }
+        };
+        let messages = (history[from..to].iter().zip(from..))
+            .map(|(message, seq)| KeptMessage {
+                seq: seq as u64,
+                message: message.clone(),
+            })
+            .collect();
+        HistoryPage { messages, next }
+    }
+}
+
+/// A message of a session's history, with its position there.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct KeptMessage {
+    pub seq: u64,
+    pub message: Message,
+}
+
+/// Messages of a session's history, as [`HistoryQuery`] asks for them, in order.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+pub struct HistoryPage {
+    pub messages: Vec<KeptMessage>,
+
+    /// Where more are, as the next query's `after`, or its `before` for one that paged back:
+    /// none where no more are.
+    pub next: Option<u64>,
+}

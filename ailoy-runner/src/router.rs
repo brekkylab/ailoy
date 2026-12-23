@@ -9,8 +9,8 @@ use std::{convert::Infallible, sync::Arc};
 use ailoy_core::{
     agent::{
         Accepted, AgentListOutputItem, AgentPutArgs, AgentState, AgentVersionListOutputItem,
-        AppSessionCreateArgs, DEFAULT_PROJECT, PROJECT_HEADER, Refusal, SessionCreateArgs,
-        SessionListOutputItem, SessionVersionArgs,
+        AppSessionCreateArgs, DEFAULT_PROJECT, HistoryPage, HistoryQuery, PROJECT_HEADER, Refusal,
+        SessionCreateArgs, SessionListOutputItem, SessionVersionArgs,
     },
     message::{Message, Role as MessageRole},
     model::{
@@ -26,7 +26,7 @@ use ailoy_core::{
 use axum::{
     Json, Router,
     body::{Body, Bytes},
-    extract::{FromRequestParts, Path, State},
+    extract::{FromRequestParts, Path, Query, State, rejection::QueryRejection},
     http::{HeaderMap, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -54,6 +54,7 @@ pub fn router(projects: Arc<Projects>) -> Router {
         )
         .route("/sessions/{id}/cancel", post(cancel_app))
         .route("/sessions/{id}/events", get(subscribe_app))
+        .route("/sessions/{id}/history", get(get_app_history))
         .with_state(projects)
 }
 
@@ -107,6 +108,7 @@ pub fn admin_router(projects: Arc<Projects>) -> Router {
         )
         .route("/agents/{name}/sessions/{id}/cancel", post(cancel))
         .route("/agents/{name}/sessions/{id}/events", get(subscribe))
+        .route("/agents/{name}/sessions/{id}/history", get(get_history))
         .route(
             "/agents/{name}/sessions/{id}/version",
             post(set_session_version),
@@ -128,6 +130,13 @@ impl Refused {
     fn args<T: serde::de::DeserializeOwned>(body: &Bytes) -> Result<T, Refused> {
         http_over_x::from_body(body)
             .map_err(|why| Refused::new(StatusCode::BAD_REQUEST, "invalid_args", why))
+    }
+
+    /// The query a request's URL holds.
+    fn query<T>(query: Result<Query<T>, QueryRejection>) -> Result<T, Refused> {
+        query
+            .map(|Query(query)| query)
+            .map_err(|why| Refused::new(StatusCode::BAD_REQUEST, "invalid_args", why.body_text()))
     }
 }
 
@@ -553,6 +562,27 @@ async fn subscribe_app(
     let user = project.app_user(bearer(&headers)).await?;
     let agent = project.agent_of(&user, &id).await?;
     Ok(event_stream(project.subscribe(&agent, &id).await?))
+}
+
+async fn get_history(
+    project: Project,
+    Path((agent, id)): Path<(String, String)>,
+    query: Result<Query<HistoryQuery>, QueryRejection>,
+) -> Result<Json<HistoryPage>, Refused> {
+    let query = Refused::query(query)?;
+    Ok(Json(project.get_history(&agent, &id, &query).await?))
+}
+
+async fn get_app_history(
+    project: Project,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    query: Result<Query<HistoryQuery>, QueryRejection>,
+) -> Result<Json<HistoryPage>, Refused> {
+    let query = Refused::query(query)?;
+    let user = project.app_user(bearer(&headers)).await?;
+    let agent = project.agent_of(&user, &id).await?;
+    Ok(Json(project.get_history(&agent, &id, &query).await?))
 }
 
 /// `events` as an event stream, open until they end: each an event of its name, a turn's
@@ -1972,12 +2002,17 @@ pub(crate) mod tests {
         assert_eq!(taken_by(&taken, 1, "s").await.len(), 1);
     }
 
-    /// The names of the first `count` events of `events`, a turn's output as `output`.
+    /// The names of the first `count` events of `events` but the messages kept, a turn's output
+    /// as `output`.
     async fn first_events(
         events: impl futures::Stream<Item = Result<SessionEvent, ailoy_core::Error>>,
         count: usize,
     ) -> Vec<&'static str> {
         let events = events
+            .filter(|event| {
+                let kept = matches!(event, Ok(SessionEvent::Kept { .. }));
+                futures::future::ready(!kept)
+            })
             .take(count)
             .map(|event| event.unwrap().name().unwrap_or("output"));
         let waited = tokio::time::timeout(std::time::Duration::from_secs(5), events.collect());
@@ -2098,6 +2133,7 @@ pub(crate) mod tests {
                 SessionEvent::TurnStarted { requests } => format!("started {}", requests.join(",")),
                 SessionEvent::Output(_) => "output".to_owned(),
                 SessionEvent::TurnEnded => "ended".to_owned(),
+                SessionEvent::Kept { .. } => continue,
                 other => format!("{other:?}"),
             });
         }

@@ -9,8 +9,9 @@ use http_over_x::{
 
 use crate::{
     agent::{
-        AgentListOutputItem, AgentPutArgs, AgentState, AgentVersionListOutputItem, PROJECT_HEADER,
-        SessionCreateArgs, SessionEvent, SessionListOutputItem, SessionVersionArgs,
+        AgentListOutputItem, AgentPutArgs, AgentState, AgentVersionListOutputItem, HistoryPage,
+        HistoryQuery, PROJECT_HEADER, SessionCreateArgs, SessionEvent, SessionListOutputItem,
+        SessionVersionArgs,
     },
     message::{Message, MessageDeltaOutput},
     model::{ModelKeyPutArgs, ModelListOutputItem},
@@ -385,6 +386,34 @@ impl Client {
         let (agent, id) = (segment(agent.as_ref()), segment(id.as_ref()));
         let path = format!("/agents/{agent}/sessions/{id}/events");
         super::session_events(&self.inner, path)
+    }
+
+    /// The messages of the history of the session `id` of the agent `agent` that `query` asks
+    /// for, with their positions there.
+    pub async fn get_history(
+        &self,
+        agent: impl AsRef<str>,
+        id: impl AsRef<str>,
+        query: &HistoryQuery,
+    ) -> Result<HistoryPage, Error> {
+        let (agent, id) = (segment(agent.as_ref()), segment(id.as_ref()));
+        let path = format!("/agents/{agent}/sessions/{id}");
+        self.inner.get(&super::history_path(&path, query)).await
+    }
+
+    /// The session `id` of the agent `agent` as [`subscribe_session`](Self::subscribe_session)
+    /// streams it, with each message of its history after the position `after`, or from its
+    /// first, as [`SessionEvent::Kept`], once each and in order: those kept already, then each
+    /// as it is kept. Subscribed again from the last message given as the subscription ends,
+    /// each time beginning with its snapshot, until the session is removed.
+    pub fn follow_session<'a>(
+        &'a self,
+        agent: impl AsRef<str>,
+        id: impl AsRef<str>,
+        after: Option<u64>,
+    ) -> impl Stream<Item = Result<SessionEvent, Error>> + Send + 'a {
+        let (agent, id) = (segment(agent.as_ref()), segment(id.as_ref()));
+        super::follow(&self.inner, format!("/agents/{agent}/sessions/{id}"), after)
     }
 
     /// [`run_stream`](Self::run_stream), the turn the session has running cancelled first: its

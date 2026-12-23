@@ -2,7 +2,7 @@ use futures::Stream;
 use http_over_x::{Auth, Error, http::HeaderMap, segment};
 
 use crate::{
-    agent::{AgentState, AppSessionCreateArgs, SessionEvent},
+    agent::{AgentState, AppSessionCreateArgs, HistoryPage, HistoryQuery, SessionEvent},
     message::{Message, MessageDeltaOutput},
 };
 
@@ -102,6 +102,25 @@ impl AppClient {
     /// no turn running too, until dropped or the session is removed.
     pub fn subscribe<'a>(&'a self) -> impl Stream<Item = Result<SessionEvent, Error>> + Send + 'a {
         super::session_events(self.inner(), format!("{}/events", self.path()))
+    }
+
+    /// The messages of the session's history that `query` asks for, with their positions there.
+    pub async fn get_history(&self, query: &HistoryQuery) -> Result<HistoryPage, Error> {
+        (self.inner())
+            .get(&super::history_path(&self.path(), query))
+            .await
+    }
+
+    /// The session as [`subscribe`](Self::subscribe) streams it, with each message of its
+    /// history after the position `after`, or from its first, as [`SessionEvent::Kept`], once
+    /// each and in order: those kept already, then each as it is kept. Subscribed again from
+    /// the last message given as the subscription ends, each time beginning with its snapshot,
+    /// until the session is removed.
+    pub fn follow<'a>(
+        &'a self,
+        after: Option<u64>,
+    ) -> impl Stream<Item = Result<SessionEvent, Error>> + Send + 'a {
+        super::follow(self.inner(), self.path(), after)
     }
 
     /// [`run_stream`](Self::run_stream), the turn the session has running cancelled first: its
