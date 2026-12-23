@@ -152,6 +152,10 @@ mod tests {
                 running: true,
                 partial: None,
             },
+            SessionEvent::Kept {
+                seq: 4,
+                message: Message::new(Role::User).with_contents([Part::text("ping")]),
+            },
             SessionEvent::TurnStarted {
                 requests: vec!["r1".to_owned()],
             },

@@ -262,3 +262,48 @@ pub struct HistoryPage {
     /// none where no more are.
     pub next: Option<u64>,
 }
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    fn seqs(page: &HistoryPage) -> Vec<u64> {
+        page.messages.iter().map(|kept| kept.seq).collect()
+    }
+
+    #[test]
+    fn test_pages_forward_and_back() {
+        let history: Vec<_> = (0..5)
+            .map(|i| {
+                Message::new(crate::message::Role::User)
+                    .with_contents([crate::message::Part::text(i.to_string())])
+            })
+            .collect();
+        let page = HistoryQuery::default().limit(2).page(&history);
+        assert_eq!((seqs(&page), page.next), (vec![0, 1], Some(1)));
+        let page = HistoryQuery::after(1).limit(2).page(&history);
+        assert_eq!((seqs(&page), page.next), (vec![2, 3], Some(3)));
+        let page = HistoryQuery::after(3).limit(2).page(&history);
+        assert_eq!((seqs(&page), page.next), (vec![4], None));
+        let page = HistoryQuery::after(4).page(&history);
+        assert_eq!((seqs(&page), page.next), (vec![], None));
+
+        let page = HistoryQuery::before(5).limit(2).page(&history);
+        assert_eq!((seqs(&page), page.next), (vec![3, 4], Some(3)));
+        let page = HistoryQuery::before(1).limit(2).page(&history);
+        assert_eq!((seqs(&page), page.next), (vec![0], None));
+        let page = HistoryQuery {
+            after: Some(0),
+            before: Some(4),
+            limit: Some(2),
+        }
+        .page(&history);
+        assert_eq!((seqs(&page), page.next), (vec![2, 3], Some(2)));
+        let page = HistoryQuery::latest().limit(2).page(&history);
+        assert_eq!((seqs(&page), page.next), (vec![3, 4], Some(3)));
+        let page = HistoryQuery::after(u64::MAX).page(&history);
+        assert_eq!((seqs(&page), page.next), (vec![], None));
+        let page = HistoryQuery::before(9).limit(0).page(&history);
+        assert_eq!((seqs(&page), page.next), (vec![4], Some(4)));
+    }
+}

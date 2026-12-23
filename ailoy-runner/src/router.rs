@@ -653,7 +653,7 @@ async fn turn(
 pub(crate) mod tests {
     use ailoy_core::{
         AppClient, Client,
-        agent::{AgentSpec, SandboxSpec, SessionEvent},
+        agent::{AgentSpec, KeptMessage, SandboxSpec, SessionEvent},
         message::{FinishReason, MessageDeltaOutput, MessageOutput, Part, Role, into_messages},
         model::{LangModelOptions, ModelKeyProvider, ThinkingEffort},
         tool::ToolDescBuilder,
@@ -2145,6 +2145,195 @@ pub(crate) mod tests {
             ]
         };
         assert_eq!(told, [turn("r1"), turn("r2")].concat());
+    }
+
+    /// Each message the history keeps is told at its position, which the history read after
+    /// has; a turn that fails before its model's first message tells none of what it began
+    /// with, which it takes back out.
+    #[tokio::test]
+    async fn test_each_message_kept_is_told_at_its_position_in_the_history() {
+        let project = parrots(AgentSpec::new("parrot/x").tool("wait"), None);
+        let client = Client::embed(admin_router(one(project.clone())));
+        let id = client
+            .create_session("p", &SessionCreateArgs::new())
+            .await
+            .unwrap()
+            .id;
+        let mut events = Box::pin(client.subscribe_session("p", &id));
+        assert!(matches!(
+            events.next().await,
+            Some(Ok(SessionEvent::Snapshot { .. }))
+        ));
+        let wait = Message::new(Role::User).with_contents([Part::text("wait")]);
+        for query in [ping(), wait] {
+            let outcomes: Vec<_> = client.run_stream("p", &id, &query).collect().await;
+            assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+        }
+        let mut told = Vec::new();
+        let mut ended = 0;
+        while ended < 2 {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.next());
+            match event.await.unwrap().unwrap().unwrap() {
+                SessionEvent::Kept { seq, message } => told.push((seq, message)),
+                SessionEvent::TurnEnded => ended += 1,
+                _ => {}
+            }
+        }
+        let history = client.get_session("p", &id).await.unwrap().history;
+        let positions: Vec<u64> = told.iter().map(|(seq, _)| *seq).collect();
+        assert_eq!(positions, (0..history.len() as u64).collect::<Vec<_>>());
+        for ((_, message), kept) in told.iter().zip(&history) {
+            assert_eq!(
+                serde_json::to_value(message).unwrap(),
+                serde_json::to_value(kept).unwrap()
+            );
+        }
+
+        // A turn whose model fails tells of none of what it began with.
+        let args = AgentPutArgs::new(AgentSpec::new("parrot/fails"));
+        client.put_agent("q", &args).await.unwrap();
+        let id = client
+            .create_session("q", &SessionCreateArgs::new())
+            .await
+            .unwrap()
+            .id;
+        let mut events = Box::pin(client.subscribe_session("q", &id));
+        // The snapshot comes once the subscription is in place.
+        assert!(matches!(
+            events.next().await,
+            Some(Ok(SessionEvent::Snapshot { .. }))
+        ));
+        let outcomes: Vec<_> = client.run_stream("q", &id, &ping()).collect().await;
+        assert!(outcomes.iter().any(Result::is_err), "{outcomes:?}");
+        loop {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.next());
+            match event.await.unwrap().unwrap().unwrap() {
+                SessionEvent::Kept { seq, .. } => panic!("told of {seq} from a failed turn"),
+                SessionEvent::TurnFailed { .. } => break,
+                _ => {}
+            }
+        }
+        let state = client.get_session("q", &id).await.unwrap();
+        assert!(state.history.is_empty());
+    }
+
+    /// A session's history is read by pages of positions, forward and back, by the admin and
+    /// by the app whose session it is.
+    #[tokio::test]
+    async fn test_a_history_is_read_by_pages_of_positions() {
+        let project = parrots(AgentSpec::new("parrot/x").tool("wait"), None);
+        let client = Client::embed(admin_router(one(project.clone())));
+        let args = AppSessionCreateArgs::new("p");
+        let app = AppClient::over(signed_in(router(one(project.clone())), Some("as-a")), &args)
+            .await
+            .unwrap();
+        let wait = Message::new(Role::User).with_contents([Part::text("wait")]);
+        for query in [ping(), wait] {
+            let outcomes: Vec<_> = app.run_stream(&query).collect().await;
+            assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+        }
+        let history = app.get_session().await.unwrap().history;
+        let whole = |pages: Vec<KeptMessage>| -> Vec<(u64, serde_json::Value)> {
+            let values = pages.into_iter();
+            values
+                .map(|kept| (kept.seq, serde_json::to_value(kept.message).unwrap()))
+                .collect()
+        };
+        let expected = whole(
+            (history.iter().zip(0..))
+                .map(|(message, seq)| KeptMessage {
+                    seq,
+                    message: message.clone(),
+                })
+                .collect(),
+        );
+
+        let page = app.get_history(&HistoryQuery::default()).await.unwrap();
+        assert_eq!((whole(page.messages), page.next), (expected.clone(), None));
+        let (mut forward, mut query) = (Vec::new(), HistoryQuery::default().limit(2));
+        loop {
+            let page = client.get_history("p", app.id(), &query).await.unwrap();
+            forward.extend(page.messages);
+            match page.next {
+                Some(next) => query = HistoryQuery::after(next).limit(2),
+                None => break,
+            }
+        }
+        assert_eq!(whole(forward), expected);
+        let (mut back, mut query) = (Vec::new(), HistoryQuery::latest().limit(3));
+        loop {
+            let page = app.get_history(&query).await.unwrap();
+            back.splice(0..0, page.messages);
+            match page.next {
+                Some(next) => query = HistoryQuery::before(next).limit(3),
+                None => break,
+            }
+        }
+        assert_eq!(whole(back), expected);
+
+        let raw = http_over_x::Client::embed(admin_router(one(project)));
+        let path = format!("/agents/p/sessions/{}/history?limit=many", app.id());
+        let refused = raw.get::<serde_json::Value>(&path).await.err().unwrap();
+        assert_eq!(refused.code(), Some("invalid_args"));
+        let query = HistoryQuery::default();
+        let refused = client.get_history("p", "none", &query).await;
+        assert_eq!(refused.err().unwrap().status(), Some(404));
+    }
+
+    /// Who follows a session is given each message of its history once and in order, those
+    /// kept before they began and those kept after alike, however a turn runs as they begin.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_who_follows_a_session_is_given_each_message_once_in_order() {
+        let (client, id) = parrot_session("parrot/slow").await;
+        let client = Arc::new(client);
+        let turns = tokio::spawn({
+            let (client, id) = (client.clone(), id.clone());
+            async move {
+                for _ in 0..3 {
+                    let outcomes: Vec<_> = client.run_stream("p", &id, &ping()).collect().await;
+                    assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+                }
+            }
+        });
+        // Each turn keeps the query and the model's answer: six messages in all.
+        let followers: Vec<_> = (0..20u64)
+            .map(|i| {
+                let (client, id) = (client.clone(), id.clone());
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(i * 80)).await;
+                    let mut followed = Box::pin(client.follow_session("p", &id, None));
+                    let mut seqs = Vec::new();
+                    while seqs.last() != Some(&5) {
+                        let event = tokio::time::timeout(
+                            std::time::Duration::from_secs(5),
+                            followed.next(),
+                        );
+                        if let SessionEvent::Kept { seq, .. } =
+                            event.await.unwrap().unwrap().unwrap()
+                        {
+                            seqs.push(seq);
+                        }
+                    }
+                    seqs
+                })
+            })
+            .collect();
+        let turns = tokio::time::timeout(std::time::Duration::from_secs(10), turns);
+        turns.await.expect("the turns end").unwrap();
+        for follower in followers {
+            assert_eq!(follower.await.unwrap(), (0..6).collect::<Vec<u64>>());
+        }
+
+        // From a position on, only those after it.
+        let mut followed = Box::pin(client.follow_session("p", &id, Some(3)));
+        let mut given = Vec::new();
+        while given.len() < 2 {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(5), followed.next());
+            if let Some(Ok(SessionEvent::Kept { seq, .. })) = event.await.unwrap() {
+                given.push(seq);
+            }
+        }
+        assert_eq!(given, [4, 5]);
     }
 
     /// A cancelled turn ends its stream, and that of who waits for the next, on `cancelled`;
