@@ -8,12 +8,14 @@ use std::{convert::Infallible, sync::Arc};
 
 use ailoy_core::{
     agent::{
-        AgentListOutputItem, AgentPutArgs, AgentState, AgentVersionListOutputItem,
+        Accepted, AgentListOutputItem, AgentPutArgs, AgentState, AgentVersionListOutputItem,
         AppSessionCreateArgs, DEFAULT_PROJECT, PROJECT_HEADER, Refusal, SessionCreateArgs,
         SessionListOutputItem, SessionVersionArgs,
     },
     message::{Message, Role as MessageRole},
-    model::{INTERRUPT_HEADER, MODEL_KEY_HEADER, ModelKeyPutArgs, ModelListOutputItem},
+    model::{
+        INTERRUPT_HEADER, MODEL_KEY_HEADER, ModelKeyPutArgs, ModelListOutputItem, REQUEST_HEADER,
+    },
     project::{
         AppAuth, ProjectCreateArgs, ProjectListOutputItem, ProjectMemberListOutputItem,
         ProjectMemberSetArgs, Role,
@@ -34,7 +36,7 @@ use serde_json::json;
 
 use crate::{
     membership::Caller,
-    project::{Cancelled, Error, Project, Projects},
+    project::{Error, Project, Projects, new_request},
 };
 
 /// What `projects` serve to an app, `ailoy_core::AppClient`: a session started of an agent a
@@ -583,10 +585,11 @@ pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
     authorization.strip_prefix("Bearer ")
 }
 
-/// One turn of the session `id` of the agent `agent` on the query `body` holds, its model called
-/// with the key `headers` carry where it is the client's, answered as an event stream, one
-/// `MessageDeltaOutput` per event; a failure partway is an `error` event,
-/// `{"error": {"code", "message"}}`, its code `cancelled` for a turn that was cancelled.
+/// Send the message `body` holds to the session `id` of the agent `agent`, its model called
+/// with the key `headers` carry where it is the client's, as the request id `headers` carry or
+/// one made: answered at once, `202` with [`Accepted`], as the turn that takes it is told to
+/// the session's subscribers. An answer its call took where it waited is `200`, with no
+/// request.
 async fn turn(
     project: &Project,
     headers: &HeaderMap,
@@ -595,36 +598,25 @@ async fn turn(
     body: &Bytes,
 ) -> Result<Response, Refused> {
     let query: Message = Refused::args(body)?;
-    let model_key = headers
-        .get(MODEL_KEY_HEADER)
-        .and_then(|key| key.to_str().ok());
-    let interrupts = (headers.get(INTERRUPT_HEADER)).is_some_and(|value| value == "true");
-    let deltas = match query.role {
-        MessageRole::Tool => project.answer(agent, id, query, model_key).await?,
-        _ => (project
-            .start_stream(agent, id, query, model_key, interrupts)
-            .await?)
-            .boxed(),
+    let header = |name| headers.get(name).and_then(|value| value.to_str().ok());
+    let model_key = header(MODEL_KEY_HEADER);
+    let interrupts = header(INTERRUPT_HEADER) == Some("true");
+    let request = header(REQUEST_HEADER).map_or_else(new_request, str::to_owned);
+    let sent = match query.role {
+        MessageRole::Tool => (project.answer(agent, id, query, model_key, &request)).await?,
+        _ => {
+            (project.send(agent, id, query, model_key, interrupts, &request)).await?;
+            true
+        }
     };
-    let events = deltas.map(|delta| {
-        let event = match delta {
-            Ok(delta) => {
-                let data = serde_json::to_string(&delta).expect("a delta serializes");
-                format!("data: {data}\n\n")
-            }
-            Err(e) => {
-                let code = match e.is::<Cancelled>() {
-                    true => "cancelled",
-                    false => "turn_failed",
-                };
-                let error = json!({"error": {"code": code, "message": format!("{e:#}")}});
-                format!("event: error\ndata: {error}\n\n")
-            }
-        };
-        Ok::<_, Infallible>(Bytes::from(event))
-    });
-    let body = Body::from_stream(events);
-    Ok(([(header::CONTENT_TYPE, "text/event-stream")], body).into_response())
+    let status = match sent {
+        true => StatusCode::ACCEPTED,
+        false => StatusCode::OK,
+    };
+    let accepted = Accepted {
+        request: sent.then_some(request),
+    };
+    Ok((status, Json(accepted)).into_response())
 }
 
 #[cfg(test)]
@@ -1992,9 +1984,9 @@ pub(crate) mod tests {
         waited.await.unwrap()
     }
 
-    /// Each one subscribed to a session is told of its turns from then, a request's and one the
-    /// server starts alike, with what the request's own stream gets; an app's user subscribes
-    /// to their own session alone.
+    /// Each one subscribed to a session is told of it as it is, then of its turns from then, a
+    /// request's and one the server starts alike; an app's user subscribes to their own session
+    /// alone.
     #[tokio::test]
     async fn test_those_subscribed_to_a_session_are_told_of_its_turns() {
         let project = parrots(AgentSpec::new("parrot/x"), None);
@@ -2007,7 +1999,7 @@ pub(crate) mod tests {
                 async move { first_events(client.subscribe_session("p", &id), count).await },
             )
         };
-        let (first, second) = (subscribed(6), subscribed(3));
+        let (first, second) = (subscribed(7), subscribed(4));
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
         let outcomes: Vec<_> = client.run_stream("p", &id, &ping()).collect().await;
@@ -2015,8 +2007,11 @@ pub(crate) mod tests {
         // A turn the server starts, with no request to stream it to.
         project.enqueue("p", &id, ping()).await.unwrap();
         let turn = ["turn_started", "output", "turn_ended"];
-        assert_eq!(first.await.unwrap(), [turn, turn].concat());
-        assert_eq!(second.await.unwrap(), turn);
+        assert_eq!(
+            first.await.unwrap(),
+            [&["snapshot"][..], &turn, &turn].concat()
+        );
+        assert_eq!(second.await.unwrap(), [&["snapshot"][..], &turn].concat());
 
         let missing = client
             .subscribe_session("p", "none")
@@ -2034,12 +2029,12 @@ pub(crate) mod tests {
         let app = Arc::new(app.await.unwrap());
         let mine = tokio::spawn({
             let app = app.clone();
-            async move { first_events(app.subscribe(), 3).await }
+            async move { first_events(app.subscribe(), 4).await }
         });
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         let outcomes: Vec<_> = app.run_stream(&ping()).collect().await;
         assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
-        assert_eq!(mine.await.unwrap(), turn);
+        assert_eq!(mine.await.unwrap(), [&["snapshot"][..], &turn].concat());
         let raw = signed_in(served, Some("as-a"));
         let path = format!("/sessions/{}/events", theirs.id);
         let refused = raw.get::<serde_json::Value>(&path).await.err().unwrap();

@@ -2,50 +2,91 @@
 
 use std::{collections::HashMap, sync::Mutex};
 
-use ailoy_core::agent::SessionEvent;
+use ailoy_core::{
+    agent::SessionEvent,
+    message::{Delta as _, MessageDeltaOutput},
+};
 use futures::{Stream, StreamExt as _};
 use tokio::sync::broadcast;
 
-/// How many events one subscribed may fall behind before it misses the oldest.
+/// How many events one subscribed may fall behind before its stream ends.
 const BEHIND: usize = 1024;
 
 /// The events of a project's sessions, each sent to those subscribed to its session then. One
-/// that falls behind misses what it did not take in time, and goes on from what is next.
+/// that falls behind has its stream ended, to subscribe again from a fresh snapshot.
 #[derive(Default)]
 pub struct Events {
-    /// Where each session's events are sent, by its id, while any is subscribed to it.
-    sessions: Mutex<HashMap<String, broadcast::Sender<SessionEvent>>>,
+    /// Each session with a turn running or one subscribed, by its id.
+    sessions: Mutex<HashMap<String, Live>>,
+}
+
+/// A session as its events have told it so far.
+#[derive(Default)]
+struct Live {
+    /// Where its events are sent, while any is subscribed.
+    sender: Option<broadcast::Sender<SessionEvent>>,
+    running: bool,
+    /// The output of the message its model is producing, accumulated.
+    partial: Option<MessageDeltaOutput>,
+}
+
+impl Live {
+    fn note(&mut self, event: &SessionEvent) {
+        match event {
+            SessionEvent::TurnStarted { .. } => (self.running, self.partial) = (true, None),
+            SessionEvent::TurnEnded | SessionEvent::TurnFailed { .. } => {
+                (self.running, self.partial) = (false, None)
+            }
+            SessionEvent::Output(delta) => {
+                let acc = self.partial.take().unwrap_or_default();
+                self.partial = acc
+                    .accumulate(delta.clone())
+                    .ok()
+                    .filter(|acc| acc.finish_reason.is_none());
+            }
+            _ => {}
+        }
+    }
 }
 
 impl Events {
     /// Tell those subscribed to the session `id` of `event`.
     pub fn publish(&self, id: &str, event: SessionEvent) {
         let mut sessions = self.sessions.lock().unwrap();
-        if let Some(sender) = sessions.get(id)
+        let live = sessions.entry(id.to_owned()).or_default();
+        live.note(&event);
+        if let Some(sender) = &live.sender
             && sender.send(event).is_err()
         {
             // The last subscribed to it is gone.
+            live.sender = None;
+        }
+        if live.sender.is_none() && !live.running {
             sessions.remove(id);
         }
     }
 
-    /// The events of the session `id` from now, until it is [`close`](Self::close)d.
+    /// The session `id` as of now, then its events from now, until it is
+    /// [`close`](Self::close)d or the stream falls behind.
     pub fn subscribe(&self, id: &str) -> impl Stream<Item = SessionEvent> + Send + use<> {
         let mut sessions = self.sessions.lock().unwrap();
-        let sender = sessions.entry(id.to_owned());
-        let events = sender
-            .or_insert_with(|| broadcast::channel(BEHIND).0)
+        let live = sessions.entry(id.to_owned()).or_default();
+        let events = live
+            .sender
+            .get_or_insert_with(|| broadcast::channel(BEHIND).0)
             .subscribe();
-        futures::stream::unfold(events, |mut events| async move {
-            loop {
-                match events.recv().await {
-                    Ok(event) => return Some((event, events)),
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => return None,
-                }
-            }
-        })
-        .boxed()
+        let snapshot = SessionEvent::Snapshot {
+            running: live.running,
+            partial: live.partial.clone(),
+        };
+        let after = futures::stream::unfold(events, |mut events| async move {
+            // Lagged or closed, either ends it.
+            let event = events.recv().await.ok()?;
+            Some((event, events))
+        });
+        futures::stream::once(async { snapshot })
+            .chain(after)
+            .boxed()
     }
 
     /// The session `id` is gone: the streams of those subscribed to it end.
@@ -58,27 +99,37 @@ impl Events {
 mod tests {
     use super::*;
 
-    /// Each one subscribed to a session gets its events from then, in order, and none of
-    /// another's; its stream ends as the session is closed.
+    fn started() -> SessionEvent {
+        SessionEvent::TurnStarted {
+            requests: vec!["r".to_owned()],
+        }
+    }
+
+    /// Each one subscribed to a session gets a snapshot, then its events from then, in order,
+    /// and none of another's; its stream ends as the session is closed.
     #[tokio::test]
     async fn test_those_subscribed_to_a_session_get_its_events() {
         let events = Events::default();
-        events.publish("s", SessionEvent::TurnStarted);
+        events.publish("s", started());
         let (mut first, mut second) = (events.subscribe("s"), events.subscribe("s"));
         let mut other = events.subscribe("t");
-        events.publish("s", SessionEvent::TurnStarted);
         events.publish("s", SessionEvent::TurnEnded);
-        events.publish("t", SessionEvent::TurnEnded);
-        events.close("s");
         for stream in [&mut first, &mut second] {
-            let got: Vec<_> = stream.map(|event| event.name()).collect().await;
-            assert_eq!(got, [Some("turn_started"), Some("turn_ended")]);
+            let snapshot = stream.next().await.unwrap();
+            assert!(matches!(
+                snapshot,
+                SessionEvent::Snapshot { running: true, .. }
+            ));
+            assert!(matches!(stream.next().await, Some(SessionEvent::TurnEnded)));
         }
-        assert_eq!(other.next().await.unwrap().name(), Some("turn_ended"));
-
-        // With none subscribed, an event is sent to no one, and nothing is held for the session.
-        drop(other);
-        events.publish("t", SessionEvent::TurnEnded);
-        assert!(events.sessions.lock().unwrap().is_empty());
+        events.close("s");
+        assert!(first.next().await.is_none());
+        let snapshot = other.next().await.unwrap();
+        assert!(matches!(
+            snapshot,
+            SessionEvent::Snapshot { running: false, .. }
+        ));
+        events.close("t");
+        assert!(other.next().await.is_none());
     }
 }

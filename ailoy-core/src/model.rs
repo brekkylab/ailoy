@@ -81,6 +81,10 @@ pub const MODEL_KEY_HEADER: &str = "ailoy-model-key";
 /// one in its place.
 pub const INTERRUPT_HEADER: &str = "ailoy-interrupt";
 
+/// The header a message sent to a session carries its request id in, which the turn that
+/// takes it names in the session's events: the server makes one where none is sent.
+pub const REQUEST_HEADER: &str = "ailoy-request";
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
