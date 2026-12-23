@@ -2041,6 +2041,76 @@ pub(crate) mod tests {
         assert_eq!(refused.status(), Some(404));
     }
 
+    /// A message sent is answered at once with its request id, which the turn that takes it
+    /// names to the session's subscribers; one sent while a turn runs is named by the next, and
+    /// one who subscribes meanwhile is told a turn runs.
+    #[tokio::test]
+    async fn test_a_message_sent_is_answered_at_once_and_told_to_subscribers() {
+        let project = parrots(AgentSpec::new("parrot/slow"), None);
+        let service = admin_router(one(project.clone()));
+        let raw = Arc::new(http_over_x::Client::embed(service.clone()));
+        let client = Client::embed(service);
+        let id = client
+            .create_session("p", &SessionCreateArgs::new())
+            .await
+            .unwrap()
+            .id;
+        let mut events = Box::pin(client.subscribe_session("p", &id));
+        assert!(matches!(
+            events.next().await,
+            Some(Ok(SessionEvent::Snapshot { running: false, .. }))
+        ));
+        let send = |request: &'static str| {
+            let raw = raw.clone();
+            let path = format!("/agents/p/sessions/{id}");
+            async move {
+                let body = serde_json::to_vec(&ping()).unwrap();
+                let sent = http_over_x::http::Request::post(&path)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(REQUEST_HEADER, request)
+                    .body(http_over_x::full(body))
+                    .unwrap();
+                let response = raw.send(sent).await.unwrap();
+                let status = response.status();
+                let accepted: Accepted = http_over_x::json(response).await.unwrap();
+                (status, accepted)
+            }
+        };
+
+        // Each is answered before its turn's model, which takes half a second, answers.
+        let begun = std::time::Instant::now();
+        let first = send("r1").await;
+        let second = send("r2").await;
+        assert!(begun.elapsed() < std::time::Duration::from_millis(400));
+        assert_eq!(first.0, StatusCode::ACCEPTED);
+        assert_eq!(first.1.request.as_deref(), Some("r1"));
+        assert_eq!(second.1.request.as_deref(), Some("r2"));
+        let mut late = Box::pin(client.subscribe_session("p", &id));
+        assert!(matches!(
+            late.next().await,
+            Some(Ok(SessionEvent::Snapshot { running: true, .. }))
+        ));
+
+        let mut told = Vec::new();
+        while told.len() < 6 {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.next());
+            told.push(match event.await.unwrap().unwrap().unwrap() {
+                SessionEvent::TurnStarted { requests } => format!("started {}", requests.join(",")),
+                SessionEvent::Output(_) => "output".to_owned(),
+                SessionEvent::TurnEnded => "ended".to_owned(),
+                other => format!("{other:?}"),
+            });
+        }
+        let turn = |request: &str| {
+            [
+                format!("started {request}"),
+                "output".into(),
+                "ended".into(),
+            ]
+        };
+        assert_eq!(told, [turn("r1"), turn("r2")].concat());
+    }
+
     /// A cancelled turn ends its stream, and that of who waits for the next, on `cancelled`;
     /// what waits stays in the queue, starting no turn, and the next turn takes it.
     #[tokio::test]

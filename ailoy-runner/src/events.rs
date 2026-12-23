@@ -97,6 +97,10 @@ impl Events {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use ailoy_core::message::{FinishReason, Message, MessageOutput, Part, Role};
+
     use super::*;
 
     fn started() -> SessionEvent {
@@ -131,5 +135,142 @@ mod tests {
         ));
         events.close("t");
         assert!(other.next().await.is_none());
+    }
+
+    /// A snapshot has the message being produced as far as it is, and none once it is whole.
+    #[tokio::test]
+    async fn test_a_snapshot_has_the_message_being_produced() {
+        let events = Events::default();
+        events.publish("s", started());
+        let mut delta = MessageDeltaOutput::from(MessageOutput {
+            message: Message::new(Role::Assistant).with_contents([Part::text("po")]),
+            finish_reason: FinishReason::Stop {},
+            usage: None,
+        });
+        delta.finish_reason = None;
+        events.publish("s", SessionEvent::Output(delta.clone()));
+        let snapshot = events.subscribe("s").next().await.unwrap();
+        let SessionEvent::Snapshot { partial, .. } = snapshot else {
+            panic!("{snapshot:?}");
+        };
+        let partial = serde_json::to_value(partial.unwrap()).unwrap();
+        assert_eq!(partial, serde_json::to_value(&delta).unwrap());
+
+        delta.finish_reason = Some(FinishReason::Stop {});
+        events.publish("s", SessionEvent::Output(delta));
+        let snapshot = events.subscribe("s").next().await.unwrap();
+        assert!(matches!(
+            snapshot,
+            SessionEvent::Snapshot {
+                partial: None,
+                running: true
+            }
+        ));
+    }
+
+    /// One who subscribes while a message is produced gets it whole: what the snapshot has of
+    /// it, then each delta after, with none missed or told twice, wherever it subscribes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_a_snapshot_and_the_events_after_it_leave_no_gap() {
+        const PIECES: usize = 2000;
+        let text = |delta: &MessageDeltaOutput| -> String {
+            let value = serde_json::to_value(delta).unwrap();
+            let contents = value["delta"]["contents"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            contents
+                .iter()
+                .filter_map(|part| part["text"].as_str())
+                .collect()
+        };
+        let piece = |i: usize, last: bool| {
+            let mut delta = MessageDeltaOutput::from(MessageOutput {
+                message: Message::new(Role::Assistant).with_contents([Part::text(format!("{i},"))]),
+                finish_reason: FinishReason::Stop {},
+                usage: None,
+            });
+            if !last {
+                delta.finish_reason = None;
+            }
+            delta
+        };
+        let whole: String = (0..PIECES).map(|i| format!("{i},")).collect();
+
+        let events = Arc::new(Events::default());
+        events.publish("s", started());
+        let publisher = {
+            let events = events.clone();
+            tokio::spawn(async move {
+                for i in 0..PIECES {
+                    events.publish("s", SessionEvent::Output(piece(i, i == PIECES - 1)));
+                    if i % 50 == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                }
+                events.publish("s", SessionEvent::TurnEnded);
+            })
+        };
+        let subscribers: Vec<_> = (0..64)
+            .map(|n| {
+                let events = events.clone();
+                tokio::spawn(async move {
+                    for _ in 0..n {
+                        tokio::task::yield_now().await;
+                    }
+                    let mut stream = events.subscribe("s");
+                    let Some(SessionEvent::Snapshot { running, partial }) = stream.next().await
+                    else {
+                        panic!("no snapshot");
+                    };
+                    // One subscribed after the turn ended is told nothing more.
+                    if !running {
+                        return (String::new(), false, 0);
+                    }
+                    let mut seen = partial.as_ref().map(text).unwrap_or_default();
+                    let joined = seen.len();
+                    // One subscribed once the message was whole sees only the turn's end.
+                    let mut finished = false;
+                    while let Some(event) = stream.next().await {
+                        match event {
+                            SessionEvent::Output(delta) => {
+                                seen.push_str(&text(&delta));
+                                finished = delta.finish_reason.is_some();
+                            }
+                            SessionEvent::TurnEnded => break,
+                            _ => {}
+                        }
+                    }
+                    (seen, finished, joined)
+                })
+            })
+            .collect();
+        publisher.await.unwrap();
+        let mut midway = 0;
+        for subscriber in subscribers {
+            let (seen, finished, joined) = subscriber.await.unwrap();
+            match finished {
+                true => assert_eq!(seen, whole),
+                false => assert!(seen.is_empty(), "{seen}"),
+            }
+            midway += usize::from(joined > 0);
+        }
+        // Some subscribed partway, their snapshots holding part of the message.
+        assert!(midway > 0);
+    }
+
+    /// One that falls behind has its stream ended.
+    #[tokio::test]
+    async fn test_one_that_falls_behind_is_ended() {
+        let events = Events::default();
+        let mut stream = events.subscribe("s");
+        for _ in 0..=BEHIND {
+            events.publish("s", SessionEvent::TurnEnded);
+        }
+        assert!(matches!(
+            stream.next().await,
+            Some(SessionEvent::Snapshot { .. })
+        ));
+        assert!(stream.next().await.is_none());
     }
 }
