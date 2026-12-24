@@ -18,7 +18,8 @@ use ailoy_core::{
         ProjectMemberSetArgs, Role,
     },
     swarm::{
-        MessengerPostArgs, MessengerReadArgs, MessengerReadOutput, SwarmCreateArgs, SwarmInfo,
+        MessengerPostArgs, MessengerReadArgs, MessengerReadOutput, SwarmInfo, SwarmSpec,
+        SwarmSpecListOutputItem,
     },
     tool::{MCPServerListOutputItem, MCPServerPutArgs, ToolDesc},
     webhook::{WebhookListOutputItem, WebhookPutArgs},
@@ -105,12 +106,25 @@ pub fn admin_router(projects: Arc<Projects>) -> Router {
         )
         .route("/agents/{name}/sessions/{id}/cancel", post(cancel))
         .route("/agents/{name}/sessions/{id}/events", get(subscribe))
-        .route("/swarms/", post(create_swarm))
-        .route("/swarms/{id}", get(get_swarm).delete(remove_swarm))
-        .route("/swarms/{id}/cancel", post(cancel_swarm))
-        .route("/swarms/{id}/events", get(subscribe_swarm))
+        .route("/swarms/", get(list_swarm_specs))
         .route(
-            "/swarms/{id}/messages",
+            "/swarms/{name}",
+            get(get_swarm_spec)
+                .put(put_swarm_spec)
+                .delete(remove_swarm_spec),
+        )
+        .route(
+            "/swarms/{name}/sessions/",
+            post(create_swarm).get(list_swarms),
+        )
+        .route(
+            "/swarms/{name}/sessions/{id}",
+            get(get_swarm).delete(remove_swarm),
+        )
+        .route("/swarms/{name}/sessions/{id}/cancel", post(cancel_swarm))
+        .route("/swarms/{name}/sessions/{id}/events", get(subscribe_swarm))
+        .route(
+            "/swarms/{name}/sessions/{id}/messages",
             post(post_swarm_message).get(read_swarm_messages),
         )
         .with_state(projects)
@@ -143,9 +157,12 @@ impl From<Error> for Refused {
     fn from(error: Error) -> Self {
         let message = error.to_string();
         let (status, code) = match &error {
-            Error::Refused(Refusal::NoAgent(_) | Refusal::NoSession(_) | Refusal::NoSwarm(_)) => {
-                (StatusCode::NOT_FOUND, "not_found")
-            }
+            Error::Refused(
+                Refusal::NoAgent(_)
+                | Refusal::NoSession(_)
+                | Refusal::NoSwarm(_)
+                | Refusal::NoSwarmSpec(_),
+            ) => (StatusCode::NOT_FOUND, "not_found"),
             Error::Refused(Refusal::SwarmMember(_)) => (StatusCode::CONFLICT, "swarm_member"),
             Error::Refused(Refusal::NoTool(_)) => {
                 (StatusCode::UNPROCESSABLE_ENTITY, "unknown_tool")
@@ -458,42 +475,87 @@ async fn cancel(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn create_swarm(project: Project, body: Bytes) -> Result<Response, Refused> {
-    let args: SwarmCreateArgs = Refused::args(&body)?;
-    let swarm = project.create_swarm(&args).await?;
-    Ok((StatusCode::CREATED, Json(swarm)).into_response())
+async fn list_swarm_specs(project: Project) -> Result<Json<Vec<SwarmSpecListOutputItem>>, Refused> {
+    Ok(Json(project.list_swarm_specs().await?))
 }
 
-async fn get_swarm(project: Project, Path(id): Path<String>) -> Result<Json<SwarmInfo>, Refused> {
-    Ok(Json(project.get_swarm(&id).await?))
+async fn put_swarm_spec(
+    project: Project,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> Result<Json<SwarmSpecListOutputItem>, Refused> {
+    let spec: SwarmSpec = Refused::args(&body)?;
+    project.put_swarm_spec(&name, &spec).await?;
+    Ok(Json(SwarmSpecListOutputItem { name, spec }))
 }
 
-async fn remove_swarm(project: Project, Path(id): Path<String>) -> Result<StatusCode, Refused> {
-    project.remove_swarm(&id).await?;
+async fn get_swarm_spec(
+    project: Project,
+    Path(name): Path<String>,
+) -> Result<Json<SwarmSpecListOutputItem>, Refused> {
+    let spec = project.get_swarm_spec(&name).await?;
+    Ok(Json(SwarmSpecListOutputItem { name, spec }))
+}
+
+async fn remove_swarm_spec(
+    project: Project,
+    Path(name): Path<String>,
+) -> Result<StatusCode, Refused> {
+    project.remove_swarm_spec(&name).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn cancel_swarm(project: Project, Path(id): Path<String>) -> Result<StatusCode, Refused> {
-    project.cancel_swarm(&id).await?;
+async fn create_swarm(project: Project, Path(name): Path<String>) -> Result<Response, Refused> {
+    let swarm = project.create_swarm(&name).await?;
+    Ok((StatusCode::CREATED, Json(swarm)).into_response())
+}
+
+async fn list_swarms(
+    project: Project,
+    Path(name): Path<String>,
+) -> Result<Json<Vec<SwarmInfo>>, Refused> {
+    Ok(Json(project.list_swarms(&name).await?))
+}
+
+async fn get_swarm(
+    project: Project,
+    Path((name, id)): Path<(String, String)>,
+) -> Result<Json<SwarmInfo>, Refused> {
+    Ok(Json(project.get_swarm(&name, &id).await?))
+}
+
+async fn remove_swarm(
+    project: Project,
+    Path((name, id)): Path<(String, String)>,
+) -> Result<StatusCode, Refused> {
+    project.remove_swarm(&name, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn cancel_swarm(
+    project: Project,
+    Path((name, id)): Path<(String, String)>,
+) -> Result<StatusCode, Refused> {
+    project.cancel_swarm(&name, &id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn post_swarm_message(
     project: Project,
-    Path(id): Path<String>,
+    Path((name, id)): Path<(String, String)>,
     body: Bytes,
 ) -> Result<Response, Refused> {
     let args: MessengerPostArgs = Refused::args(&body)?;
-    let message = project.post_swarm_message(&id, args).await?;
+    let message = project.post_swarm_message(&name, &id, args).await?;
     Ok((StatusCode::CREATED, Json(message)).into_response())
 }
 
 async fn read_swarm_messages(
     project: Project,
-    Path(id): Path<String>,
+    Path((name, id)): Path<(String, String)>,
     Query(args): Query<MessengerReadArgs>,
 ) -> Result<Json<MessengerReadOutput>, Refused> {
-    Ok(Json(project.read_swarm_messages(&id, &args)?))
+    Ok(Json(project.read_swarm_messages(&name, &id, &args)?))
 }
 
 async fn create_app_session(
@@ -549,8 +611,11 @@ async fn subscribe(
     ))
 }
 
-async fn subscribe_swarm(project: Project, Path(id): Path<String>) -> Result<Response, Refused> {
-    let events = project.subscribe_swarm(&id)?;
+async fn subscribe_swarm(
+    project: Project,
+    Path((name, id)): Path<(String, String)>,
+) -> Result<Response, Refused> {
+    let events = project.subscribe_swarm(&name, &id)?;
     Ok(event_stream(
         events.map(|event| (event.name(), event.data())),
     ))
@@ -1799,20 +1864,37 @@ pub(crate) mod tests {
         let client = Client::embed(admin_router(one(project.clone())));
         let member = |name: &str| MemberSpec::new(name, "p");
         let members = vec![member("a"), member("b"), member("r")];
-        let args = SwarmCreateArgs {
+        let spec = SwarmSpec {
             members,
-            guide: None,
-            tags: None,
+            ..Default::default()
         };
-        let swarm = client.create_swarm(&args).await.unwrap();
+        let swarm = make_swarm(&client, "parrots", &spec).await.unwrap();
         (client, swarm)
     }
 
-    /// The messages of the swarm `id` once it has `count`, as who each is from and its text.
-    async fn swarm_messages(client: &Client, id: &str, count: usize) -> Vec<(String, String)> {
+    /// A swarm of `spec`, kept under `name` first.
+    async fn make_swarm(
+        client: &Client,
+        name: &str,
+        spec: &SwarmSpec,
+    ) -> Result<SwarmInfo, ailoy_core::Error> {
+        client.put_swarm_spec(name, spec).await?;
+        client.create_swarm(name).await
+    }
+
+    /// The messages of `swarm` once it has `count`, as who each is from and its text.
+    async fn swarm_messages(
+        client: &Client,
+        swarm: &SwarmInfo,
+        count: usize,
+    ) -> Vec<(String, String)> {
         let mut read = MessengerReadOutput::default();
         for _ in 0..100 {
-            read = (client.read_swarm_messages(id, &Default::default()).await).unwrap();
+            let (spec, id) = (&swarm.spec, &swarm.id);
+            read = (client
+                .read_swarm_messages(spec, id, &Default::default())
+                .await)
+                .unwrap();
             if read.messages.len() >= count {
                 break;
             }
@@ -1837,9 +1919,12 @@ pub(crate) mod tests {
             text: "@a say:+b say:hello".to_owned(),
             tags: Vec::new(),
         };
-        let posted = client.post_swarm_message(&swarm.id, &args).await.unwrap();
+        let posted = client
+            .post_swarm_message(&swarm.spec, &swarm.id, &args)
+            .await
+            .unwrap();
         assert_eq!((posted.index, posted.from.as_str()), (2, "app"));
-        let said = swarm_messages(&client, &swarm.id, 4).await;
+        let said = swarm_messages(&client, &swarm, 4).await;
         let said: Vec<_> = said.iter().map(|(from, text)| (&**from, &**text)).collect();
         let expected = [
             ("app", "@a say:+b say:hello"),
@@ -1871,7 +1956,10 @@ pub(crate) mod tests {
             tag: Some(MessageTag::Guide),
             ..Default::default()
         };
-        let guide = client.read_swarm_messages(&swarm.id, &read).await.unwrap();
+        let guide = client
+            .read_swarm_messages(&swarm.spec, &swarm.id, &read)
+            .await
+            .unwrap();
         assert_eq!(guide.messages.len(), 1);
         // A member is reached through the messenger alone.
         let direct: Vec<_> = client.run_stream("p", &a.session, &ping()).collect().await;
@@ -1879,8 +1967,12 @@ pub(crate) mod tests {
         assert_eq!(error.status(), Some(409));
         assert_eq!(error.code(), Some("swarm_member"));
 
-        client.remove_swarm(&swarm.id).await.unwrap();
-        let gone = client.get_swarm(&swarm.id).await.err().unwrap();
+        client.remove_swarm(&swarm.spec, &swarm.id).await.unwrap();
+        let gone = client
+            .get_swarm(&swarm.spec, &swarm.id)
+            .await
+            .err()
+            .unwrap();
         assert_eq!(gone.status(), Some(404));
         let gone = client.get_session("p", &a.session).await.err().unwrap();
         assert_eq!(gone.status(), Some(404));
@@ -1892,27 +1984,31 @@ pub(crate) mod tests {
     async fn test_a_swarm_is_made_with_tags_of_its_own() {
         let client = Client::embed(admin_router(one(parrots(AgentSpec::new("parrot/x"), None))));
         let create = |tags: Option<Vec<TagSpec>>, guide: Option<&str>| {
-            let args = SwarmCreateArgs {
+            let spec = SwarmSpec {
                 members: vec![MemberSpec::new("a", "p")],
                 guide: guide.map(str::to_owned),
                 tags,
             };
             let client = &client;
-            async move { client.create_swarm(&args).await }
+            async move { make_swarm(client, "tagged", &spec).await }
         };
         let tags = vec![
             TagSpec::new("fact", "a checked finding"),
             TagSpec::new("fail", ""),
         ];
-        let swarm = create(Some(tags.clone()), Some("Tags:\n{tags}"))
-            .await
-            .unwrap();
+        let swarm = create(Some(tags.clone()), Some("Work.")).await.unwrap();
         assert_eq!(swarm.tags, tags);
         let read = MessengerReadArgs::default();
-        let said = client.read_swarm_messages(&swarm.id, &read).await.unwrap();
-        assert_eq!(
-            said.messages[0].text,
-            "Tags:\n  - \"fact\": a checked finding\n  - \"fail\": "
+        let said = client
+            .read_swarm_messages(&swarm.spec, &swarm.id, &read)
+            .await
+            .unwrap();
+        assert!(
+            said.messages[0]
+                .text
+                .ends_with("## Tags\n\n- \"fact\": a checked finding\n- \"fail\""),
+            "{}",
+            said.messages[0].text
         );
         let post = |tag: &str| MessengerPostArgs {
             text: "x".to_owned(),
@@ -1920,22 +2016,27 @@ pub(crate) mod tests {
         };
         assert!(
             client
-                .post_swarm_message(&swarm.id, &post("fact"))
+                .post_swarm_message(&swarm.spec, &swarm.id, &post("fact"))
                 .await
                 .is_ok()
         );
         for tag in ["note", "task"] {
-            let refused = client.post_swarm_message(&swarm.id, &post(tag)).await;
+            let refused = client
+                .post_swarm_message(&swarm.spec, &swarm.id, &post(tag))
+                .await;
             assert_eq!(refused.err().unwrap().status(), Some(400), "{tag}");
         }
 
         let plain = create(None, None).await.unwrap();
         assert_eq!(plain.tags, TagSpec::defaults());
-        let said = client.read_swarm_messages(&plain.id, &read).await.unwrap();
+        let said = client
+            .read_swarm_messages(&plain.spec, &plain.id, &read)
+            .await
+            .unwrap();
         assert!(
             said.messages[0]
                 .text
-                .contains("  - \"note\": what you found")
+                .contains("\n- \"note\": what you found")
         );
         for name in ["guide", "task", "a b", ""] {
             let refused = create(Some(vec![TagSpec::new(name, "")]), None).await;
@@ -1948,18 +2049,86 @@ pub(crate) mod tests {
         );
     }
 
+    /// A swarm's spec is kept under its name, listed and read back, and swarms are made of it
+    /// under that name until it is removed, which leaves them; one that makes no swarm is
+    /// refused.
+    #[tokio::test]
+    async fn test_a_swarm_is_made_of_a_spec_kept_under_its_name() {
+        let client = Client::embed(admin_router(one(parrots(AgentSpec::new("parrot/x"), None))));
+        let spec = SwarmSpec {
+            members: vec![MemberSpec::new("a", "p"), MemberSpec::new("b", "p")],
+            guide: Some("Work.".to_owned()),
+            tags: Some(vec![TagSpec::new("fact", "checked")]),
+        };
+        let kept = client.put_swarm_spec("pair", &spec).await.unwrap();
+        assert_eq!((kept.name.as_str(), &kept.spec), ("pair", &spec));
+        let later = SwarmSpec {
+            members: vec![MemberSpec::new("solo", "none")],
+            ..Default::default()
+        };
+        client.put_swarm_spec("later", &later).await.unwrap();
+        let listed = client.list_swarm_specs().await.unwrap();
+        let names: Vec<_> = listed.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(names, ["pair", "later"]);
+        assert_eq!(client.get_swarm_spec("pair").await.unwrap().spec, spec);
+
+        let swarm = client.create_swarm("pair").await.unwrap();
+        assert_eq!(swarm.spec, "pair");
+        let members: Vec<_> = swarm.members.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(members, ["a", "b"]);
+        assert_eq!(swarm.tags, spec.tags.clone().unwrap());
+        let read = MessengerReadArgs::default();
+        let said = client
+            .read_swarm_messages(&swarm.spec, &swarm.id, &read)
+            .await
+            .unwrap();
+        assert_eq!(
+            said.messages[0].text,
+            "Work.\n\n## Members\n\n- a\n- b\n\n## Tags\n\n- \"fact\": checked"
+        );
+
+        // Its agent is looked for as a swarm is made of it.
+        let status =
+            |refused: Result<SwarmInfo, ailoy_core::Error>| refused.err().unwrap().status();
+        assert_eq!(status(client.create_swarm("later").await), Some(404));
+        assert_eq!(status(client.create_swarm("none").await), Some(404));
+
+        for (name, bad) in [
+            ("a b", spec.clone()),
+            ("none", SwarmSpec::default()),
+            (
+                "twice",
+                SwarmSpec {
+                    tags: Some(vec![TagSpec::new("guide", "")]),
+                    ..spec.clone()
+                },
+            ),
+        ] {
+            let refused = client.put_swarm_spec(name, &bad).await;
+            assert_eq!(refused.err().unwrap().status(), Some(400), "{name:?}");
+        }
+
+        client.remove_swarm_spec("pair").await.unwrap();
+        let gone = client.get_swarm_spec("pair").await.err().unwrap();
+        assert_eq!(gone.status(), Some(404));
+        assert_eq!(status(client.create_swarm("pair").await), Some(404));
+        assert!(client.get_swarm("pair", &swarm.id).await.is_ok());
+        let listed = client.list_swarms("pair").await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, swarm.id);
+    }
+
     /// Members that make no swarm are refused, as is a message with a tag not the app's.
     #[tokio::test]
     async fn test_a_swarm_needs_a_member_and_agents_with_a_key_of_the_project() {
         let client = Client::embed(admin_router(one(keyed())));
         let create = |members: Vec<MemberSpec>| {
-            let args = SwarmCreateArgs {
+            let spec = SwarmSpec {
                 members,
-                guide: None,
-                tags: None,
+                ..Default::default()
             };
             let client = &client;
-            async move { client.create_swarm(&args).await }
+            async move { make_swarm(client, "team", &spec).await }
         };
         let none = create(Vec::new()).await.err().unwrap();
         assert_eq!(none.status(), Some(400));
@@ -1975,7 +2144,9 @@ pub(crate) mod tests {
             text: "x".to_owned(),
             tags: vec![MessageTag::Task],
         };
-        let refused = client.post_swarm_message(&swarm.id, &args).await;
+        let refused = client
+            .post_swarm_message(&swarm.spec, &swarm.id, &args)
+            .await;
         assert_eq!(refused.err().unwrap().status(), Some(400));
     }
 
@@ -1986,14 +2157,17 @@ pub(crate) mod tests {
         let project = parrots(AgentSpec::new("parrot/relay"), None);
         let client = Client::embed(admin_router(one(project.clone())));
         let member = |name: &str| MemberSpec::new(name, "p");
-        let args = SwarmCreateArgs {
+        let spec = SwarmSpec {
             members: vec![member("a"), member("r")],
-            guide: None,
-            tags: None,
+            ..Default::default()
         };
-        let swarm = client.create_swarm(&args).await.unwrap();
+        let swarm = make_swarm(&client, "pair", &spec).await.unwrap();
         let kept = || async {
-            let kept = project.store().get_swarm(&swarm.id).await.unwrap();
+            let kept = project
+                .store()
+                .get_swarm(&swarm.spec, &swarm.id)
+                .await
+                .unwrap();
             kept.unwrap()
         };
         let (record, messages) = kept().await;
@@ -2004,20 +2178,26 @@ pub(crate) mod tests {
             text: "@a say:hello".to_owned(),
             tags: Vec::new(),
         };
-        client.post_swarm_message(&swarm.id, &args).await.unwrap();
-        swarm_messages(&client, &swarm.id, 3).await;
-        idle_swarm(&client, &swarm.id).await;
+        client
+            .post_swarm_message(&swarm.spec, &swarm.id, &args)
+            .await
+            .unwrap();
+        swarm_messages(&client, &swarm, 3).await;
+        idle_swarm(&client, &swarm).await;
         let (_, messages) = kept().await;
         let all = MessengerReadArgs::default();
-        let read = client.read_swarm_messages(&swarm.id, &all).await.unwrap();
+        let read = client
+            .read_swarm_messages(&swarm.spec, &swarm.id, &all)
+            .await
+            .unwrap();
         assert_eq!(messages, read.messages);
         assert_eq!(messages[2].text, "hello");
 
-        client.remove_swarm(&swarm.id).await.unwrap();
+        client.remove_swarm(&swarm.spec, &swarm.id).await.unwrap();
         assert!(
             project
                 .store()
-                .get_swarm(&swarm.id)
+                .get_swarm(&swarm.spec, &swarm.id)
                 .await
                 .unwrap()
                 .is_none()
@@ -2052,11 +2232,17 @@ pub(crate) mod tests {
             text: "@a say:hello".to_owned(),
             tags: Vec::new(),
         };
-        client.post_swarm_message(&swarm.id, &args).await.unwrap();
-        swarm_messages(&client, &swarm.id, 3).await;
-        idle_swarm(&client, &swarm.id).await;
+        client
+            .post_swarm_message(&swarm.spec, &swarm.id, &args)
+            .await
+            .unwrap();
+        swarm_messages(&client, &swarm, 3).await;
+        idle_swarm(&client, &swarm).await;
         let read = MessengerReadArgs::default();
-        let said = client.read_swarm_messages(&swarm.id, &read).await.unwrap();
+        let said = client
+            .read_swarm_messages(&swarm.spec, &swarm.id, &read)
+            .await
+            .unwrap();
 
         // What another member was told of as the process stopped.
         let session = swarm.members[1].session.clone();
@@ -2066,14 +2252,17 @@ pub(crate) mod tests {
         drop(client);
 
         let (_after, client) = restarted(&before, "parrot/relay").await;
-        let again = client.get_swarm(&swarm.id).await.unwrap();
+        let again = client.get_swarm(&swarm.spec, &swarm.id).await.unwrap();
         assert_eq!(again.members.len(), 3);
-        let kept = client.read_swarm_messages(&swarm.id, &read).await.unwrap();
+        let kept = client
+            .read_swarm_messages(&swarm.spec, &swarm.id, &read)
+            .await
+            .unwrap();
         assert_eq!(kept.messages[..3], said.messages[..]);
 
-        let said = swarm_messages(&client, &swarm.id, 4).await;
+        let said = swarm_messages(&client, &swarm, 4).await;
         assert_eq!(said[3], ("b".to_owned(), "still here".to_owned()));
-        idle_swarm(&client, &swarm.id).await;
+        idle_swarm(&client, &swarm).await;
         // The member that ended its turn before the process stopped is left as it was.
         let told = said_in(&client, &swarm.members[0].session).await;
         assert_eq!(
@@ -2100,12 +2289,12 @@ pub(crate) mod tests {
         drop(client);
 
         let (after, client) = restarted(&before, "parrot/relay").await;
-        let said = swarm_messages(&client, &swarm.id, 2).await;
+        let said = swarm_messages(&client, &swarm, 2).await;
         assert_eq!(said[1], ("a".to_owned(), "cut short".to_owned()));
-        idle_swarm(&client, &swarm.id).await;
+        idle_swarm(&client, &swarm).await;
 
         // Cancelled, with a member's turn left cut short.
-        client.cancel_swarm(&swarm.id).await.unwrap();
+        client.cancel_swarm(&swarm.spec, &swarm.id).await.unwrap();
         let mut cut = after.store().get_session("p", &session).await.unwrap();
         let cut = cut.as_mut().unwrap();
         let told = Message::new(Role::User).with_contents([Part::text("say:never")]);
@@ -2114,36 +2303,49 @@ pub(crate) mod tests {
         drop(client);
         let (last, client) = restarted(&after, "parrot/relay").await;
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        let swarm = client.get_swarm(&swarm.id).await.unwrap();
+        let swarm = client.get_swarm(&swarm.spec, &swarm.id).await.unwrap();
         assert_eq!(swarm.state, SwarmState::Idle);
-        assert_eq!(swarm_messages(&client, &swarm.id, 2).await.len(), 2);
+        assert_eq!(swarm_messages(&client, &swarm, 2).await.len(), 2);
 
         // Told of something, it runs again, and is no longer as cancelled.
         let args = MessengerPostArgs {
             text: "@b say:back".to_owned(),
             tags: Vec::new(),
         };
-        client.post_swarm_message(&swarm.id, &args).await.unwrap();
-        assert_eq!(swarm_messages(&client, &swarm.id, 4).await.len(), 4);
-        let (kept, _) = (last.store().get_swarm(&swarm.id).await.unwrap()).unwrap();
+        client
+            .post_swarm_message(&swarm.spec, &swarm.id, &args)
+            .await
+            .unwrap();
+        assert_eq!(swarm_messages(&client, &swarm, 4).await.len(), 4);
+        let (kept, _) = (last
+            .store()
+            .get_swarm(&swarm.spec, &swarm.id)
+            .await
+            .unwrap())
+        .unwrap();
         assert!(!kept.stopped);
 
         last.store().remove_session("p", &session).await.unwrap();
         drop(client);
         let (_, client) = restarted(&last, "parrot/relay").await;
-        let gone = client.get_swarm(&swarm.id).await.err().unwrap();
+        let gone = client
+            .get_swarm(&swarm.spec, &swarm.id)
+            .await
+            .err()
+            .unwrap();
         assert_eq!(gone.status(), Some(404));
     }
 
-    /// The swarm `id` once it is idle.
-    async fn idle_swarm(client: &Client, id: &str) -> SwarmInfo {
-        let mut swarm = client.get_swarm(id).await.unwrap();
+    /// `swarm` once it is idle.
+    async fn idle_swarm(client: &Client, swarm: &SwarmInfo) -> SwarmInfo {
+        let (spec, id) = (&swarm.spec, &swarm.id);
+        let mut swarm = client.get_swarm(spec, id).await.unwrap();
         for _ in 0..100 {
             if swarm.state == SwarmState::Idle {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            swarm = client.get_swarm(id).await.unwrap();
+            swarm = client.get_swarm(spec, id).await.unwrap();
         }
         swarm
     }
@@ -2156,12 +2358,15 @@ pub(crate) mod tests {
             text: "@a flaky say:hello".to_owned(),
             tags: Vec::new(),
         };
-        client.post_swarm_message(&swarm.id, &args).await.unwrap();
-        let said = swarm_messages(&client, &swarm.id, 3).await;
+        client
+            .post_swarm_message(&swarm.spec, &swarm.id, &args)
+            .await
+            .unwrap();
+        let said = swarm_messages(&client, &swarm, 3).await;
         assert_eq!(said[2], ("a".to_owned(), "hello".to_owned()));
         assert_eq!(FLAKES.load(Ordering::SeqCst), 2);
 
-        let swarm = idle_swarm(&client, &swarm.id).await;
+        let swarm = idle_swarm(&client, &swarm).await;
         assert_eq!(swarm.state, SwarmState::Idle);
         assert!(swarm.members.iter().all(|member| member.error.is_none()));
     }
@@ -2176,11 +2381,14 @@ pub(crate) mod tests {
                 text: text.to_owned(),
                 tags: Vec::new(),
             };
-            let (client, id) = (&client, &swarm.id);
-            async move { client.post_swarm_message(id, &args).await.unwrap() }
+            let (client, swarm) = (&client, &swarm);
+            async move {
+                let posted = client.post_swarm_message(&swarm.spec, &swarm.id, &args);
+                posted.await.unwrap()
+            }
         };
         post("@a boom").await;
-        let said = swarm_messages(&client, &swarm.id, 3).await;
+        let said = swarm_messages(&client, &swarm, 3).await;
         let (from, text) = &said[2];
         assert_eq!(from, "a");
         assert!(
@@ -2190,7 +2398,7 @@ pub(crate) mod tests {
         // The turn, begun again once, and once more on the queue it took back.
         assert_eq!(BOOMS.load(Ordering::SeqCst), 3);
 
-        let idle = idle_swarm(&client, &swarm.id).await;
+        let idle = idle_swarm(&client, &swarm).await;
         assert_eq!(idle.state, SwarmState::Idle);
         let a = idle.members[0].clone();
         assert!(a.error.is_some_and(|why| why.contains("no words")));
@@ -2198,9 +2406,9 @@ pub(crate) mod tests {
         assert!(session.queue.is_empty());
 
         post("@a say:back").await;
-        let said = swarm_messages(&client, &swarm.id, 5).await;
+        let said = swarm_messages(&client, &swarm, 5).await;
         assert_eq!(said[4], ("a".to_owned(), "back".to_owned()));
-        let idle = idle_swarm(&client, &swarm.id).await;
+        let idle = idle_swarm(&client, &swarm).await;
         assert_eq!(idle.members[0].error, None);
     }
 
@@ -2214,26 +2422,29 @@ pub(crate) mod tests {
                 text: text.to_owned(),
                 tags: Vec::new(),
             };
-            let (client, id) = (&client, &swarm.id);
-            async move { client.post_swarm_message(id, &args).await.unwrap() }
+            let (client, swarm) = (&client, &swarm);
+            async move {
+                let posted = client.post_swarm_message(&swarm.spec, &swarm.id, &args);
+                posted.await.unwrap()
+            }
         };
         post("@a forbidden").await;
-        let said = swarm_messages(&client, &swarm.id, 3).await;
+        let said = swarm_messages(&client, &swarm, 3).await;
         let (from, text) = &said[2];
         assert_eq!(from, "a");
         assert!(
             text.starts_with("[runner] a stopped: ") && text.contains("content_filtered"),
             "{text}"
         );
-        let idle = idle_swarm(&client, &swarm.id).await;
+        let idle = idle_swarm(&client, &swarm).await;
         assert_eq!(idle.state, SwarmState::Idle);
         let a = idle.members[0].clone();
         assert!(a.error.is_some_and(|why| why.contains("content_filtered")));
 
         post("@a say:back").await;
-        let said = swarm_messages(&client, &swarm.id, 5).await;
+        let said = swarm_messages(&client, &swarm, 5).await;
         assert_eq!(said[4], ("a".to_owned(), "back".to_owned()));
-        let idle = idle_swarm(&client, &swarm.id).await;
+        let idle = idle_swarm(&client, &swarm).await;
         assert_eq!(idle.members[0].error, None);
         let kept = said_in(&client, &a.session).await;
         assert!(
@@ -2248,9 +2459,9 @@ pub(crate) mod tests {
         let (client, swarm) = parrot_swarm("parrot/relay").await;
         let client = Arc::new(client);
         let told = tokio::spawn({
-            let (client, id) = (client.clone(), swarm.id.clone());
+            let (client, spec, id) = (client.clone(), swarm.spec.clone(), swarm.id.clone());
             async move {
-                let events = client.subscribe_swarm(&id).take(10).map(|event| {
+                let events = client.subscribe_swarm(&spec, &id).take(10).map(|event| {
                     let event = event.unwrap();
                     let SwarmEvent::Member { member, event } = &event else {
                         panic!("{event:?}");
@@ -2267,7 +2478,10 @@ pub(crate) mod tests {
             text: "@a say:+b say:hello".to_owned(),
             tags: Vec::new(),
         };
-        client.post_swarm_message(&swarm.id, &args).await.unwrap();
+        client
+            .post_swarm_message(&swarm.spec, &swarm.id, &args)
+            .await
+            .unwrap();
 
         // Each posts with one call, then answers: a turn of five events.
         let told: Vec<(String, &str)> = told.await.unwrap();
@@ -2279,7 +2493,10 @@ pub(crate) mod tests {
             assert_eq!(of, turn, "{member}: {told:?}");
         }
 
-        let missing = client.subscribe_swarm("none").collect::<Vec<_>>().await;
+        let missing = client
+            .subscribe_swarm(&swarm.spec, "none")
+            .collect::<Vec<_>>()
+            .await;
         assert_eq!(missing[0].as_ref().err().unwrap().status(), Some(404));
     }
 
@@ -2294,9 +2511,9 @@ pub(crate) mod tests {
         let hook = WebhookPutArgs::new(&url, "s").events([SWARM_IDLE]);
         client.put_webhook("ops", &hook).await.unwrap();
         let idles = tokio::spawn({
-            let (client, id) = (client.clone(), swarm.id.clone());
+            let (client, spec, id) = (client.clone(), swarm.spec.clone(), swarm.id.clone());
             async move {
-                let events = client.subscribe_swarm(&id);
+                let events = client.subscribe_swarm(&spec, &id);
                 let idles = events
                     .filter(|event| futures::future::ready(matches!(event, Ok(SwarmEvent::Idle))));
                 let waited = tokio::time::timeout(
@@ -2314,14 +2531,15 @@ pub(crate) mod tests {
                 text: text.to_owned(),
                 tags: Vec::new(),
             };
-            let (client, id) = (client.clone(), swarm.id.clone());
-            async move { client.post_swarm_message(&id, &args).await.unwrap() }
+            let (client, spec, id) = (client.clone(), swarm.spec.clone(), swarm.id.clone());
+            async move { client.post_swarm_message(&spec, &id, &args).await.unwrap() }
         };
         post("@a say:+b say:hello").await;
         let events = taken_by(&taken, 1, "s").await;
         assert_eq!(events[0]["type"], SWARM_IDLE);
+        assert_eq!(events[0]["spec"], swarm.spec.as_str());
         assert_eq!(events[0]["swarm"], swarm.id.as_str());
-        assert_eq!(swarm_messages(&client, &swarm.id, 4).await.len(), 4);
+        assert_eq!(swarm_messages(&client, &swarm, 4).await.len(), 4);
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert_eq!(taken.lock().unwrap().len(), 1);
 
@@ -2343,16 +2561,19 @@ pub(crate) mod tests {
             text: "@all say:@all say:again".to_owned(),
             tags: Vec::new(),
         };
-        client.post_swarm_message(&swarm.id, &args).await.unwrap();
+        client
+            .post_swarm_message(&swarm.spec, &swarm.id, &args)
+            .await
+            .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        let running = client.get_swarm(&swarm.id).await.unwrap();
+        let running = client.get_swarm(&swarm.spec, &swarm.id).await.unwrap();
         assert_eq!(running.state, SwarmState::Running);
 
-        client.cancel_swarm(&swarm.id).await.unwrap();
-        let cancelled = client.get_swarm(&swarm.id).await.unwrap();
+        client.cancel_swarm(&swarm.spec, &swarm.id).await.unwrap();
+        let cancelled = client.get_swarm(&swarm.spec, &swarm.id).await.unwrap();
         assert_eq!(cancelled.state, SwarmState::Idle);
         tokio::time::sleep(std::time::Duration::from_millis(700)).await;
-        assert_eq!(swarm_messages(&client, &swarm.id, 2).await.len(), 2);
+        assert_eq!(swarm_messages(&client, &swarm, 2).await.len(), 2);
         for member in &swarm.members {
             let state = client.get_session("p", &member.session).await.unwrap();
             assert!(state.queue.is_empty());

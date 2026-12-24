@@ -14,8 +14,8 @@ use std::{
 
 pub use ailoy_core::swarm::{
     Member, MemberInfo, MemberSpec, MessageTag, MessengerPostArgs, MessengerReadArgs,
-    MessengerReadOutput, SwarmCreateArgs, SwarmEvent, SwarmInfo, SwarmMessage, SwarmRecord,
-    SwarmState, TagSpec,
+    MessengerReadOutput, SwarmEvent, SwarmInfo, SwarmMessage, SwarmRecord, SwarmSpec,
+    SwarmSpecListOutputItem, SwarmState, TagSpec,
 };
 use futures::{
     FutureExt as _,
@@ -28,8 +28,7 @@ pub use messenger::{ALL, APP, Author, Messenger, is_name_char};
 
 use crate::message::Message;
 
-/// The guide a swarm's messenger starts with, unless given another: `{members}` is its
-/// members, one a line.
+/// The guide a swarm's messenger starts with, unless given another.
 const GUIDE: &str = include_str!("guide.md");
 
 /// What a tool reaches of the swarm its session is a member of.
@@ -81,6 +80,8 @@ pub enum Notice {
 /// A swarm as it runs: its members, which stay as made, and what they share.
 pub struct Swarm {
     pub id: String,
+    /// The name of the spec it is made of.
+    pub spec: String,
     pub members: Vec<Member>,
     /// The tags its messages may carry, beyond `guide`.
     pub tags: Vec<TagSpec>,
@@ -99,25 +100,24 @@ pub struct Swarm {
 }
 
 impl Swarm {
-    /// The swarm `id` of `members`, its messenger started with `guide`, or the default one,
-    /// which notifies nobody; and what it hands on, in order.
+    /// The swarm `id` of the spec `spec`, of `members`, its messenger started with `guide`, or
+    /// the default one, followed by its members and tags, which notifies nobody; and what it
+    /// hands on, in order.
     pub fn new(
         id: String,
+        spec: String,
         members: Vec<Member>,
         tags: Vec<TagSpec>,
         guide: Option<&str>,
     ) -> (Swarm, mpsc::UnboundedReceiver<Notice>) {
-        let listed: Vec<String> = (members.iter())
-            .map(|member| format!("- {}", member.name))
-            .collect();
-        let meant: Vec<String> = (tags.iter())
-            .map(|tag| format!("  - \"{}\": {}", tag.name, tag.means))
-            .collect();
-        let guide = (guide.unwrap_or(GUIDE))
-            .replace("{members}", &listed.join("\n"))
-            .replace("{tags}", &meant.join("\n"));
+        let guide = format!(
+            "{}\n\n{}",
+            guide.unwrap_or(GUIDE).trim_end(),
+            listed(&members, &tags)
+        );
         let record = SwarmRecord {
             id,
+            spec,
             members,
             tags,
             ..Default::default()
@@ -140,6 +140,7 @@ impl Swarm {
     ) -> (Swarm, mpsc::UnboundedReceiver<Notice>) {
         let SwarmRecord {
             id,
+            spec,
             members,
             read,
             stopped,
@@ -163,6 +164,7 @@ impl Swarm {
         };
         let swarm = Swarm {
             id,
+            spec,
             members,
             tags,
             messenger,
@@ -242,6 +244,7 @@ impl Swarm {
     pub fn record(&self) -> SwarmRecord {
         SwarmRecord {
             id: self.id.clone(),
+            spec: self.spec.clone(),
             members: self.members.clone(),
             read: self.messenger.positions(),
             stopped: self.stopped(),
@@ -332,6 +335,25 @@ pub fn system_note(member: &str) -> String {
     )
 }
 
+/// The sections the guide is followed by: the members, and the tags with what each means.
+fn listed(members: &[Member], tags: &[TagSpec]) -> String {
+    let mut listed = String::from("## Members\n");
+    for member in members {
+        listed.push_str(&format!("\n- {}", member.name));
+    }
+    listed.push_str("\n\n## Tags\n");
+    if tags.is_empty() {
+        listed.push_str("\nA message carries no tag.");
+    }
+    for tag in tags {
+        match tag.means.as_str() {
+            "" => listed.push_str(&format!("\n- \"{}\"", tag.name)),
+            means => listed.push_str(&format!("\n- \"{}\": {means}", tag.name)),
+        }
+    }
+    listed
+}
+
 #[cfg(test)]
 mod swarm_tests {
     use super::*;
@@ -348,7 +370,8 @@ mod swarm_tests {
         assert!(check_members(&[member("a"), member("a")]).is_err());
     }
 
-    /// A swarm's messenger starts with the guide, its members listed, and wakes nobody by it.
+    /// A swarm's messenger starts with the guide, its members and tags listed after it, and
+    /// wakes nobody by it.
     #[test]
     fn test_a_swarm_starts_with_its_guide() {
         let member = |name: &str| Member {
@@ -357,13 +380,24 @@ mod swarm_tests {
             session: format!("s-{name}"),
         };
         let members = vec![member("a"), member("r")];
-        let (swarm, mut handed) =
-            Swarm::new("id".to_owned(), members.clone(), TagSpec::defaults(), None);
+        let (swarm, mut handed) = Swarm::new(
+            "id".to_owned(),
+            "spec".to_owned(),
+            members.clone(),
+            TagSpec::defaults(),
+            None,
+        );
         let read = swarm.messenger().read(None, &Default::default());
         let guide = &read.messages[0];
         assert_eq!((guide.index, guide.from.as_str()), (1, APP));
         assert_eq!(guide.tags, [MessageTag::Guide]);
-        assert!(guide.text.contains("- a\n- r\n"), "{}", guide.text);
+        assert!(
+            guide
+                .text
+                .contains("\n\n## Members\n\n- a\n- r\n\n## Tags\n\n- \"note\": "),
+            "{}",
+            guide.text
+        );
         // Handed on to keep, and to notify nobody.
         assert!(matches!(handed.try_recv(), Ok(Notice::Keep(kept)) if kept.index == 1));
         assert!(handed.try_recv().is_err());
@@ -371,14 +405,15 @@ mod swarm_tests {
         let tags = vec![TagSpec::new("fact", "checked")];
         let (swarm, _) = Swarm::new(
             "id".to_owned(),
+            "spec".to_owned(),
             members,
             tags,
-            Some("Do as @all say. {tags}"),
+            Some("Do as @all say."),
         );
         let read = swarm.messenger().read(None, &Default::default());
         assert_eq!(
             read.messages[0].text,
-            "Do as @all say.   - \"fact\": checked"
+            "Do as @all say.\n\n## Members\n\n- a\n- r\n\n## Tags\n\n- \"fact\": checked"
         );
         assert_eq!(swarm.member_of("s-r").map(|m| m.name.as_str()), Some("r"));
     }

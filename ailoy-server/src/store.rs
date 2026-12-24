@@ -6,9 +6,12 @@
 //! <root>/mcp-servers/<name>.json
 //! <root>/model-keys/<org>.json
 //! <root>/webhooks/<name>.json
-//! <root>/swarms/<id>/swarm.json
-//! <root>/swarms/<id>/messages.jsonl
+//! <root>/swarms/<name>/spec.json
+//! <root>/swarms/<name>/sessions/<id>/swarm.json
+//! <root>/swarms/<name>/sessions/<id>/messages.jsonl
 //! ```
+//!
+//! A swarm's spec removed leaves the swarms made of it.
 //!
 //! A name or an id is a path segment as it is, but for each byte other than an ASCII letter, a
 //! digit, `-` or `_`, written `%XX`: none is `.` or `..`, nor holds a separator. A file is
@@ -24,7 +27,7 @@ use std::{
 use ailoy_core::{
     agent::AgentPutArgs,
     message::Message,
-    swarm::{SwarmMessage, SwarmRecord},
+    swarm::{SwarmMessage, SwarmRecord, SwarmSpec},
     tool::MCPServerPutArgs,
     webhook::WebhookPutArgs,
 };
@@ -65,6 +68,13 @@ struct MCPServerFile {
 struct WebhookFile {
     name: String,
     args: WebhookPutArgs,
+}
+
+/// A swarm's spec as its file holds it.
+#[derive(Serialize, Deserialize)]
+struct SwarmSpecFile {
+    name: String,
+    spec: SwarmSpec,
 }
 
 /// A model key as its file holds it.
@@ -151,16 +161,52 @@ fn webhook_path(root: &Path, name: &str) -> PathBuf {
     root.join("webhooks").join(format!("{}.json", encode(name)))
 }
 
-fn swarm_dir(root: &Path, id: &str) -> PathBuf {
-    root.join("swarms").join(encode(id))
+fn swarm_spec_dir(root: &Path, name: &str) -> PathBuf {
+    root.join("swarms").join(encode(name))
 }
 
-fn swarm_path(root: &Path, id: &str) -> PathBuf {
-    swarm_dir(root, id).join("swarm.json")
+fn swarm_spec_path(root: &Path, name: &str) -> PathBuf {
+    swarm_spec_dir(root, name).join("spec.json")
 }
 
-fn swarm_messages_path(root: &Path, id: &str) -> PathBuf {
-    swarm_dir(root, id).join("messages.jsonl")
+fn swarm_dir(root: &Path, spec: &str, id: &str) -> PathBuf {
+    swarm_spec_dir(root, spec).join("sessions").join(encode(id))
+}
+
+fn swarm_path(root: &Path, spec: &str, id: &str) -> PathBuf {
+    swarm_dir(root, spec, id).join("swarm.json")
+}
+
+fn swarm_messages_path(root: &Path, spec: &str, id: &str) -> PathBuf {
+    swarm_dir(root, spec, id).join("messages.jsonl")
+}
+
+/// The directories in `dir`; none where there is no `dir`.
+fn subdirs(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
+    };
+    let mut dirs = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            dirs.push(entry.path());
+        }
+    }
+    Ok(dirs)
+}
+
+/// Remove `dir` and the directories above it up to `root`, each where it is left empty.
+fn prune(root: &Path, dir: &Path) {
+    let mut dir = Some(dir);
+    while let Some(at) = dir.filter(|at| *at != root && at.starts_with(root)) {
+        if std::fs::remove_dir(at).is_err() {
+            break;
+        }
+        dir = at.parent();
+    }
 }
 
 /// The messages the file at `path` holds, one a line; none where there is no file. A last
@@ -544,16 +590,18 @@ impl AgentStore for FileStore {
     }
 
     fn put_swarm<'a>(&'a self, swarm: &'a SwarmRecord) -> BoxFuture<'a, anyhow::Result<()>> {
-        let (path, swarm) = (swarm_path(&self.root, &swarm.id), swarm.clone());
+        let path = swarm_path(&self.root, &swarm.spec, &swarm.id);
+        let swarm = swarm.clone();
         self.run(true, move |_| write(&path, &swarm))
     }
 
     fn append_swarm_message<'a>(
         &'a self,
+        spec: &'a str,
         id: &'a str,
         message: &'a SwarmMessage,
     ) -> BoxFuture<'a, anyhow::Result<()>> {
-        let path = swarm_messages_path(&self.root, id);
+        let path = swarm_messages_path(&self.root, spec, id);
         let line = serde_json::to_string(message);
         self.run(true, move |_| {
             let appended = || -> io::Result<()> {
@@ -566,43 +614,102 @@ impl AgentStore for FileStore {
         })
     }
 
-    fn get_swarm<'a>(&'a self, id: &'a str) -> BoxFuture<'a, anyhow::Result<Option<KeptSwarm>>> {
-        let id = id.to_owned();
+    fn get_swarm<'a>(
+        &'a self,
+        spec: &'a str,
+        id: &'a str,
+    ) -> BoxFuture<'a, anyhow::Result<Option<KeptSwarm>>> {
+        let (spec, id) = (spec.to_owned(), id.to_owned());
         self.run(false, move |root| {
-            let Some(swarm) = read::<SwarmRecord>(&swarm_path(root, &id))? else {
+            let Some(swarm) = read::<SwarmRecord>(&swarm_path(root, &spec, &id))? else {
                 return Ok(None);
             };
-            Ok(Some((
-                swarm,
-                read_messages(&swarm_messages_path(root, &id))?,
-            )))
+            let messages = read_messages(&swarm_messages_path(root, &spec, &id))?;
+            Ok(Some((swarm, messages)))
         })
     }
 
-    fn list_swarms(&self) -> BoxFuture<'_, anyhow::Result<Vec<String>>> {
+    fn list_swarms(&self) -> BoxFuture<'_, anyhow::Result<Vec<(String, String)>>> {
         self.run(false, |root| {
-            let entries = match std::fs::read_dir(root.join("swarms")) {
-                Ok(entries) => entries,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-                Err(e) => return Err(e).context("reading the swarms"),
-            };
-            let mut ids = Vec::new();
-            for entry in entries {
-                if let Some(swarm) = read::<SwarmRecord>(&entry?.path().join("swarm.json"))? {
-                    ids.push(swarm.id);
+            let mut keys = Vec::new();
+            for spec in subdirs(&root.join("swarms"))? {
+                for dir in subdirs(&spec.join("sessions"))? {
+                    if let Some(swarm) = read::<SwarmRecord>(&dir.join("swarm.json"))? {
+                        keys.push((swarm.spec, swarm.id));
+                    }
                 }
             }
-            ids.sort();
-            Ok(ids)
+            keys.sort();
+            Ok(keys)
         })
     }
 
-    fn remove_swarm<'a>(&'a self, id: &'a str) -> BoxFuture<'a, anyhow::Result<bool>> {
-        let dir = swarm_dir(&self.root, id);
-        self.run(true, move |_| match std::fs::remove_dir_all(&dir) {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e).with_context(|| format!("removing {}", dir.display())),
+    fn remove_swarm<'a>(
+        &'a self,
+        spec: &'a str,
+        id: &'a str,
+    ) -> BoxFuture<'a, anyhow::Result<bool>> {
+        let dir = swarm_dir(&self.root, spec, id);
+        self.run(true, move |root| {
+            let removed = match std::fs::remove_dir_all(&dir) {
+                Ok(()) => true,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                Err(e) => return Err(e).with_context(|| format!("removing {}", dir.display())),
+            };
+            prune(
+                &root.join("swarms"),
+                dir.parent().expect("a swarm is in its spec's"),
+            );
+            Ok(removed)
+        })
+    }
+
+    fn put_swarm_spec<'a>(
+        &'a self,
+        name: &'a str,
+        spec: &'a SwarmSpec,
+    ) -> BoxFuture<'a, anyhow::Result<()>> {
+        let path = swarm_spec_path(&self.root, name);
+        let file = SwarmSpecFile {
+            name: name.to_owned(),
+            spec: spec.clone(),
+        };
+        self.run(true, move |_| write(&path, &file))
+    }
+
+    fn get_swarm_spec<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> BoxFuture<'a, anyhow::Result<Option<SwarmSpec>>> {
+        let path = swarm_spec_path(&self.root, name);
+        self.run(false, move |_| {
+            Ok(read::<SwarmSpecFile>(&path)?.map(|file| file.spec))
+        })
+    }
+
+    fn list_swarm_specs(&self) -> BoxFuture<'_, anyhow::Result<Vec<(String, SwarmSpec)>>> {
+        self.run(false, |root| {
+            let mut files = Vec::new();
+            for dir in subdirs(&root.join("swarms"))? {
+                files.extend(read::<SwarmSpecFile>(&dir.join("spec.json"))?);
+            }
+            files.sort_by(|a, b| a.name.cmp(&b.name));
+            Ok(files
+                .into_iter()
+                .map(|file| (file.name, file.spec))
+                .collect())
+        })
+    }
+
+    fn remove_swarm_spec<'a>(&'a self, name: &'a str) -> BoxFuture<'a, anyhow::Result<bool>> {
+        let path = swarm_spec_path(&self.root, name);
+        self.run(true, move |root| {
+            let removed = remove(&path)?;
+            prune(
+                &root.join("swarms"),
+                path.parent().expect("a file is in a directory"),
+            );
+            Ok(removed)
         })
     }
 }
@@ -696,6 +803,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_a_swarm_spec_is_kept_until_removed() {
+        use ailoy_core::swarm::{MemberSpec, SwarmSpec};
+
+        let (_dir, store) = store();
+        let spec = |agent: &str| SwarmSpec {
+            members: vec![MemberSpec::new("a", agent)],
+            guide: Some("go".to_owned()),
+            tags: None,
+        };
+        assert!(store.get_swarm_spec("pair").await.unwrap().is_none());
+        store.put_swarm_spec("pair", &spec("p")).await.unwrap();
+        store.put_swarm_spec("pair", &spec("q")).await.unwrap();
+        store.put_swarm_spec("a b", &spec("p")).await.unwrap();
+        let listed = store.list_swarm_specs().await.unwrap();
+        assert_eq!(
+            listed,
+            [
+                ("a b".to_owned(), spec("p")),
+                ("pair".to_owned(), spec("q"))
+            ]
+        );
+        assert_eq!(store.get_swarm_spec("pair").await.unwrap(), Some(spec("q")));
+        assert!(store.list_swarms().await.unwrap().is_empty());
+
+        // Removed, it leaves the swarms made of it.
+        let swarm = SwarmRecord {
+            id: "s1".to_owned(),
+            spec: "pair".to_owned(),
+            ..Default::default()
+        };
+        store.put_swarm(&swarm).await.unwrap();
+        assert!(store.remove_swarm_spec("pair").await.unwrap());
+        assert!(!store.remove_swarm_spec("pair").await.unwrap());
+        assert_eq!(store.list_swarm_specs().await.unwrap().len(), 1);
+        let kept = store.list_swarms().await.unwrap();
+        assert_eq!(kept, [("pair".to_owned(), "s1".to_owned())]);
+    }
+
+    #[tokio::test]
     async fn test_a_webhook_is_kept_until_removed() {
         let (_dir, store) = store();
         let args = WebhookPutArgs::new("https://hooks.example.com/a", "s1").events(["x"]);
@@ -728,32 +874,43 @@ mod tests {
             tags: Vec::new(),
             text: format!("message {index}\nof two lines"),
         };
-        store.append_swarm_message("s1", &message(1)).await.unwrap();
-        assert!(store.get_swarm("s1").await.unwrap().is_none());
+        store
+            .append_swarm_message("pair", "s1", &message(1))
+            .await
+            .unwrap();
+        assert!(store.get_swarm("pair", "s1").await.unwrap().is_none());
         assert!(store.list_swarms().await.unwrap().is_empty());
 
         let mut swarm = SwarmRecord {
             id: "s1".to_owned(),
+            spec: "pair".to_owned(),
             ..Default::default()
         };
         store.put_swarm(&swarm).await.unwrap();
-        store.append_swarm_message("s1", &message(2)).await.unwrap();
+        store
+            .append_swarm_message("pair", "s1", &message(2))
+            .await
+            .unwrap();
         swarm.read.insert("a".to_owned(), 2);
         store.put_swarm(&swarm).await.unwrap();
-        let (kept, messages) = store.get_swarm("s1").await.unwrap().unwrap();
-        assert_eq!(kept.read.get("a"), Some(&2));
+        let (kept, messages) = store.get_swarm("pair", "s1").await.unwrap().unwrap();
+        assert_eq!((kept.spec.as_str(), kept.read.get("a")), ("pair", Some(&2)));
         assert_eq!(messages, [message(1), message(2)]);
-        assert_eq!(store.list_swarms().await.unwrap(), ["s1"]);
+        let kept = store.list_swarms().await.unwrap();
+        assert_eq!(kept, [("pair".to_owned(), "s1".to_owned())]);
+        assert!(store.get_swarm("other", "s1").await.unwrap().is_none());
 
-        let path = dir.path().join("swarms/s1/messages.jsonl");
+        let path = dir.path().join("swarms/pair/sessions/s1/messages.jsonl");
         let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
         file.write_all(b"{\"index\": 3, \"ti").unwrap();
-        let (_, messages) = store.get_swarm("s1").await.unwrap().unwrap();
+        let (_, messages) = store.get_swarm("pair", "s1").await.unwrap().unwrap();
         assert_eq!(messages.len(), 2);
 
-        assert!(store.remove_swarm("s1").await.unwrap());
-        assert!(!store.remove_swarm("s1").await.unwrap());
-        assert!(store.get_swarm("s1").await.unwrap().is_none());
+        assert!(store.remove_swarm("pair", "s1").await.unwrap());
+        assert!(!store.remove_swarm("pair", "s1").await.unwrap());
+        assert!(store.get_swarm("pair", "s1").await.unwrap().is_none());
+        // Nothing is left of a spec with no file and no swarm.
+        assert!(!dir.path().join("swarms/pair").exists());
     }
 
     /// A session's queue is added to and dropped from on its own: keeping the session leaves it.

@@ -8,9 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent::SessionEvent;
 
-/// What making a swarm takes: `POST /swarms/`'s body.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
-pub struct SwarmCreateArgs {
+/// What a swarm is made of: `PUT /swarms/{name}`'s body, kept to make swarms of by name.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SwarmSpec {
     /// Its members, which stay as given: at least one.
     pub members: Vec<MemberSpec>,
 
@@ -19,9 +19,18 @@ pub struct SwarmCreateArgs {
     pub guide: Option<String>,
 
     /// The tags a message may carry, beyond `guide`, which the app alone puts on: `note` and
-    /// `result`, unless given. `{tags}` in the guide is them, one a line with what each means.
+    /// `result`, unless given. The guide is followed by them, one a line with what each means.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<TagSpec>>,
+}
+
+/// A swarm's spec a project keeps, as the server answers it.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SwarmSpecListOutputItem {
+    /// The name it is kept under, and swarms are made of it by.
+    pub name: String,
+
+    pub spec: SwarmSpec,
 }
 
 /// A tag the messages of a swarm may carry.
@@ -57,7 +66,7 @@ impl TagSpec {
 }
 
 /// A member of a swarm to make.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MemberSpec {
     /// What the member writes and is named by in the swarm, as `@name`: letters, digits, `-`
     /// and `_`, and neither `all` nor `app`.
@@ -81,6 +90,9 @@ impl MemberSpec {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SwarmInfo {
     pub id: String,
+
+    /// The name of the spec it is made of.
+    pub spec: String,
 
     pub members: Vec<MemberInfo>,
 
@@ -109,6 +121,10 @@ pub struct Member {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SwarmRecord {
     pub id: String,
+
+    /// The name of the spec it is made of.
+    #[serde(default)]
+    pub spec: String,
 
     pub members: Vec<Member>,
 
@@ -201,7 +217,7 @@ impl MessageTag {
     }
 }
 
-/// What writing to a messenger takes: `POST /swarms/{id}/messages`'s body, and the
+/// What writing to a messenger takes: `POST /swarms/{name}/sessions/{id}/messages`'s body, and the
 /// `messenger_post` tool's arguments.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 pub struct MessengerPostArgs {
@@ -211,7 +227,7 @@ pub struct MessengerPostArgs {
     pub tags: Vec<MessageTag>,
 }
 
-/// Which messages of a messenger to read: `GET /swarms/{id}/messages`'s query, and the
+/// Which messages of a messenger to read: `GET /swarms/{name}/sessions/{id}/messages`'s query, and the
 /// `messenger_read` tool's arguments.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 pub struct MessengerReadArgs {

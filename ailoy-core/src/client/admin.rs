@@ -19,8 +19,8 @@ use crate::{
         ProjectMemberSetArgs, Role,
     },
     swarm::{
-        MessengerPostArgs, MessengerReadArgs, MessengerReadOutput, SwarmCreateArgs, SwarmEvent,
-        SwarmInfo, SwarmMessage,
+        MessengerPostArgs, MessengerReadArgs, MessengerReadOutput, SwarmEvent, SwarmInfo,
+        SwarmMessage, SwarmSpec, SwarmSpecListOutputItem,
     },
     tool::{MCPServerListOutputItem, MCPServerPutArgs, ToolDesc},
     webhook::{WebhookListOutputItem, WebhookPutArgs},
@@ -311,55 +311,106 @@ impl Client {
         self.inner.delete(&path).await
     }
 
-    /// Make a swarm of the members `args` names, each with a session of its agent.
-    pub async fn create_swarm(&self, args: &SwarmCreateArgs) -> Result<SwarmInfo, Error> {
-        self.inner.post("/swarms/", args).await
+    /// Every swarm's spec the project keeps.
+    pub async fn list_swarm_specs(&self) -> Result<Vec<SwarmSpecListOutputItem>, Error> {
+        self.inner.get("/swarms/").await
     }
 
-    /// The swarm `id`: its members, and whether each is running.
-    pub async fn get_swarm(&self, id: impl AsRef<str>) -> Result<SwarmInfo, Error> {
-        let path = format!("/swarms/{}", segment(id.as_ref()));
+    /// Keep the swarm's spec `spec` under `name`, in place of one already there, to make
+    /// swarms of. Its agents are looked for as a swarm is made of it.
+    pub async fn put_swarm_spec(
+        &self,
+        name: impl AsRef<str>,
+        spec: &SwarmSpec,
+    ) -> Result<SwarmSpecListOutputItem, Error> {
+        let path = format!("/swarms/{}", segment(name.as_ref()));
+        self.inner.put(&path, spec).await
+    }
+
+    /// The swarm's spec `name`.
+    pub async fn get_swarm_spec(
+        &self,
+        name: impl AsRef<str>,
+    ) -> Result<SwarmSpecListOutputItem, Error> {
+        let path = format!("/swarms/{}", segment(name.as_ref()));
         self.inner.get(&path).await
     }
 
-    /// Remove the swarm `id` with its members' sessions.
-    pub async fn remove_swarm(&self, id: impl AsRef<str>) -> Result<(), Error> {
-        let path = format!("/swarms/{}", segment(id.as_ref()));
+    /// Keep the swarm's spec `name` no longer. The swarms made of it stay.
+    pub async fn remove_swarm_spec(&self, name: impl AsRef<str>) -> Result<(), Error> {
+        let path = format!("/swarms/{}", segment(name.as_ref()));
         self.inner.delete(&path).await
     }
 
-    /// Cancel the turn of every member of the swarm `id`, and empty their queues.
-    pub async fn cancel_swarm(&self, id: impl AsRef<str>) -> Result<(), Error> {
-        let path = format!("/swarms/{}/cancel", segment(id.as_ref()));
+    /// Make a swarm of the spec `spec`, each member with a session of its agent.
+    pub async fn create_swarm(&self, spec: impl AsRef<str>) -> Result<SwarmInfo, Error> {
+        let path = format!("/swarms/{}/sessions/", segment(spec.as_ref()));
+        self.inner.post(&path, &serde_json::json!({})).await
+    }
+
+    /// Every swarm of the spec `spec`, in the order made.
+    pub async fn list_swarms(&self, spec: impl AsRef<str>) -> Result<Vec<SwarmInfo>, Error> {
+        let path = format!("/swarms/{}/sessions/", segment(spec.as_ref()));
+        self.inner.get(&path).await
+    }
+
+    /// The swarm `id` of the spec `spec`: its members, and whether each is running.
+    pub async fn get_swarm(
+        &self,
+        spec: impl AsRef<str>,
+        id: impl AsRef<str>,
+    ) -> Result<SwarmInfo, Error> {
+        self.inner.get(&swarm_path(spec, id, "")).await
+    }
+
+    /// Remove the swarm `id` of the spec `spec` with its members' sessions.
+    pub async fn remove_swarm(
+        &self,
+        spec: impl AsRef<str>,
+        id: impl AsRef<str>,
+    ) -> Result<(), Error> {
+        self.inner.delete(&swarm_path(spec, id, "")).await
+    }
+
+    /// Cancel the turn of every member of the swarm `id` of the spec `spec`, and empty their
+    /// queues.
+    pub async fn cancel_swarm(
+        &self,
+        spec: impl AsRef<str>,
+        id: impl AsRef<str>,
+    ) -> Result<(), Error> {
+        let path = swarm_path(spec, id, "/cancel");
         self.inner.post_empty(&path, &()).await
     }
 
-    /// What happens in the sessions of the members of the swarm `id` from now, each with the
-    /// member it is of. Nothing before is sent again, and the stream stays open until dropped
-    /// or the swarm is removed.
+    /// What happens in the sessions of the members of the swarm `id` of the spec `spec` from
+    /// now, each with the member it is of. Nothing before is sent again, and the stream stays
+    /// open until dropped or the swarm is removed.
     pub fn subscribe_swarm<'a>(
         &'a self,
+        spec: impl AsRef<str>,
         id: impl AsRef<str>,
     ) -> impl Stream<Item = Result<SwarmEvent, Error>> + Send + 'a {
-        let path = format!("/swarms/{}/events", segment(id.as_ref()));
-        super::swarm_events(&self.inner, path)
+        super::swarm_events(&self.inner, swarm_path(spec, id, "/events"))
     }
 
-    /// Write a message to the messenger of the swarm `id`, as the app: a member its text
-    /// names as `@name` is told, and starts a turn where it has none running.
+    /// Write a message to the messenger of the swarm `id` of the spec `spec`, as the app: a
+    /// member its text names as `@name` is told, and starts a turn where it has none running.
     pub async fn post_swarm_message(
         &self,
+        spec: impl AsRef<str>,
         id: impl AsRef<str>,
         args: &MessengerPostArgs,
     ) -> Result<SwarmMessage, Error> {
-        let path = format!("/swarms/{}/messages", segment(id.as_ref()));
+        let path = swarm_path(spec, id, "/messages");
         self.inner.post(&path, args).await
     }
 
-    /// The messages of the messenger of the swarm `id` that `args` asks for, in the order
-    /// written.
+    /// The messages of the messenger of the swarm `id` of the spec `spec` that `args` asks
+    /// for, in the order written.
     pub async fn read_swarm_messages(
         &self,
+        spec: impl AsRef<str>,
         id: impl AsRef<str>,
         args: &MessengerReadArgs,
     ) -> Result<MessengerReadOutput, Error> {
@@ -374,12 +425,8 @@ impl Client {
             let tag = serde_json::to_value(tag).unwrap_or_default();
             query.push(format!("tag={}", segment(tag.as_str().unwrap_or_default())));
         }
-        let path = format!(
-            "/swarms/{}/messages?{}",
-            segment(id.as_ref()),
-            query.join("&")
-        );
-        self.inner.get(&path).await
+        let path = swarm_path(spec, id, "/messages");
+        self.inner.get(&format!("{path}?{}", query.join("&"))).await
     }
 
     /// Cancel the turn running in the session `id` of the agent `agent`: answers once the
@@ -451,4 +498,10 @@ impl From<http_over_x::Client> for Client {
     fn from(inner: http_over_x::Client) -> Self {
         Client { inner }
     }
+}
+
+/// The path of the swarm `id` of the spec `spec`, followed by `rest`.
+fn swarm_path(spec: impl AsRef<str>, id: impl AsRef<str>, rest: &str) -> String {
+    let (spec, id) = (segment(spec.as_ref()), segment(id.as_ref()));
+    format!("/swarms/{spec}/sessions/{id}{rest}")
 }
