@@ -7,6 +7,17 @@ use crate::{
     model::{LangModelOptions, ModelKeyProvider, ThinkingEffort},
 };
 
+/// `name` with each byte but an ASCII letter or digit spelled `_xx` in hex: as `{user}` in a
+/// sandbox volume's name is replaced.
+pub(crate) fn spelled(name: &str) -> String {
+    (name.bytes())
+        .map(|b| match b.is_ascii_alphanumeric() {
+            true => (b as char).to_string(),
+            false => format!("_{b:02x}"),
+        })
+        .collect()
+}
+
 /// What makes an agent distinct: its model, instruction, tools and sandbox.
 ///
 /// It names what the agent uses and holds none of it: where the agent runs, the model is built
@@ -129,22 +140,14 @@ impl AgentSpec {
         project: &str,
         user: Option<&str>,
     ) -> Result<Option<SandboxSpec>, Refusal> {
-        let spell = |name: &str| -> String {
-            (name.bytes())
-                .map(|b| match b.is_ascii_alphanumeric() {
-                    true => (b as char).to_string(),
-                    false => format!("_{b:02x}"),
-                })
-                .collect()
-        };
         let Some(mut args) = self.sandbox.clone() else {
             return Ok(None);
         };
         for volume in &mut args.volumes {
             if volume.volume.contains("{user}") {
                 let user = user.ok_or(Refusal::NoUser)?;
-                let spelled = format!("{}.{}", spell(project), spell(user));
-                volume.volume = volume.volume.replace("{user}", &spelled);
+                let owner = format!("{}.{}", spelled(project), spelled(user));
+                volume.volume = volume.volume.replace("{user}", &owner);
             }
         }
         Ok(Some(args))

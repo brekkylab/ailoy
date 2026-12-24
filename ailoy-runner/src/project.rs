@@ -21,6 +21,7 @@ use ailoy_core::{
     model::{ModelKeyProvider, ModelListOutputItem, ThinkingEffort},
     project::{AppAuth, ProjectListOutputItem, ProjectMemberListOutputItem, Role, is_project_name},
     tool::{MCPServerListOutputItem, MCPServerPutArgs, ToolDesc},
+    volume::{DirEntry, VolumeAgent, VolumeListOutputItem, is_volume_of},
     webhook::{SWARM_IDLE, TURN_ENDED, TURN_FAILED, WebhookListOutputItem, WebhookPutArgs},
 };
 use futures::{FutureExt as _, Stream, StreamExt as _, future::BoxFuture};
@@ -28,6 +29,7 @@ use indexmap::IndexMap;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::{Notify, watch};
 use tracing::{Instrument as _, Span, field::Empty};
+use virtx::Files as _;
 
 use crate::{
     agent::{AgentProvider, AgentRuntime, AgentStore, MemoryStore, SessionRecord},
@@ -717,6 +719,108 @@ impl Project {
         let tag = recipe_tag(&sandbox.image);
         let job = self.virtx()?.build_image(sandbox.image, tag).await?;
         Ok(job.info().clone())
+    }
+
+    /// Every volume of its virtx, each with its agents whose sandboxes mount it.
+    pub async fn list_volumes(&self) -> Result<Vec<VolumeListOutputItem>, Error> {
+        let volumes = self.virtx()?.list_volume().await?;
+        let listed = self
+            .volumes_listed(volumes.iter().map(|v| v.info().clone()))
+            .await?;
+        Ok(listed)
+    }
+
+    /// Make an empty volume on its virtx under `name`, or one virtx picks; as it is listed.
+    pub async fn create_volume(&self, name: Option<&str>) -> Result<VolumeListOutputItem, Error> {
+        let volume = self.virtx()?.create_volume(name).await?;
+        let listed = self.volumes_listed([volume.info().clone()]).await?;
+        Ok(listed.into_iter().next().expect("one volume is listed"))
+    }
+
+    /// Delete the volume `name` of its virtx and everything in it.
+    pub async fn remove_volume(&self, name: &str) -> Result<(), Error> {
+        Ok(self.virtx()?.get_volume(name).await?.remove().await?)
+    }
+
+    /// The entries of the directory at `path` in the volume `name`, directories first, then by
+    /// name.
+    pub async fn read_volume_dir(&self, name: &str, path: &str) -> Result<Vec<DirEntry>, Error> {
+        let mut entries = self.volume(name)?.read_dir(path).await?;
+        entries.sort_by(|a, b| {
+            (b.metadata.is_dir.cmp(&a.metadata.is_dir)).then_with(|| a.name.cmp(&b.name))
+        });
+        Ok(entries)
+    }
+
+    /// Create the directory at `path` in the volume `name`.
+    pub async fn create_volume_dir(&self, name: &str, path: &str) -> Result<(), Error> {
+        Ok(self.volume(name)?.create_dir(path).await?)
+    }
+
+    /// The whole file at `path` in the volume `name`.
+    pub async fn read_volume_file(&self, name: &str, path: &str) -> Result<Vec<u8>, Error> {
+        Ok(self.volume(name)?.read_file(path, 0, None).await?)
+    }
+
+    /// Write `content` as the whole file at `path` in the volume `name`, over what is there.
+    pub async fn write_volume_file(
+        &self,
+        name: &str,
+        path: &str,
+        content: &[u8],
+    ) -> Result<(), Error> {
+        Ok(self.volume(name)?.write_file(path, content, None).await?)
+    }
+
+    /// Remove what is at `path` in the volume `name`: a directory with everything in it.
+    pub async fn remove_volume_file(&self, name: &str, path: &str) -> Result<(), Error> {
+        Ok(self.volume(name)?.remove_file(path, false).await?)
+    }
+
+    /// The volume `name` of its virtx, unasked: a call on its files is refused where there is
+    /// none.
+    fn volume(&self, name: &str) -> Result<virtx::Volume, Error> {
+        let info = virtx::VolumeInfo {
+            name: name.to_owned(),
+            size: 0,
+        };
+        Ok(self.virtx()?.volume(info))
+    }
+
+    /// `volumes` as they are listed: each with its agents whose specs' sandboxes mount it, and
+    /// the name with `{user}` they give it, where it is one user's.
+    async fn volumes_listed(
+        &self,
+        volumes: impl IntoIterator<Item = virtx::VolumeInfo>,
+    ) -> Result<Vec<VolumeListOutputItem>, Error> {
+        let agents = self.store().list_agents().await.map_err(Error::Store)?;
+        let mounts: Vec<(String, virtx::SandboxVolume)> = (agents.into_iter())
+            .flat_map(|(name, args)| {
+                let volumes = args.spec.sandbox.map(|s| s.volumes).unwrap_or_default();
+                volumes.into_iter().map(move |v| (name.clone(), v))
+            })
+            .collect();
+        let listed = volumes.into_iter().map(|volume| {
+            let of: Vec<_> = (mounts.iter())
+                .filter(|(_, mount)| is_volume_of(&mount.volume, self.name(), &volume.name))
+                .collect();
+            let pattern = (of.iter())
+                .map(|(_, mount)| &mount.volume)
+                .find(|declared| declared.contains("{user}"));
+            VolumeListOutputItem {
+                pattern: pattern.cloned(),
+                agents: (of.iter())
+                    .map(|(agent, mount)| VolumeAgent {
+                        agent: agent.clone(),
+                        path: mount.path.clone(),
+                        readonly: mount.readonly,
+                    })
+                    .collect(),
+                name: volume.name,
+                size: volume.size,
+            }
+        });
+        Ok(listed.collect())
     }
 
     /// Every tool it is provided, as each is described to a model.

@@ -1,10 +1,11 @@
 use std::{io, process::Command};
 
 use futures::{Stream, StreamExt as _};
+use http_body_util::BodyExt as _;
 use http_over_x::{
-    Auth, Error,
-    http::{HeaderMap, HeaderName, HeaderValue},
-    segment,
+    Auth, Error, full,
+    http::{self, HeaderMap, HeaderName, HeaderValue, Method},
+    refused, segment, segments,
 };
 
 use crate::{
@@ -27,6 +28,7 @@ use crate::{
         SwarmMessage, SwarmSpec, SwarmSpecListOutputItem,
     },
     tool::{MCPServerListOutputItem, MCPServerPutArgs, ToolDesc},
+    volume::{DirEntry, VolumeCreateArgs, VolumeListOutputItem},
     webhook::{WebhookListOutputItem, WebhookPutArgs},
 };
 
@@ -397,6 +399,107 @@ impl Client {
         self.inner.post(&path, &serde_json::json!({})).await
     }
 
+    /// Every volume of the project's virtx, each with the agents whose sandboxes mount it.
+    pub async fn list_volumes(&self) -> Result<Vec<VolumeListOutputItem>, Error> {
+        self.inner.get("/volumes/").await
+    }
+
+    /// Make an empty volume on the project's virtx under `name`, or one virtx picks.
+    pub async fn create_volume(
+        &self,
+        name: Option<impl Into<String>>,
+    ) -> Result<VolumeListOutputItem, Error> {
+        let args = VolumeCreateArgs {
+            name: name.map(Into::into),
+        };
+        self.inner.post("/volumes/", &args).await
+    }
+
+    /// Delete the volume `name` and everything in it.
+    pub async fn remove_volume(&self, name: impl AsRef<str>) -> Result<(), Error> {
+        let path = format!("/volumes/{}", segment(name.as_ref()));
+        self.inner.delete(&path).await
+    }
+
+    /// The entries of the directory at `path` in the volume `name`, directories first, then by
+    /// name; the empty path is its root.
+    pub async fn read_volume_dir(
+        &self,
+        name: impl AsRef<str>,
+        path: impl AsRef<str>,
+    ) -> Result<Vec<DirEntry>, Error> {
+        let path = volume_path(name.as_ref(), "dir", path.as_ref());
+        self.inner.get(&path).await
+    }
+
+    /// Create the directory at `path` in the volume `name`, whose parent must exist.
+    pub async fn create_volume_dir(
+        &self,
+        name: impl AsRef<str>,
+        path: impl AsRef<str>,
+    ) -> Result<(), Error> {
+        let path = volume_path(name.as_ref(), "dir", path.as_ref());
+        self.send_bytes(Method::PUT, &path, Vec::new())
+            .await
+            .map(drop)
+    }
+
+    /// The whole file at `path` in the volume `name`.
+    pub async fn read_volume_file(
+        &self,
+        name: impl AsRef<str>,
+        path: impl AsRef<str>,
+    ) -> Result<Vec<u8>, Error> {
+        let path = volume_path(name.as_ref(), "files", path.as_ref());
+        self.send_bytes(Method::GET, &path, Vec::new()).await
+    }
+
+    /// Write `content` as the whole file at `path` in the volume `name`, over what is there.
+    /// Its parent directory must exist.
+    pub async fn write_volume_file(
+        &self,
+        name: impl AsRef<str>,
+        path: impl AsRef<str>,
+        content: impl Into<Vec<u8>>,
+    ) -> Result<(), Error> {
+        let path = volume_path(name.as_ref(), "files", path.as_ref());
+        self.send_bytes(Method::PUT, &path, content.into())
+            .await
+            .map(drop)
+    }
+
+    /// Remove what is at `path` in the volume `name`: a directory with everything in it.
+    pub async fn remove_volume_file(
+        &self,
+        name: impl AsRef<str>,
+        path: impl AsRef<str>,
+    ) -> Result<(), Error> {
+        let path = volume_path(name.as_ref(), "files", path.as_ref());
+        self.inner.delete(&path).await
+    }
+
+    /// Send `method` to `path` with `body` as raw bytes, and answer the body of a success.
+    async fn send_bytes(
+        &self,
+        method: Method,
+        path: &str,
+        body: Vec<u8>,
+    ) -> Result<Vec<u8>, Error> {
+        let request = http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header(http::header::CONTENT_TYPE, "application/octet-stream")
+            .body(full(body))
+            .map_err(|e| Error::Client(format!("not a request: {e}")))?;
+        let response = self.inner.send(request).await?;
+        if !response.status().is_success() {
+            return Err(refused(response).await);
+        }
+        let body = response.into_body().collect().await;
+        let body = body.map_err(|e| Error::Transport(format!("reading the response: {e}")))?;
+        Ok(body.to_bytes().to_vec())
+    }
+
     /// Every swarm's spec the project keeps.
     pub async fn list_swarm_specs(&self) -> Result<Vec<SwarmSpecListOutputItem>, Error> {
         self.inner.get("/swarms/").await
@@ -590,4 +693,9 @@ impl From<http_over_x::Client> for Client {
 fn swarm_path(spec: impl AsRef<str>, id: impl AsRef<str>, rest: &str) -> String {
     let (spec, id) = (segment(spec.as_ref()), segment(id.as_ref()));
     format!("/swarms/{spec}/sessions/{id}{rest}")
+}
+
+/// The path of `path` under `kind` (`dir` or `files`) of the volume `name`.
+fn volume_path(name: &str, kind: &str, path: &str) -> String {
+    format!("/volumes/{}/{kind}/{}", segment(name), segments(path))
 }

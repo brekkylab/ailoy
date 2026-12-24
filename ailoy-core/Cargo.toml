@@ -17,6 +17,7 @@ base64 = "0.23"
 bytes = { version = "1", optional = true }
 futures = "0.3"
 http-body = { version = "1", optional = true }
+http-body-util = { version = "0.1", optional = true }
 http-over-x = { git = "https://github.com/ailoy-co/http-over-x", rev = "f21730b", default-features = false, features = ["client"], optional = true }
 hyper = { version = "1", default-features = false, optional = true }
 indexmap = { version = "2", features = ["serde"] }
@@ -39,7 +40,7 @@ ailoy-core = { path = ".", features = ["client"] }
 tokio = { version = "1.0", default-features = false, features = ["macros", "rt"] }
 
 [features]
-client = ["dep:http-over-x", "dep:sse-stream", "dep:tokio"]
+client = ["dep:http-body-util", "dep:http-over-x", "dep:sse-stream", "dep:tokio"]
 # `Client::embed` and `AdminClient::embed`: a server in this process.
 embed = [
     "client",

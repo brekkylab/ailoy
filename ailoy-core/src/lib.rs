@@ -17,6 +17,7 @@ pub mod model;
 pub mod project;
 pub mod swarm;
 pub mod tool;
+pub mod volume;
 pub mod webhook;
 
 #[cfg(feature = "client")]

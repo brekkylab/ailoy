@@ -23,12 +23,13 @@ use ailoy_core::{
         SwarmSpecListOutputItem,
     },
     tool::{MCPServerListOutputItem, MCPServerPutArgs, ToolDesc},
+    volume::{DirEntry, VolumeCreateArgs, VolumeListOutputItem},
     webhook::{WebhookListOutputItem, WebhookPutArgs},
 };
 use axum::{
     Json, Router,
     body::{Body, Bytes},
-    extract::{FromRequestParts, Path, Query, State},
+    extract::{DefaultBodyLimit, FromRequestParts, Path, Query, State},
     http::{HeaderMap, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -63,7 +64,7 @@ pub fn router(projects: Arc<Projects>) -> Router {
 /// [`Caller`] may: the projects and their members, and in a project the tools and
 /// models a project is provided, the keys its models are called with, the MCP servers it is given the tools of, the agents it keeps, and their sessions, each with the sandbox
 /// made for it on the project's virtx; the images on that virtx, and the jobs that build them;
-/// and its swarms, each with its messenger.
+/// its volumes and their files; and its swarms, each with its messenger.
 pub fn admin_router(projects: Arc<Projects>) -> Router {
     Router::new()
         .route("/projects/", get(list_projects).post(create_project))
@@ -120,6 +121,20 @@ pub fn admin_router(projects: Arc<Projects>) -> Router {
             axum::routing::put(tag_image).delete(untag_image),
         )
         .route("/images/{reference}", axum::routing::delete(remove_image))
+        .route("/volumes/", get(list_volumes).post(create_volume))
+        .route("/volumes/{name}", axum::routing::delete(remove_volume))
+        .route("/volumes/{name}/dir/", get(read_volume_root))
+        .route(
+            "/volumes/{name}/dir/{*path}",
+            get(read_volume_dir).put(create_volume_dir),
+        )
+        .route(
+            "/volumes/{name}/files/{*path}",
+            get(read_volume_file)
+                .put(write_volume_file)
+                .delete(remove_volume_file)
+                .layer(DefaultBodyLimit::max(VOLUME_FILE_LIMIT)),
+        )
         .route("/swarms/", get(list_swarm_specs))
         .route(
             "/swarms/{name}",
@@ -511,6 +526,79 @@ async fn image_job_log(project: Project, Path(id): Path<String>) -> Result<Respo
             (Some("error"), error)
         }
     })))
+}
+
+/// The most a file written to a volume may be: axum's default is 2 MiB.
+const VOLUME_FILE_LIMIT: usize = 1 << 30;
+
+async fn list_volumes(project: Project) -> Result<Json<Vec<VolumeListOutputItem>>, Refused> {
+    Ok(Json(project.list_volumes().await?))
+}
+
+async fn create_volume(
+    project: Project,
+    body: Bytes,
+) -> Result<(StatusCode, Json<VolumeListOutputItem>), Refused> {
+    // No body at all asks for a name virtx picks, as `{}` does.
+    let args: VolumeCreateArgs = match body.iter().all(u8::is_ascii_whitespace) {
+        true => VolumeCreateArgs::default(),
+        false => Refused::args(&body)?,
+    };
+    let volume = project.create_volume(args.name.as_deref()).await?;
+    Ok((StatusCode::CREATED, Json(volume)))
+}
+
+async fn remove_volume(project: Project, Path(name): Path<String>) -> Result<StatusCode, Refused> {
+    project.remove_volume(&name).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn read_volume_root(
+    project: Project,
+    Path(name): Path<String>,
+) -> Result<Json<Vec<DirEntry>>, Refused> {
+    Ok(Json(project.read_volume_dir(&name, "").await?))
+}
+
+async fn read_volume_dir(
+    project: Project,
+    Path((name, path)): Path<(String, String)>,
+) -> Result<Json<Vec<DirEntry>>, Refused> {
+    Ok(Json(project.read_volume_dir(&name, &path).await?))
+}
+
+async fn create_volume_dir(
+    project: Project,
+    Path((name, path)): Path<(String, String)>,
+) -> Result<StatusCode, Refused> {
+    project.create_volume_dir(&name, &path).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn read_volume_file(
+    project: Project,
+    Path((name, path)): Path<(String, String)>,
+) -> Result<Response, Refused> {
+    let content = project.read_volume_file(&name, &path).await?;
+    let content_type = [(header::CONTENT_TYPE, "application/octet-stream")];
+    Ok((content_type, content).into_response())
+}
+
+async fn write_volume_file(
+    project: Project,
+    Path((name, path)): Path<(String, String)>,
+    body: Bytes,
+) -> Result<StatusCode, Refused> {
+    project.write_volume_file(&name, &path, &body).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn remove_volume_file(
+    project: Project,
+    Path((name, path)): Path<(String, String)>,
+) -> Result<StatusCode, Refused> {
+    project.remove_volume_file(&name, &path).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn create_session(

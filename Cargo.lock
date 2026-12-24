@@ -56,6 +56,7 @@ dependencies = [
  "bytes",
  "futures",
  "http-body",
+ "http-body-util",
  "http-over-x 0.1.0 (git+https://github.com/ailoy-co/http-over-x?rev=f21730b)",
  "hyper",
  "indexmap",
