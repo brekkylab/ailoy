@@ -2037,6 +2037,23 @@ mod tests {
     use super::*;
     use crate::tool::r#impl::mcp::tests::served_over_http;
 
+    /// A reference is listed with its registry, Docker Hub's `library/` for a bare name, and
+    /// `:latest` where it has no tag or digest.
+    #[test]
+    fn test_a_reference_in_full() {
+        let full = [
+            ("alpine", "docker.io/library/alpine:latest"),
+            ("ailoy-recipe:0a1b", "docker.io/library/ailoy-recipe:0a1b"),
+            ("team/app:1", "docker.io/team/app:1"),
+            ("ghcr.io/team/app:1", "ghcr.io/team/app:1"),
+            ("localhost:5000/app", "localhost:5000/app:latest"),
+            ("alpine@sha256:aa", "docker.io/library/alpine@sha256:aa"),
+        ];
+        for (reference, expected) in full {
+            assert_eq!(full_reference(reference), expected, "{reference}");
+        }
+    }
+
     /// Projects whose `default`, its one, keeps what it keeps in `store`.
     fn over(store: Arc<MemoryStore>) -> Projects {
         let membership = Arc::new(MemoryMembership::of([DEFAULT_PROJECT]));

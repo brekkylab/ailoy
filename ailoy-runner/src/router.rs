@@ -797,6 +797,7 @@ pub(crate) mod tests {
     use ailoy_core::{
         AppClient, Client,
         agent::{AgentSpec, SandboxSpec, SessionEvent},
+        image::{ImageJobEntry, ImageJobKind},
         message::{FinishReason, MessageDeltaOutput, MessageOutput, Part, Role, into_messages},
         model::{LangModelOptions, ModelKeyProvider, ThinkingEffort},
         swarm::{MemberSpec, MessageTag, SwarmEvent, SwarmState, TagSpec},
@@ -817,7 +818,7 @@ pub(crate) mod tests {
         agent::AgentProvider,
         membership::MemoryMembership,
         model::{InferLangModel, LangModelSet},
-        project::Project,
+        project::{Project, recipe_tag},
         tool::{ToolFunc, ToolSet},
         tool_func,
     };
@@ -1384,6 +1385,104 @@ pub(crate) mod tests {
         let messages: Vec<_> = into_messages(deltas).collect().await;
         let said = messages[0].as_ref().unwrap().message.contents[0].as_text();
         assert_eq!(said, Some("sk-secret"));
+    }
+
+    /// An agent's image is built ahead of its sessions under the tag they look for it by, its
+    /// log read to its end; listed with the agent, tagged and untagged, and removed. Without a
+    /// sandbox, or a virtx, there is none.
+    #[tokio::test]
+    async fn test_an_agent_s_image_is_built_listed_and_removed() {
+        let virtx = crate::test_sandbox().await.client().clone();
+        let built = uuid::Uuid::new_v4().simple().to_string();
+        let recipe = virtx::Recipe::new("python:3.12-slim").step(format!("echo {built} > /built"));
+        let spec = AgentSpec::new("parrot/x").sandbox(SandboxSpec::new(recipe.clone()));
+        let client = Client::embed(admin_router(one(parrots(spec, Some(virtx.clone())))));
+
+        let job = client.build_agent_image("p").await.unwrap();
+        assert_eq!(job.reference, recipe_tag(&recipe));
+        let log: Vec<_> = client.image_job_log(&job.id).collect().await;
+        let end = match &log.last().unwrap().as_ref().unwrap().entry {
+            ImageJobEntry::End(end) => end.clone(),
+            entry => panic!("not an end: {entry:?}"),
+        };
+        assert!(end.digest.is_some(), "{log:?}");
+        let jobs = client.list_image_jobs().await.unwrap();
+        assert!(jobs.iter().any(|listed| listed.id == job.id));
+
+        let images = client.list_images().await.unwrap();
+        let image = images.iter().find(|image| image.agents == ["p"]);
+        let image = image.unwrap_or_else(|| panic!("{images:?}"));
+        assert!(image.reference.ends_with(&job.reference), "{image:?}");
+        assert_eq!(image.digest, end.digest.unwrap());
+        let base = image.base.as_deref();
+        assert_eq!(base, Some("docker.io/library/python:3.12-slim"));
+        assert_eq!(
+            images
+                .iter()
+                .filter(|image| !image.agents.is_empty())
+                .count(),
+            1
+        );
+        let named = format!("team/app-{built}:1");
+        let tagged = client.tag_image(&named, &image.reference).await.unwrap();
+        assert_eq!(tagged.reference, format!("docker.io/{named}"));
+        assert_eq!((&tagged.digest, tagged.agents.len()), (&image.digest, 0));
+        client.untag_image(&named).await.unwrap();
+        let images = client.list_images().await.unwrap();
+        assert!(
+            images
+                .iter()
+                .all(|listed| listed.reference != tagged.reference)
+        );
+
+        client.remove_image(&image.reference).await.unwrap();
+        let images = client.list_images().await.unwrap();
+        assert!(
+            images
+                .iter()
+                .all(|listed| listed.reference != image.reference)
+        );
+        assert!(client.prune_images().await.is_ok());
+
+        let bare = Client::embed(admin_router(one(parrots(
+            AgentSpec::new("parrot/x"),
+            Some(virtx),
+        ))));
+        let refused = bare.build_agent_image("p").await.err().unwrap();
+        assert_eq!(refused.status(), Some(422));
+        let none = Client::embed(admin_router(one(parrots(AgentSpec::new("parrot/x"), None))));
+        assert_eq!(none.list_images().await.err().unwrap().status(), Some(422));
+    }
+
+    /// An image is pulled onto the project's virtx, its log read to its end, and its job
+    /// forgotten once removed.
+    #[tokio::test]
+    async fn test_an_image_is_pulled_and_its_job_removed() {
+        let virtx = crate::test_sandbox().await.client().clone();
+        let client = Client::embed(admin_router(one(parrots(
+            AgentSpec::new("parrot/x"),
+            Some(virtx),
+        ))));
+        let job = client.pull_image("python:3.12-slim").await.unwrap();
+        assert_eq!(job.kind, ImageJobKind::Pull);
+        let log: Vec<_> = client.image_job_log(&job.id).collect().await;
+        let ended = log.last().unwrap().as_ref().unwrap();
+        assert!(
+            matches!(&ended.entry, ImageJobEntry::End(end) if end.digest.is_some()),
+            "{log:?}"
+        );
+        let images = client.list_images().await.unwrap();
+        let pulled = "docker.io/library/python:3.12-slim";
+        assert!(
+            images.iter().any(|image| image.reference == pulled),
+            "{images:?}"
+        );
+
+        client.remove_image_job(&job.id).await.unwrap();
+        let jobs = client.list_image_jobs().await.unwrap();
+        assert!(jobs.iter().all(|listed| listed.id != job.id));
+        let refused = client.remove_image_job(&job.id).await.err().unwrap();
+        assert_eq!(refused.status(), Some(404));
     }
 
     /// A session kept goes on in a process that did not start it, sharing its store: its
