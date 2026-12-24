@@ -370,7 +370,8 @@ mod swarm_tests {
         assert!(check_members(&[member("a"), member("a")]).is_err());
     }
 
-    /// A swarm's messenger starts with the guide, its members listed, and wakes nobody by it.
+    /// A swarm's messenger starts with the guide, its members and tags listed after it, and
+    /// wakes nobody by it.
     #[test]
     fn test_a_swarm_starts_with_its_guide() {
         let member = |name: &str| Member {
@@ -390,7 +391,13 @@ mod swarm_tests {
         let guide = &read.messages[0];
         assert_eq!((guide.index, guide.from.as_str()), (1, APP));
         assert_eq!(guide.tags, [MessageTag::Guide]);
-        assert!(guide.text.contains("- a\n- r\n"), "{}", guide.text);
+        assert!(
+            guide
+                .text
+                .contains("\n\n## Members\n\n- a\n- r\n\n## Tags\n\n- \"note\": "),
+            "{}",
+            guide.text
+        );
         // Handed on to keep, and to notify nobody.
         assert!(matches!(handed.try_recv(), Ok(Notice::Keep(kept)) if kept.index == 1));
         assert!(handed.try_recv().is_err());
@@ -401,12 +408,12 @@ mod swarm_tests {
             "spec".to_owned(),
             members,
             tags,
-            Some("Do as @all say. {tags}"),
+            Some("Do as @all say."),
         );
         let read = swarm.messenger().read(None, &Default::default());
         assert_eq!(
             read.messages[0].text,
-            "Do as @all say.   - \"fact\": checked"
+            "Do as @all say.\n\n## Members\n\n- a\n- r\n\n## Tags\n\n- \"fact\": checked"
         );
         assert_eq!(swarm.member_of("s-r").map(|m| m.name.as_str()), Some("r"));
     }

@@ -1950,18 +1950,19 @@ pub(crate) mod tests {
             TagSpec::new("fact", "a checked finding"),
             TagSpec::new("fail", ""),
         ];
-        let swarm = create(Some(tags.clone()), Some("Tags:\n{tags}"))
-            .await
-            .unwrap();
+        let swarm = create(Some(tags.clone()), Some("Work.")).await.unwrap();
         assert_eq!(swarm.tags, tags);
         let read = MessengerReadArgs::default();
         let said = client
             .read_swarm_messages(&swarm.spec, &swarm.id, &read)
             .await
             .unwrap();
-        assert_eq!(
-            said.messages[0].text,
-            "Tags:\n  - \"fact\": a checked finding\n  - \"fail\": "
+        assert!(
+            said.messages[0]
+                .text
+                .ends_with("## Tags\n\n- \"fact\": a checked finding\n- \"fail\""),
+            "{}",
+            said.messages[0].text
         );
         let post = |tag: &str| MessengerPostArgs {
             text: "x".to_owned(),
@@ -1989,7 +1990,7 @@ pub(crate) mod tests {
         assert!(
             said.messages[0]
                 .text
-                .contains("  - \"note\": what you found")
+                .contains("\n- \"note\": what you found")
         );
         for name in ["guide", "task", "a b", ""] {
             let refused = create(Some(vec![TagSpec::new(name, "")]), None).await;
@@ -2010,7 +2011,7 @@ pub(crate) mod tests {
         let client = Client::embed(admin_router(one(parrots(AgentSpec::new("parrot/x"), None))));
         let spec = SwarmSpec {
             members: vec![MemberSpec::new("a", "p"), MemberSpec::new("b", "p")],
-            guide: Some("Tags:\n{tags}".to_owned()),
+            guide: Some("Work.".to_owned()),
             tags: Some(vec![TagSpec::new("fact", "checked")]),
         };
         let kept = client.put_swarm_spec("pair", &spec).await.unwrap();
@@ -2035,7 +2036,10 @@ pub(crate) mod tests {
             .read_swarm_messages(&swarm.spec, &swarm.id, &read)
             .await
             .unwrap();
-        assert_eq!(said.messages[0].text, "Tags:\n  - \"fact\": checked");
+        assert_eq!(
+            said.messages[0].text,
+            "Work.\n\n## Members\n\n- a\n- b\n\n## Tags\n\n- \"fact\": checked"
+        );
 
         // Its agent is looked for as a swarm is made of it.
         let status =
