@@ -16,6 +16,7 @@ use ailoy_core::{
         AgentListOutputItem, AgentPutArgs, AgentState, Refusal, SandboxSpec, SessionEvent,
         SessionListOutputItem,
     },
+    image::{ImageJob, ImageJobLogEntry, ImageListOutputItem, ImagePruneOutput},
     message::{Message, MessageDeltaOutput, Role as MessageRole},
     model::{ModelKeyProvider, ModelListOutputItem, ThinkingEffort},
     project::{AppAuth, ProjectListOutputItem, ProjectMemberListOutputItem, Role, is_project_name},
@@ -619,6 +620,103 @@ impl Project {
             self.remove_sandbox(&session).await;
         }
         Ok(())
+    }
+
+    /// Every tag on the images of its virtx, each with its agents whose sandboxes are made of it
+    /// and, by their recipe, the image it was built on.
+    pub async fn list_images(&self) -> Result<Vec<ImageListOutputItem>, Error> {
+        let images = self.virtx()?.list_image().await?;
+        let agents = self.store().list_agents().await.map_err(Error::Store)?;
+        // Each agent's image, in full, its name and its base.
+        let built: Vec<(String, String, String)> = (agents.into_iter())
+            .filter_map(|(name, args)| {
+                let recipe = args.spec.sandbox?.image;
+                let tag = full_reference(&recipe_tag(&recipe));
+                Some((tag, name, full_reference(&recipe.base)))
+            })
+            .collect();
+        let listed = images.into_iter().map(|image| {
+            let of: Vec<_> = (built.iter())
+                .filter(|(tag, ..)| *tag == image.reference)
+                .collect();
+            ImageListOutputItem {
+                agents: of.iter().map(|(_, name, _)| name.clone()).collect(),
+                base: of.first().map(|(.., base)| base.clone()),
+                reference: image.reference,
+                digest: image.digest,
+            }
+        });
+        Ok(listed.collect())
+    }
+
+    /// Remove the image `reference` names from its virtx, with every tag on it in that name.
+    pub async fn remove_image(&self, reference: &str) -> Result<(), Error> {
+        Ok(self.virtx()?.remove_image(reference).await?)
+    }
+
+    /// Point the tag `target` at the image `source` names on its virtx; the tag as it is then
+    /// listed.
+    pub async fn tag_image(
+        &self,
+        target: &str,
+        source: &str,
+    ) -> Result<ImageListOutputItem, Error> {
+        self.virtx()?.tag_image(source, target).await?;
+        let target = full_reference(target);
+        let images = self.list_images().await?;
+        let tagged = images.into_iter().find(|image| image.reference == target);
+        tagged.ok_or_else(|| Error::Unusable(format!("virtx lists no {target} once tagged")))
+    }
+
+    /// Remove the tag `reference` from its virtx, leaving the image it points at.
+    pub async fn untag_image(&self, reference: &str) -> Result<(), Error> {
+        Ok(self.virtx()?.untag_image(reference).await?)
+    }
+
+    /// Delete each image of its virtx that no tag points at and no sandbox uses.
+    pub async fn prune_images(&self) -> Result<ImagePruneOutput, Error> {
+        Ok(self.virtx()?.prune_image().await?)
+    }
+
+    /// Every image job its virtx holds.
+    pub async fn list_image_jobs(&self) -> Result<Vec<ImageJob>, Error> {
+        let jobs = self.virtx()?.list_image_job().await?;
+        Ok(jobs.iter().map(|job| job.info().clone()).collect())
+    }
+
+    /// Start pulling `reference` from its registry onto its virtx, anonymously.
+    pub async fn pull_image(&self, reference: &str) -> Result<ImageJob, Error> {
+        let job = self.virtx()?.pull_image(reference, None).await?;
+        Ok(job.info().clone())
+    }
+
+    /// Cancel the image job `id` of its virtx if it runs, and forget it.
+    pub async fn remove_image_job(&self, id: &str) -> Result<(), Error> {
+        let virtx = self.virtx()?;
+        Ok(virtx.get_image_job(id).await?.remove().await?)
+    }
+
+    /// The log of the image job `id` of its virtx, from its start until how it ended.
+    pub async fn image_job_log(
+        &self,
+        id: &str,
+    ) -> Result<impl Stream<Item = Result<ImageJobLogEntry, Error>> + Send + 'static, Error> {
+        let job = self.virtx()?.get_image_job(id).await?;
+        Ok(job.log(None).map(|entry| entry.map_err(Error::from)))
+    }
+
+    /// Start building on its virtx the image the agent `name`'s sandboxes are made of, under
+    /// the tag a session looks for it by.
+    pub async fn build_agent_image(&self, name: &str) -> Result<ImageJob, Error> {
+        let spec = self.get_agent(name).await?.spec;
+        let Some(sandbox) = spec.sandbox else {
+            return Err(Error::Unusable(format!(
+                "the agent {name:?} has no sandbox"
+            )));
+        };
+        let tag = recipe_tag(&sandbox.image);
+        let job = self.virtx()?.build_image(sandbox.image, tag).await?;
+        Ok(job.info().clone())
     }
 
     /// Every tool it is provided, as each is described to a model.
@@ -1828,7 +1926,6 @@ impl Project {
         self.sandboxes.lock().unwrap().remove(id)
     }
 
-    /// The virtx its sandboxes are made on.
     /// A sandbox made as `spec` says on the provider's virtx: each volume it mounts made first
     /// where virtx has none, its image built where virtx has none, and its processes started,
     /// none waited on.
@@ -1848,12 +1945,7 @@ impl Project {
             }
         }
 
-        // The image is tagged by what its recipe declares, so the same recipe finds it again.
-        let declared = serde_json::to_vec(&spec.image).expect("a recipe serializes");
-        let tag = format!(
-            "ailoy-recipe:{}",
-            hex::encode(&Sha256::digest(&declared)[..16])
-        );
+        let tag = recipe_tag(&spec.image);
         let image = virtx::ImageName::Tag { tag: tag.clone() };
         let sandbox = match virtx.create_sandbox(&spec.create_args(image)).await {
             Err(e) if e.status() == Some(404) => {
@@ -1874,6 +1966,7 @@ impl Project {
         Ok(sandbox)
     }
 
+    /// Its virtx, which its sandboxes are made on and its images kept on.
     fn virtx(&self) -> Result<virtx::Client, Error> {
         let virtx = self.provider.read().unwrap().virtx.clone();
         virtx
@@ -1912,6 +2005,29 @@ impl Project {
             let _ = sandbox.remove().await;
         }
     }
+}
+
+/// `reference` in full, as virtx lists it: a name of no registry is Docker Hub's, in its
+/// `library/` where it has no path, and a name of no tag or digest is `:latest`.
+fn full_reference(reference: &str) -> String {
+    let full = match reference.split_once('/') {
+        None => format!("docker.io/library/{reference}"),
+        Some((host, _)) if host.contains(['.', ':']) || host == "localhost" => reference.to_owned(),
+        Some(_) => format!("docker.io/{reference}"),
+    };
+    let last = full.rsplit('/').next().unwrap_or_default();
+    match last.contains([':', '@']) {
+        true => full,
+        false => format!("{full}:latest"),
+    }
+}
+
+/// The tag the image built of `recipe` is kept under: what the recipe declares, hashed, so the
+/// same recipe finds it again.
+pub(crate) fn recipe_tag(recipe: &virtx::Recipe) -> String {
+    let declared = serde_json::to_vec(recipe).expect("a recipe serializes");
+    let hash = hex::encode(&Sha256::digest(&declared)[..16]);
+    format!("ailoy-recipe:{hash}")
 }
 
 #[cfg(test)]

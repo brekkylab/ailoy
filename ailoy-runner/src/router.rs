@@ -11,6 +11,7 @@ use ailoy_core::{
         AgentListOutputItem, AgentPutArgs, AgentState, AppSessionCreateArgs, DEFAULT_PROJECT,
         PROJECT_HEADER, Refusal, SessionCreateArgs, SessionListOutputItem,
     },
+    image::{ImageJob, ImageListOutputItem, ImagePruneOutput, ImagePullArgs, ImageTagPutArgs},
     message::Message,
     model::{INTERRUPT_HEADER, MODEL_KEY_HEADER, ModelKeyPutArgs, ModelListOutputItem},
     project::{
@@ -61,7 +62,8 @@ pub fn router(projects: Arc<Projects>) -> Router {
 /// What `projects` serve to the code that manages them, `ailoy_core::Client`, as each request's
 /// [`Caller`] may: the projects and their members, and in a project the tools and
 /// models a project is provided, the keys its models are called with, the MCP servers it is given the tools of, the agents it keeps, and their sessions, each with the sandbox
-/// made for it on the project's virtx; and its swarms, each with its messenger.
+/// made for it on the project's virtx; the images on that virtx, and the jobs that build them;
+/// and its swarms, each with its messenger.
 pub fn admin_router(projects: Arc<Projects>) -> Router {
     Router::new()
         .route("/projects/", get(list_projects).post(create_project))
@@ -104,8 +106,20 @@ pub fn admin_router(projects: Arc<Projects>) -> Router {
             "/agents/{name}/sessions/{id}",
             get(get_session).post(run).delete(remove_session),
         )
+        .route("/agents/{name}/image", post(build_agent_image))
         .route("/agents/{name}/sessions/{id}/cancel", post(cancel))
         .route("/agents/{name}/sessions/{id}/events", get(subscribe))
+        .route("/images/", get(list_images))
+        .route("/images/prune", post(prune_images))
+        .route("/images/jobs/", get(list_image_jobs))
+        .route("/images/jobs/pull/", post(pull_image))
+        .route("/images/jobs/{id}", axum::routing::delete(remove_image_job))
+        .route("/images/jobs/{id}/events", get(image_job_log))
+        .route(
+            "/images/tags/{reference}",
+            axum::routing::put(tag_image).delete(untag_image),
+        )
+        .route("/images/{reference}", axum::routing::delete(remove_image))
         .route("/swarms/", get(list_swarm_specs))
         .route(
             "/swarms/{name}",
@@ -422,6 +436,81 @@ async fn get_agent(
 async fn remove_agent(project: Project, Path(name): Path<String>) -> Result<StatusCode, Refused> {
     project.remove_agent(&name).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn build_agent_image(
+    project: Project,
+    Path(name): Path<String>,
+) -> Result<(StatusCode, Json<ImageJob>), Refused> {
+    let job = project.build_agent_image(&name).await?;
+    Ok((StatusCode::ACCEPTED, Json(job)))
+}
+
+async fn list_images(project: Project) -> Result<Json<Vec<ImageListOutputItem>>, Refused> {
+    Ok(Json(project.list_images().await?))
+}
+
+async fn remove_image(
+    project: Project,
+    Path(reference): Path<String>,
+) -> Result<StatusCode, Refused> {
+    project.remove_image(&reference).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn tag_image(
+    project: Project,
+    Path(target): Path<String>,
+    body: Bytes,
+) -> Result<Json<ImageListOutputItem>, Refused> {
+    let args: ImageTagPutArgs = Refused::args(&body)?;
+    Ok(Json(project.tag_image(&target, &args.source).await?))
+}
+
+async fn untag_image(
+    project: Project,
+    Path(reference): Path<String>,
+) -> Result<StatusCode, Refused> {
+    project.untag_image(&reference).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn pull_image(
+    project: Project,
+    body: Bytes,
+) -> Result<(StatusCode, Json<ImageJob>), Refused> {
+    let args: ImagePullArgs = Refused::args(&body)?;
+    let job = project.pull_image(&args.reference).await?;
+    Ok((StatusCode::ACCEPTED, Json(job)))
+}
+
+async fn remove_image_job(project: Project, Path(id): Path<String>) -> Result<StatusCode, Refused> {
+    project.remove_image_job(&id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn prune_images(project: Project) -> Result<Json<ImagePruneOutput>, Refused> {
+    Ok(Json(project.prune_images().await?))
+}
+
+async fn list_image_jobs(project: Project) -> Result<Json<Vec<ImageJob>>, Refused> {
+    Ok(Json(project.list_image_jobs().await?))
+}
+
+/// The log of the image job `id`, an entry an event, `{"id", "log"}` or `{"id", "end"}` last;
+/// a failure to read it is an `error` event, `{"error": {"code", "message"}}`.
+async fn image_job_log(project: Project, Path(id): Path<String>) -> Result<Response, Refused> {
+    let entries = project.image_job_log(&id).await?;
+    Ok(event_stream(entries.map(|entry| match entry {
+        Ok(entry) => (
+            None,
+            serde_json::to_value(&entry).expect("an entry serializes"),
+        ),
+        Err(e) => {
+            let error = json!({"error": {"code": "virtx", "message": format!("{e:#}")}});
+            (Some("error"), error)
+        }
+    })))
 }
 
 async fn create_session(

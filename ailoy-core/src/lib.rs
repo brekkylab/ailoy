@@ -11,6 +11,7 @@ pub mod agent;
 #[cfg(feature = "client")]
 mod client;
 pub mod datatype;
+pub mod image;
 pub mod message;
 pub mod model;
 pub mod project;

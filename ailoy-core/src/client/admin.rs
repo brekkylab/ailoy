@@ -1,6 +1,6 @@
 use std::{io, process::Command};
 
-use futures::Stream;
+use futures::{Stream, StreamExt as _};
 use http_over_x::{
     Auth, Error,
     http::{HeaderMap, HeaderName, HeaderValue},
@@ -11,6 +11,10 @@ use crate::{
     agent::{
         AgentListOutputItem, AgentPutArgs, AgentState, PROJECT_HEADER, SessionCreateArgs,
         SessionEvent, SessionListOutputItem,
+    },
+    image::{
+        ImageJob, ImageJobLogEntry, ImageListOutputItem, ImagePruneOutput, ImagePullArgs,
+        ImageTagPutArgs,
     },
     message::{Message, MessageDeltaOutput},
     model::{ModelKeyPutArgs, ModelListOutputItem},
@@ -309,6 +313,88 @@ impl Client {
         let (agent, id) = (segment(agent.as_ref()), segment(id.as_ref()));
         let path = format!("/agents/{agent}/sessions/{id}");
         self.inner.delete(&path).await
+    }
+
+    /// Every tag on the images of the project's virtx, each with the agents whose sandboxes
+    /// are made of it.
+    pub async fn list_images(&self) -> Result<Vec<ImageListOutputItem>, Error> {
+        self.inner.get("/images/").await
+    }
+
+    /// Remove the image `reference` names (`name:tag` or `name@algorithm:hex`) from the
+    /// project's virtx, and every tag on it in that name. One a sandbox or a build uses is
+    /// refused `409`, with nothing removed.
+    pub async fn remove_image(&self, reference: impl AsRef<str>) -> Result<(), Error> {
+        let path = format!("/images/{}", segment(reference.as_ref()));
+        self.inner.delete(&path).await
+    }
+
+    /// Point the tag `target` (`name:tag`) at the image `source` names on the project's virtx,
+    /// moving it if it is in use; the tag as it is then listed.
+    pub async fn tag_image(
+        &self,
+        target: impl AsRef<str>,
+        source: impl Into<String>,
+    ) -> Result<ImageListOutputItem, Error> {
+        let path = format!("/images/tags/{}", segment(target.as_ref()));
+        let args = ImageTagPutArgs {
+            source: source.into(),
+        };
+        self.inner.put(&path, &args).await
+    }
+
+    /// Remove the tag `reference` (`name:tag`) from the project's virtx, leaving the image it
+    /// points at. The last tag of an image a sandbox or a build uses is refused `409`.
+    pub async fn untag_image(&self, reference: impl AsRef<str>) -> Result<(), Error> {
+        let path = format!("/images/tags/{}", segment(reference.as_ref()));
+        self.inner.delete(&path).await
+    }
+
+    /// Delete each image of the project's virtx that no tag points at and no sandbox uses.
+    pub async fn prune_images(&self) -> Result<ImagePruneOutput, Error> {
+        self.inner
+            .post("/images/prune", &serde_json::json!({}))
+            .await
+    }
+
+    /// Every image job the project's virtx holds: the pulls and builds running, and those
+    /// ended it has not forgotten.
+    pub async fn list_image_jobs(&self) -> Result<Vec<ImageJob>, Error> {
+        self.inner.get("/images/jobs/").await
+    }
+
+    /// Start pulling `reference` from its registry onto the project's virtx, anonymously.
+    pub async fn pull_image(&self, reference: impl Into<String>) -> Result<ImageJob, Error> {
+        let args = ImagePullArgs {
+            reference: reference.into(),
+        };
+        self.inner.post("/images/jobs/pull/", &args).await
+    }
+
+    /// Cancel the image job `id` if it runs, and forget it.
+    pub async fn remove_image_job(&self, id: impl AsRef<str>) -> Result<(), Error> {
+        let path = format!("/images/jobs/{}", segment(id.as_ref()));
+        self.inner.delete(&path).await
+    }
+
+    /// The log of the image job `id`, from its start, until how it ended; a failure to read it
+    /// is its last item.
+    pub fn image_job_log<'a>(
+        &'a self,
+        id: impl AsRef<str>,
+    ) -> impl Stream<Item = Result<ImageJobLogEntry, Error>> + Send + 'a {
+        let path = format!("/images/jobs/{}/events", segment(id.as_ref()));
+        super::events(&self.inner, path).map(|event| match event? {
+            (Some(name), data) if name == "error" => Err(super::failed(&data.to_string())),
+            (_, data) => serde_json::from_value(data).map_err(|e| Error::Client(e.to_string())),
+        })
+    }
+
+    /// Start building the image the sandbox of the agent `name`'s sessions is made of, ahead
+    /// of a session that would otherwise wait on it.
+    pub async fn build_agent_image(&self, name: impl AsRef<str>) -> Result<ImageJob, Error> {
+        let path = format!("/agents/{}/image", segment(name.as_ref()));
+        self.inner.post(&path, &serde_json::json!({})).await
     }
 
     /// Every swarm's spec the project keeps.
