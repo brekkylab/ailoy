@@ -13,7 +13,7 @@ pub const ASK_USER: &str = "ask_user";
 /// Whether a call to the tool `name` is answered from outside the agent, by a [`Role::Tool`]
 /// message under its id, rather than run.
 pub fn answered_from_outside(name: &str) -> bool {
-    name == ASK_USER
+    name == ASK_USER || super::answered_by_subagent(name)
 }
 
 /// Makes `ask_user`, which waits for the session's [`Answers`](crate::tool::Answers) to bring

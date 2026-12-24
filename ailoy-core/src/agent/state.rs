@@ -43,6 +43,28 @@ pub struct AgentState {
     /// session: found in the history each time, not kept.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub open_calls: Vec<OpenCall>,
+
+    /// The subagents its turns spawned, as a server answers the session: not kept here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subagents: Vec<SubagentListOutputItem>,
+}
+
+/// A subagent of a session, as the session's state lists it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SubagentListOutputItem {
+    /// What its session's calls name it by.
+    pub id: String,
+    /// The agent it runs as.
+    pub agent: String,
+    pub status: SubagentStatus,
+}
+
+/// Whether a subagent has a turn running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentStatus {
+    Idle,
+    Running,
 }
 
 /// A call that waits for an answer from outside the agent, which a [`Role::Tool`] message under
@@ -68,6 +90,7 @@ impl Default for AgentState {
             files: BTreeMap::new(),
             agent_version: None,
             open_calls: Vec::new(),
+            subagents: Vec::new(),
         }
     }
 }

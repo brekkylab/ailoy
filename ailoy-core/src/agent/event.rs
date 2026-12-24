@@ -39,6 +39,11 @@ pub enum SessionEvent {
         requests: Vec<String>,
         waiting: Vec<String>,
     },
+    /// What happens in the session's subagent `id`.
+    Subagent {
+        id: String,
+        event: Box<SessionEvent>,
+    },
 }
 
 /// What a server answers a message sent to a session with, at once: the request id the
@@ -60,6 +65,7 @@ impl SessionEvent {
             SessionEvent::Waiting(_) => Some("waiting"),
             SessionEvent::TurnEnded => Some("turn_ended"),
             SessionEvent::TurnFailed { .. } => Some("error"),
+            SessionEvent::Subagent { .. } => Some("subagent"),
         }
     }
 
@@ -86,6 +92,9 @@ impl SessionEvent {
                 "requests": requests,
                 "waiting": waiting,
             }),
+            SessionEvent::Subagent { id, event } => {
+                json!({"subagent": id, "event": event.name(), "data": event.data()})
+            }
         }
     }
 
@@ -114,6 +123,13 @@ impl SessionEvent {
                 SessionEvent::Waiting(serde_json::from_value(data["call"].clone()).ok()?)
             }
             Some("turn_ended") => SessionEvent::TurnEnded,
+            Some("subagent") => SessionEvent::Subagent {
+                id: data["subagent"].as_str()?.to_owned(),
+                event: Box::new(SessionEvent::of(
+                    data["event"].as_str(),
+                    data["data"].clone(),
+                )?),
+            },
             Some("error") => {
                 let field = |name: &str| data.pointer(name)?.as_str().map(str::to_owned);
                 SessionEvent::TurnFailed {
@@ -170,6 +186,10 @@ mod tests {
             }),
             SessionEvent::TurnEnded,
             failed,
+            SessionEvent::Subagent {
+                id: "a1".to_owned(),
+                event: Box::new(SessionEvent::TurnEnded),
+            },
         ];
         for event in events {
             let back = SessionEvent::of(event.name(), event.data()).unwrap();

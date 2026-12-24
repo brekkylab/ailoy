@@ -46,6 +46,16 @@ pub struct AgentSpec {
     #[schemars(with = "Option<serde_json::Value>")]
     pub sandbox: Option<SandboxSpec>,
 
+    /// The agents, by the names they are kept under, it may spawn as subagents, which brings
+    /// `spawn_agent`, `send_message`, `interrupt_agent` and `kill_agent`. A subagent runs as its
+    /// own spec, with a sandbox of its own if that has one, and spawns none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subagents: Vec<String>,
+
+    /// What the agent does, shown to an agent that may spawn it, to choose by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+
     /// How old tool results are truncated in the history as each turn begins.
     #[serde(default)]
     pub truncation: TruncationPolicy,
@@ -61,6 +71,8 @@ impl AgentSpec {
             skills: Vec::new(),
             memory: None,
             sandbox: None,
+            subagents: Vec::new(),
+            description: None,
             truncation: TruncationPolicy::default(),
         }
     }
@@ -111,6 +123,17 @@ impl AgentSpec {
 
     pub fn tools(mut self, names: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.tools.extend(names.into_iter().map(Into::into));
+        self
+    }
+
+    /// Spawn the agents `names` as subagents. See [`subagents`](Self::subagents).
+    pub fn subagents(mut self, names: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.subagents = names.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
         self
     }
 

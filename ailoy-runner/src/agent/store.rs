@@ -20,12 +20,29 @@ pub struct SessionRecord {
     /// code managing the server started without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
+
+    /// The session whose subagent this is: such a session is listed with none of its agent's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<Parent>,
+}
+
+/// The session a subagent is of.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Parent {
+    /// The agent the session is of.
+    pub agent: String,
+    /// The session's id.
+    pub id: String,
 }
 
 impl SessionRecord {
     /// A session working from `state`, of `user`.
     pub fn new(state: AgentState, user: Option<String>) -> Self {
-        SessionRecord { state, user }
+        SessionRecord {
+            state,
+            user,
+            parent: None,
+        }
     }
 }
 

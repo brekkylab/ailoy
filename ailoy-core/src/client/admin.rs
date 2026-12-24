@@ -316,6 +316,22 @@ impl Client {
         self.inner.get(&path).await
     }
 
+    /// The subagent `sub` of the session `id` of the agent `agent`: its history and queue.
+    pub async fn get_subagent(
+        &self,
+        agent: impl AsRef<str>,
+        id: impl AsRef<str>,
+        sub: impl AsRef<str>,
+    ) -> Result<AgentState, Error> {
+        let (agent, id, sub) = (
+            segment(agent.as_ref()),
+            segment(id.as_ref()),
+            segment(sub.as_ref()),
+        );
+        let path = format!("/agents/{agent}/sessions/{id}/subagents/{sub}");
+        self.inner.get(&path).await
+    }
+
     /// Run the session `id` of the agent `agent` as the agent's version `version` from its next
     /// turn on, its sandbox kept. Refused while it has a turn running.
     pub async fn set_session_version(

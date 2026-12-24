@@ -25,8 +25,8 @@ use crate::{
     message::{Delta as _, FinishReason, Message, MessageDeltaOutput, MessageOutput, Part, Role},
     model::{InferLangModel, LangModelOptions, RequestRefused},
     tool::{
-        Answers, BROWSER_ABIN, ToolContext, ToolDesc, ToolFunc, answered_from_outside,
-        browser_tool_names, sandbox_tool_names,
+        Answers, BROWSER_ABIN, SubagentHost, ToolContext, ToolDesc, ToolFunc,
+        answered_from_outside, browser_tool_names, sandbox_tool_names, subagent_tool_names,
     },
 };
 
@@ -53,7 +53,7 @@ pub struct Detached {
 }
 
 /// The result a detached call has in the turn that called it, which stays its result.
-fn detached_result(id: String) -> Message {
+pub fn detached_result(id: String) -> Message {
     let note = "The call runs in the background. Its result comes later in a message of its own.";
     Message::new(Role::Tool)
         .with_contents([Part::Value {
@@ -236,6 +236,9 @@ impl AgentRuntime {
         if has_browser {
             names.extend(browser_tool_names());
         }
+        if !spec.subagents.is_empty() {
+            names.extend(subagent_tool_names());
+        }
         // Errors if any tool is missing.
         let mut tools = HashMap::with_capacity(names.len());
         let mut tool_descs = Vec::with_capacity(names.len());
@@ -352,6 +355,26 @@ impl AgentRuntime {
     /// Drive `browser`, the user's, by the browser tools.
     pub fn drives_user_browser(&mut self, browser: Arc<dyn crate::tool::CdpEndpoint>) {
         self.cx.user_browser = Some(browser);
+    }
+
+    /// Run the session's subagents by `host`.
+    pub fn hosts_subagents(&mut self, host: Arc<dyn SubagentHost>) {
+        self.cx.subagents = Some(host);
+    }
+
+    /// Give the model the tool `desc` describes, run by `func`, in place of any of its name.
+    pub fn add_tool(&mut self, desc: ToolDesc, func: ToolFunc) {
+        self.tools.insert(desc.name.clone(), func);
+        self.tool_descs.retain(|d| d.name != desc.name);
+        self.tool_descs.push(desc);
+    }
+
+    /// Add `more` to the description of the tool `name`, where it has it.
+    pub fn describe_more(&mut self, name: &str, more: &str) {
+        if let Some(desc) = self.tool_descs.iter_mut().find(|d| d.name == name) {
+            let about = desc.description.get_or_insert_with(String::new);
+            about.push_str(more);
+        }
     }
 
     /// The messages that came for the session since the turn last took them.

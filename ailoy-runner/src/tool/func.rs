@@ -38,6 +38,8 @@ pub struct ToolContext {
     pub answers: Answers,
     /// The user's browser its browser tools drive: none, for the sandbox's own.
     pub user_browser: Option<Arc<dyn crate::tool::CdpEndpoint>>,
+    /// What runs its subagents: none, for a session that spawns none.
+    pub subagents: Option<Arc<dyn crate::tool::SubagentHost>>,
 }
 
 impl std::fmt::Debug for ToolContext {
@@ -47,6 +49,7 @@ impl std::fmt::Debug for ToolContext {
             .field("files", &self.files)
             .field("answers", &self.answers)
             .field("user_browser", &self.user_browser.is_some())
+            .field("subagents", &self.subagents.is_some())
             .finish()
     }
 }
@@ -59,6 +62,7 @@ impl ToolContext {
             files: Default::default(),
             answers: Default::default(),
             user_browser: None,
+            subagents: None,
         }
     }
 }

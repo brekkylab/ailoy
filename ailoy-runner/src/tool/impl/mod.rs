@@ -1,17 +1,20 @@
 //! The tools this crate provides, each group a [`ToolSet`](crate::tool::ToolSet):
 //! [`Console`] in the agent's sandbox, [`Web`] from this process, [`Browser`] over the sandbox's
-//! `browser` abin, [`AskUser`] answered from outside, and an MCP server's ([`MCPServer`]).
+//! `browser` abin, [`AskUser`] answered from outside, [`Subagents`] run by the session, and an MCP
+//! server's ([`MCPServer`]).
 
 mod ask;
 mod browser;
 mod console;
 pub(crate) mod mcp;
+mod subagent;
 pub(crate) mod web;
 
 pub use ask::*;
 pub use browser::*;
 pub use console::*;
 pub use mcp::{MCP_NAME_SEPARATOR, MCPConnection, MCPServer, MCPToolEntry, MCPTransport};
+pub use subagent::*;
 pub use web::*;
 
 /// Binary-searches `0..=max` for the largest `n` with `fits(n)`, assuming `fits` stays

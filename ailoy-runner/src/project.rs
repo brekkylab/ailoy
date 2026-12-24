@@ -15,8 +15,9 @@ use ailoy_core::{
     agent::{
         AgentListOutputItem, AgentPutArgs, AgentState, AgentVersionListOutputItem, HistoryPage,
         HistoryQuery, Refusal, SandboxBrowser, SandboxSpec, SessionEvent, SessionListOutputItem,
+        SubagentListOutputItem, SubagentStatus,
     },
-    message::{Message, MessageDeltaOutput, Role as MessageRole},
+    message::{Message, MessageDeltaOutput, Part, Role as MessageRole},
     model::{ModelKeyProvider, ModelListOutputItem, ThinkingEffort},
     project::{AppAuth, ProjectListOutputItem, ProjectMemberListOutputItem, Role, is_project_name},
     tool::{MCPServerListOutputItem, MCPServerPutArgs, ToolDesc},
@@ -32,13 +33,16 @@ use tracing::{Instrument as _, Span, field::Empty};
 
 use crate::{
     agent::{
-        AgentProvider, AgentRuntime, AgentStore, Detached, MemoryStore, SessionRecord,
+        AgentProvider, AgentRuntime, AgentStore, Detached, MemoryStore, Parent, SessionRecord,
         close_dangling_calls, completion_message, open_calls,
     },
     events::Events,
     membership::{Caller, Membership, MemoryMembership, ProjectRecord},
     serve::{AppAuthenticator, Jwt},
-    tool::{MCPServer, MCPTransport},
+    tool::{
+        MCPServer, MCPTransport, SPAWN_AGENT, SubagentHost, answered_by_subagent,
+        answered_from_outside, subagent_tool_names, to_parent,
+    },
     user_browser::{BrowserKeys, UserBrowser},
     webhook::Webhooks,
 };
@@ -703,6 +707,10 @@ impl Project {
             .await
             .map_err(Error::Store)?;
         for session in sessions {
+            for (sub_agent, sub) in self.subagents_of(name, &session.state.id).await? {
+                self.cancel(&sub_agent, &sub.state.id).await?;
+                self.remove_kept(&sub_agent, &sub.state.id).await?;
+            }
             self.end_detached(&session.state.id);
             self.answers.lock().unwrap().remove(&session.state.id);
             self.remove_sandbox(&session).await;
@@ -876,16 +884,33 @@ impl Project {
         history: Vec<Message>,
         user: Option<String>,
     ) -> Result<AgentState, Error> {
-        let (version, args) = self.agent_as(agent, None).await?;
+        let state = AgentState::new().with_history(history);
+        self.start_session(agent, state, user, None).await
+    }
+
+    /// Keep `state` as a session of the agent `agent`, of `user`, and of `parent` where it is
+    /// a subagent: run as the agent's latest version, in the sandbox its spec names, made as
+    /// [`make_sandbox`](Self::make_sandbox) makes it. A subagent's browser is its sandbox's.
+    async fn start_session(
+        &self,
+        agent: &str,
+        mut state: AgentState,
+        user: Option<String>,
+        parent: Option<Parent>,
+    ) -> Result<AgentState, Error> {
+        let (version, mut args) = self.agent_as(agent, None).await?;
+        if let Some(sandbox) = args.spec.sandbox.as_mut().filter(|_| parent.is_some()) {
+            sandbox.browser = SandboxBrowser::Sandbox;
+        }
         let sandbox = match args.spec.sandbox_of(&self.name, user.as_deref())? {
             Some(sandbox) => Some(self.make_sandbox(&sandbox).await?),
             None => None,
         };
 
-        let mut state = AgentState::new().with_history(history);
         state.sandbox_id = sandbox.as_ref().map(|sandbox| sandbox.id().to_owned());
         state.agent_version = Some(version);
-        let session = SessionRecord::new(state, user);
+        let mut session = SessionRecord::new(state, user);
+        session.parent = parent;
         let kept = self.store().create_session(agent, &session).await;
         match (&kept, sandbox) {
             (Ok(true), Some(sandbox)) => self.hold_sandbox(&session.state.id, sandbox),
@@ -906,7 +931,10 @@ impl Project {
             .await
             .map_err(Error::Store)?;
         let sessions = sessions.ok_or_else(|| Refusal::NoAgent(agent.to_owned()))?;
-        let sessions = sessions.into_iter().map(|session| SessionListOutputItem {
+        let sessions = sessions
+            .into_iter()
+            .filter(|session| session.parent.is_none());
+        let sessions = sessions.map(|session| SessionListOutputItem {
             message_count: session.state.history.len(),
             id: session.state.id,
         });
@@ -953,7 +981,8 @@ impl Project {
         let args = self.get_agent_version(agent, version).await?;
         // An open call's answer comes to its tool, which the version has to have.
         for call in open_calls(&session.state) {
-            if !args.spec.tools.contains(&call.name) {
+            let spawns = answered_by_subagent(&call.name) && !args.spec.subagents.is_empty();
+            if !spawns && !args.spec.tools.contains(&call.name) {
                 return Err(Refusal::NoTool(call.name).into());
             }
         }
@@ -965,8 +994,18 @@ impl Project {
         }
     }
 
-    /// Keep the session `id` of the agent `agent` no longer, and remove its sandbox.
+    /// Keep the session `id` of the agent `agent` no longer, with its subagents, and remove its
+    /// sandbox.
     pub async fn remove_session(&self, agent: &str, id: &str) -> Result<(), Error> {
+        for (sub_agent, sub) in self.subagents_of(agent, id).await? {
+            self.cancel(&sub_agent, &sub.state.id).await?;
+            self.remove_kept(&sub_agent, &sub.state.id).await?;
+        }
+        self.remove_kept(agent, id).await
+    }
+
+    /// Keep the session `id` of the agent `agent` no longer, and remove its sandbox.
+    async fn remove_kept(&self, agent: &str, id: &str) -> Result<(), Error> {
         let removed = self.store().remove_session(agent, id).await;
         if let Some(session) = removed.map_err(Error::Store)? {
             self.end_detached(id);
@@ -1000,6 +1039,225 @@ impl Project {
     fn user_browser(&self, id: &str) -> Arc<UserBrowser> {
         let mut browsers = self.user_browsers.lock().unwrap();
         browsers.entry(id.to_owned()).or_default().clone()
+    }
+
+    /// The subagents of the session `id` of the agent `agent`, each with the agent it runs as.
+    async fn subagents_of(
+        &self,
+        agent: &str,
+        id: &str,
+    ) -> Result<Vec<(String, SessionRecord)>, Error> {
+        let parent = Parent {
+            agent: agent.to_owned(),
+            id: id.to_owned(),
+        };
+        let agents = self.store().list_agents().await.map_err(Error::Store)?;
+        let mut subs = Vec::new();
+        for (name, _) in agents {
+            let sessions = self.store().list_sessions(&name).await;
+            for session in sessions.map_err(Error::Store)?.unwrap_or_default() {
+                if session.parent.as_ref() == Some(&parent) {
+                    subs.push((name.clone(), session));
+                }
+            }
+        }
+        Ok(subs)
+    }
+
+    /// The subagent `name` of the session `id` of the agent `agent`, with the agent it runs as.
+    async fn subagent(
+        &self,
+        agent: &str,
+        id: &str,
+        name: &str,
+    ) -> Result<(String, SessionRecord), Error> {
+        let found = self.store().find_session(&subagent_id(id, name)).await;
+        match found.map_err(Error::Store)? {
+            Some((sub_agent, kept))
+                if (kept.parent.as_ref()).is_some_and(|p| p.agent == agent && p.id == id) =>
+            {
+                Ok((sub_agent, kept))
+            }
+            _ => Err(Refusal::NoSession(name.to_owned()).into()),
+        }
+    }
+
+    /// Each subagent of the session `id` of the agent `agent`, and whether it has a turn
+    /// running.
+    pub async fn list_subagents(
+        &self,
+        agent: &str,
+        id: &str,
+    ) -> Result<Vec<SubagentListOutputItem>, Error> {
+        let subs = self.subagents_of(agent, id).await?;
+        let turns = self.turns.lock().await;
+        let prefix = format!("{id}.");
+        let listed = subs.into_iter().map(|(sub_agent, sub)| SubagentListOutputItem {
+            status: match turns.contains_key(&sub.state.id) {
+                true => SubagentStatus::Running,
+                false => SubagentStatus::Idle,
+            },
+            id: (sub.state.id.strip_prefix(&prefix))
+                .unwrap_or(&sub.state.id)
+                .to_owned(),
+            agent: sub_agent,
+        });
+        Ok(listed.collect())
+    }
+
+    /// The state of the subagent `sub` of the session `id` of the agent `agent`.
+    pub async fn get_subagent(
+        &self,
+        agent: &str,
+        id: &str,
+        sub: &str,
+    ) -> Result<AgentState, Error> {
+        Ok(self.subagent(agent, id, sub).await?.1.state)
+    }
+
+    /// Spawn the agent `sub_agent` as the subagent `name` of the session `id` of the agent
+    /// `agent`, in a sandbox of its own where its spec has one, and send it `message`, of the
+    /// session's call `call`, its model called with `model_key` where given. Its browser is
+    /// its sandbox's, never the user's.
+    #[allow(clippy::too_many_arguments)]
+    async fn spawn_subagent(
+        &self,
+        agent: &str,
+        id: &str,
+        call: &str,
+        sub_agent: &str,
+        name: &str,
+        message: String,
+        model_key: Option<&str>,
+    ) -> Result<(), String> {
+        let parent = self.get_session(agent, id).await.map_err(|e| e.to_string())?;
+        let (_, args) = (self.agent_as(agent, parent.state.agent_version).await)
+            .map_err(|e| e.to_string())?;
+        if !args.spec.subagents.iter().any(|a| a == sub_agent) {
+            return Err(format!("'{sub_agent}' is not an agent you can spawn"));
+        }
+        if name.is_empty() || name.contains(['.', '/']) {
+            return Err(format!("'{name}' is not a name: give one without '.' or '/'"));
+        }
+        let sub_id = subagent_id(id, name);
+        let found = self.store().find_session(&sub_id).await;
+        if found.map_err(|e| format!("{e:#}"))?.is_some() {
+            return Err(format!("there is a subagent '{name}' already"));
+        }
+        let mut state = AgentState::new();
+        state.id = sub_id.clone();
+        let parent_is = Parent {
+            agent: agent.to_owned(),
+            id: id.to_owned(),
+        };
+        (self.start_session(sub_agent, state, parent.user, Some(parent_is)).await)
+            .map_err(|e| e.to_string())?;
+        self.send_subagent(sub_agent, &sub_id, call, message, model_key)
+            .await
+    }
+
+    /// Send `message`, of its session's call `call`, to the subagent `sub_id` of the agent
+    /// `sub_agent`, under the call's id, by which its answer finds the call.
+    async fn send_subagent(
+        &self,
+        sub_agent: &str,
+        sub_id: &str,
+        call: &str,
+        message: String,
+        model_key: Option<&str>,
+    ) -> Result<(), String> {
+        let message = Message::new(MessageRole::User)
+            .with_contents([Part::text(message)])
+            .with_id(call);
+        (self.send(sub_agent, sub_id, message, model_key, false, call).await)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Whether the session `id` has a turn running.
+    async fn running(&self, id: &str) -> bool {
+        self.turns.lock().await.contains_key(id)
+    }
+
+    /// The calls of its session the subagent `state`, of the session `parent`, took: the open
+    /// ones whose ids its history's messages carry, in the order it took them, and, where its
+    /// turn `stopped`, those its queue carries.
+    async fn taken_calls(
+        &self,
+        parent: &Parent,
+        state: &AgentState,
+        stopped: bool,
+    ) -> Vec<ailoy_core::agent::OpenCall> {
+        let Ok(session) = self.get_session(&parent.agent, &parent.id).await else {
+            return Vec::new();
+        };
+        let mut open = open_calls(&session.state);
+        let queued = state.queue.iter().filter(|_| stopped);
+        let carried = (state.history.iter().chain(queued))
+            .filter(|m| m.role == MessageRole::User)
+            .filter_map(|m| m.id.as_deref());
+        let mut taken = Vec::new();
+        for id in carried {
+            if let Some(at) = open.iter().position(|call| call.id == id) {
+                taken.push(open.remove(at));
+            }
+        }
+        taken
+    }
+
+    /// Answer the calls of its session the turn of the subagent `id`, of the session `parent`,
+    /// took, as the turn ended with `state`: the last taken with the last message the turn's
+    /// model said, each before it as answered together with that one; where the turn
+    /// `stopped`, each with why.
+    async fn answer_parent(
+        &self,
+        parent: &Parent,
+        id: &str,
+        state: &AgentState,
+        stopped: Option<&Stopped>,
+    ) {
+        let name = id.strip_prefix(&format!("{}.", parent.id)).unwrap_or(id);
+        let taken = self.taken_calls(parent, state, stopped.is_some()).await;
+        let Some(last) = taken.last() else {
+            return;
+        };
+        let said = match stopped {
+            Some(stopped) => format!("error: the subagent '{name}' stopped: {stopped}"),
+            None => {
+                let answer = (state.history.iter())
+                    .rfind(|m| m.role == MessageRole::Assistant)
+                    .map(|m| m.contents.iter().filter_map(Part::as_text).collect::<Vec<_>>())
+                    .unwrap_or_default();
+                format!("The subagent '{name}' answers:\n{}", answer.join("\n"))
+            }
+        };
+        for call in &taken {
+            let text = match stopped.is_none() && call.id != last.id {
+                true => format!(
+                    "The subagent '{name}' took this together with the call {}, whose result \
+                     is its answer to both.",
+                    last.id
+                ),
+                false => said.clone(),
+            };
+            let result = Message::new(MessageRole::Tool).with_contents([Part::text(text)]);
+            let message = completion_message(&call.id, &call.name, result);
+            self.completed(&parent.agent, &parent.id, &call.name, message)
+                .await;
+        }
+    }
+
+    /// Tell those subscribed to the session `id` of `event`, and, for a subagent, those of its
+    /// session `parent`, as the subagent's.
+    fn tell(&self, parent: Option<&Parent>, id: &str, event: SessionEvent) {
+        if let Some(parent) = parent {
+            let sub = id.strip_prefix(&format!("{}.", parent.id)).unwrap_or(id);
+            let wrapped = SessionEvent::Subagent {
+                id: sub.to_owned(),
+                event: Box::new(event.clone()),
+            };
+            self.events.publish(&parent.id, wrapped);
+        }
+        self.events.publish(id, event);
     }
 
     /// Tell of each message of `history`, the session `id`'s as stored, from the position `from`.
@@ -1137,6 +1395,7 @@ impl Project {
             turns.insert(id.to_owned(), running);
             (session, cancel)
         };
+        let parent = session.parent.clone();
         match self.begin_turn(agent, session, model_key).await {
             Ok(turn) => {
                 let requests = vec![request.to_owned()];
@@ -1145,7 +1404,8 @@ impl Project {
             }
             Err(e) => {
                 let stopped = Stopped::Failed(e.to_string());
-                self.stop_turns(id, Vec::new(), &stopped).await;
+                self.stop_turns(parent.as_ref(), id, Vec::new(), &stopped)
+                    .await;
                 Err(e)
             }
         }
@@ -1254,6 +1514,7 @@ impl Project {
             span,
         } = turn;
         let id = session.state.id.clone();
+        let parent = session.parent.clone();
 
         // Each state to keep, kept in order on a task of its own, as the turn does not wait on it.
         let (keeps, mut kept) = futures::channel::mpsc::unbounded::<Keep>();
@@ -1311,10 +1572,11 @@ impl Project {
         tokio::spawn(
             async move {
                 let mut stopped = None;
+                let parent = parent.as_ref();
                 let started = SessionEvent::TurnStarted {
                     requests: requests.clone(),
                 };
-                project.events.publish(&id, started);
+                project.tell(parent, &id, started);
                 {
                     let mut turn = match query {
                         Some(query) => runtime.run_stream(query),
@@ -1346,10 +1608,10 @@ impl Project {
                                         let took = SessionEvent::Took {
                                             requests: vec![waiter.request],
                                         };
-                                        project.events.publish(&id, took);
+                                        project.tell(parent, &id, took);
                                     }
                                 }
-                                project.events.publish(&id, SessionEvent::Output(delta))
+                                project.tell(parent, &id, SessionEvent::Output(delta))
                             }
                             Some(Err(e)) => stopped = Some(Stopped::Failed(format!("{e:#}"))),
                             None => break,
@@ -1361,11 +1623,17 @@ impl Project {
                 if let Some(Stopped::Cancelled) = stopped {
                     runtime.close_calls();
                 }
-                let _ = keeps.unbounded_send(Keep::State(runtime.state.clone()));
+                let state = runtime.state.clone();
+                let _ = keeps.unbounded_send(Keep::State(state.clone()));
                 drop((keeps, runtime));
                 let _ = keeper.await;
+                if let Some(parent) = parent {
+                    (project.answer_parent(parent, &id, &state, stopped.as_ref())).await;
+                }
                 let about = serde_json::json!({"agent": agent, "session": id});
                 match &stopped {
+                    // A subagent's turns are told to its session alone.
+                    _ if parent.is_some() => {}
                     None => project.webhooks.send(TURN_ENDED, about),
                     Some(stopped) => {
                         let mut about = about;
@@ -1381,10 +1649,10 @@ impl Project {
                         let span = Span::current();
                         span.record("otel.status_code", "ERROR");
                         span.record("otel.status_description", stopped.to_string());
-                        project.stop_turns(&id, requests, &stopped).await;
+                        project.stop_turns(parent, &id, requests, &stopped).await;
                     }
                     None => {
-                        project.events.publish(&id, SessionEvent::TurnEnded);
+                        project.tell(parent, &id, SessionEvent::TurnEnded);
                         project.next_turn(agent, id).await;
                     }
                 }
@@ -1418,6 +1686,7 @@ impl Project {
                     }
                 }
             };
+            let parent = session.parent.clone();
             let model_key = waiting.iter().find_map(|waiter| waiter.model_key.clone());
             let requests = waiting.into_iter().map(|waiter| waiter.request).collect();
             match (project.begin_turn(&agent, session, model_key.as_deref())).await {
@@ -1425,7 +1694,7 @@ impl Project {
                 Err(e) => {
                     log::warn!("beginning a turn of the session '{id}': {e}");
                     let stopped = Stopped::Failed(e.to_string());
-                    project.stop_turns(&id, requests, &stopped).await;
+                    (project.stop_turns(parent.as_ref(), &id, requests, &stopped)).await;
                 }
             }
         }
@@ -1435,7 +1704,13 @@ impl Project {
     /// The session `id` has no turn running:
     /// its subscribers are told `why`, with `requests`, those of the messages the turn took or
     /// would have begun on, and those of the messages left waiting in its queue.
-    async fn stop_turns(&self, id: &str, requests: Vec<String>, why: &Stopped) {
+    async fn stop_turns(
+        &self,
+        parent: Option<&Parent>,
+        id: &str,
+        requests: Vec<String>,
+        why: &Stopped,
+    ) {
         let running = self.turns.lock().await.remove(id);
         let waiting = running.map(|running| running.waiting).unwrap_or_default();
         let waiting = waiting.into_iter().flatten().map(|waiter| waiter.request);
@@ -1445,7 +1720,7 @@ impl Project {
             requests,
             waiting: waiting.collect(),
         };
-        self.events.publish(id, failed);
+        self.tell(parent, id, failed);
     }
 
     /// The runtime of a turn of `session`, of the agent `agent`, as the version the session
@@ -1456,22 +1731,66 @@ impl Project {
         session: &mut SessionRecord,
         model_key: Option<&str>,
     ) -> Result<AgentRuntime, Error> {
-        let (version, args) = self.agent_as(agent, session.state.agent_version).await?;
+        let (version, mut args) = self.agent_as(agent, session.state.agent_version).await?;
         session.state.agent_version = Some(version);
         let model_key = match args.model_key_provider {
             ModelKeyProvider::Project => None,
             ModelKeyProvider::Client => Some(model_key.ok_or(Error::NoModelKey)?),
         };
-        let user_browser = drives_user_browser(&args.spec);
+        let user_browser = drives_user_browser(&args.spec) && session.parent.is_none();
+        // A subagent spawns none, asks no one, and writes to its session by `message_parent`.
+        let spawnable = std::mem::take(&mut args.spec.subagents);
+        let hosts = !spawnable.is_empty() && session.parent.is_none();
+        match &session.parent {
+            Some(_) => (args.spec.tools).retain(|name| {
+                !answered_from_outside(name) && !subagent_tool_names().contains(&name.as_str())
+            }),
+            None => args.spec.subagents = spawnable.clone(),
+        }
         let sandbox = self.reach_sandbox(session).await?;
         let state = session.state.clone();
         let made = AgentRuntime::try_in(&self.provider, args.spec, state, sandbox, model_key).await;
         let mut runtime = made.map_err(|e| Error::Unusable(format!("{e:#}")))?;
-        runtime.on_detach(self.detacher(agent, &session.state.id));
-        runtime.answered_by(self.answers_of(agent, &session.state.id));
-        if user_browser {
-            let browser = self.user_browser(&session.state.id);
-            runtime.drives_user_browser(Arc::new(browser));
+        let id = &session.state.id;
+        // A subagent asks no one, detaches nothing, and never reaches the user's browser.
+        if session.parent.is_none() {
+            runtime.on_detach(self.detacher(agent, id));
+            runtime.answered_by(self.answers_of(agent, id));
+            if user_browser {
+                runtime.drives_user_browser(Arc::new(self.user_browser(id)));
+            }
+        }
+        if hosts {
+            runtime.hosts_subagents(Arc::new(SubagentsOf {
+                project: self.clone(),
+                agent: agent.to_owned(),
+                id: id.clone(),
+                model_key: model_key.map(str::to_owned),
+            }));
+            let mut listed = String::from("\n\nThe agents you can spawn:");
+            for name in &spawnable {
+                let about = self.agent_as(name, None).await.ok();
+                let about = about.and_then(|(_, args)| args.spec.description);
+                listed += &format!("\n- {name}: {}", about.as_deref().unwrap_or("(undescribed)"));
+            }
+            runtime.describe_more(SPAWN_AGENT, &listed);
+        }
+        if let Some(parent) = &session.parent {
+            let (project, parent) = (self.clone(), parent.clone());
+            let name = (id.strip_prefix(&format!("{}.", parent.id)))
+                .unwrap_or(id)
+                .to_owned();
+            let (desc, func) = to_parent(Arc::new(move |text| {
+                let (project, parent, name) = (project.clone(), parent.clone(), name.clone());
+                async move {
+                    let message = Message::new(MessageRole::User).with_contents([Part::text(
+                        format!("This message is not from a person. The subagent '{name}' writes:\n{text}"),
+                    )]);
+                    project.deliver(&parent.agent, &parent.id, message).await
+                }
+                .boxed()
+            }));
+            runtime.add_tool(desc, func);
         }
         Ok(runtime)
     }
@@ -1519,6 +1838,8 @@ impl Project {
         let open = open_calls(&session.state)
             .into_iter()
             .find(|open| open.id == call);
+        // A subagent's calls are answered by the subagent alone.
+        let open = open.filter(|open| !answered_by_subagent(&open.name));
         let open = open.ok_or_else(|| Refusal::NoOpenCall(call.clone()))?;
         {
             // A call with no result, left as its turn waited, is given a detached one's first.
@@ -1576,14 +1897,21 @@ impl Project {
     /// waits in its queue for the next, which begins now unless the agent's model is called with
     /// a client's key, which only a request brings. Nothing comes to a session removed.
     async fn completed(&self, agent: &str, id: &str, name: &str, message: Message) {
-        let mut turns = self.turns.lock().await;
-        if let Err(e) = self.enqueue_message(agent, id, &message).await {
+        let call = serde_json::json!({"id": message.id, "name": name});
+        if let Err(e) = self.deliver(agent, id, message).await {
             log::debug!("a detached call of the session '{id}' ended: {e}");
             return;
         }
-        let call = serde_json::json!({"id": message.id, "name": name});
         let about = serde_json::json!({"agent": agent, "session": id, "call": call});
         self.webhooks.send(CALL_COMPLETED, about);
+    }
+
+    /// `message`, from no request, comes to the session `id` of the agent `agent`: it goes to
+    /// the turn it has running, or waits in its queue for the next, which begins now unless the
+    /// agent's model is called with a client's key, which only a request brings.
+    async fn deliver(&self, agent: &str, id: &str, message: Message) -> Result<(), String> {
+        let mut turns = self.turns.lock().await;
+        (self.enqueue_message(agent, id, &message).await).map_err(|e| e.to_string())?;
         match turns.get_mut(id) {
             Some(running) => running.came(message, None),
             None if self.begins_turns(agent, id).await => {
@@ -1592,6 +1920,7 @@ impl Project {
             }
             None => {}
         }
+        Ok(())
     }
 
     /// Whether this project begins a turn of the session `id`, of the agent `agent`, on its own:
@@ -1741,6 +2070,87 @@ impl Project {
 /// Whether `spec`'s browser tools drive the user's browser.
 fn drives_user_browser(spec: &ailoy_core::agent::AgentSpec) -> bool {
     (spec.sandbox.as_ref()).is_some_and(|sandbox| sandbox.browser == SandboxBrowser::User)
+}
+
+/// The id the subagent `sub` of the session `id` is kept under.
+fn subagent_id(id: &str, sub: &str) -> String {
+    format!("{id}.{sub}")
+}
+
+/// Runs the subagents of the session `id` of the agent `agent`, their models called with
+/// `model_key`, the key of the turn that gives them messages, where given.
+struct SubagentsOf {
+    project: Project,
+    agent: String,
+    id: String,
+    model_key: Option<String>,
+}
+
+impl SubagentsOf {
+    /// The subagent `name`, with the agent it runs as and the id it is kept under.
+    async fn find(&self, name: &str) -> Result<(String, String), String> {
+        let found = self.project.subagent(&self.agent, &self.id, name).await;
+        let (sub_agent, sub) = found.map_err(|_| format!("there is no subagent '{name}'"))?;
+        Ok((sub_agent, sub.state.id))
+    }
+}
+
+impl SubagentHost for SubagentsOf {
+    fn spawn(
+        &self,
+        call: String,
+        agent: String,
+        name: String,
+        message: String,
+    ) -> BoxFuture<'_, Result<(), String>> {
+        async move {
+            let key = self.model_key.as_deref();
+            (self.project)
+                .spawn_subagent(&self.agent, &self.id, &call, &agent, &name, message, key)
+                .await
+        }
+        .boxed()
+    }
+
+    fn send(
+        &self,
+        call: String,
+        to: String,
+        message: String,
+    ) -> BoxFuture<'_, Result<(), String>> {
+        async move {
+            let (sub_agent, sub_id) = self.find(&to).await?;
+            let key = self.model_key.as_deref();
+            (self.project)
+                .send_subagent(&sub_agent, &sub_id, &call, message, key)
+                .await
+        }
+        .boxed()
+    }
+
+    fn interrupt(&self, name: String) -> BoxFuture<'_, Result<(), String>> {
+        async move {
+            let (sub_agent, sub_id) = self.find(&name).await?;
+            if !self.project.running(&sub_id).await {
+                return Err(format!("the subagent '{name}' is not working"));
+            }
+            (self.project.cancel(&sub_agent, &sub_id).await).map_err(|e| e.to_string())
+        }
+        .boxed()
+    }
+
+    fn kill(&self, name: String) -> BoxFuture<'_, Result<(), String>> {
+        async move {
+            let (sub_agent, sub_id) = self.find(&name).await?;
+            if self.project.running(&sub_id).await {
+                return Err(format!(
+                    "the subagent '{name}' is working: interrupt it first"
+                ));
+            }
+            (self.project.remove_kept(&sub_agent, &sub_id).await).map_err(|e| e.to_string())
+        }
+        .boxed()
+    }
 }
 
 #[cfg(test)]

@@ -119,6 +119,10 @@ pub fn admin_router(projects: Arc<Projects>) -> Router {
             "/agents/{name}/sessions/{id}/version",
             post(set_session_version),
         )
+        .route(
+            "/agents/{name}/sessions/{id}/subagents/{sub}",
+            get(get_subagent),
+        )
         .with_state(projects)
 }
 
@@ -460,15 +464,27 @@ async fn get_session(
     project: Project,
     Path((agent, id)): Path<(String, String)>,
 ) -> Result<Json<AgentState>, Refused> {
-    Ok(Json(answered(
-        project.get_session(&agent, &id).await?.state,
-    )))
+    let state = project.get_session(&agent, &id).await?.state;
+    Ok(Json(answered(&project, &agent, state).await?))
 }
 
-/// `state` as a server answers it, with its open calls.
-fn answered(mut state: AgentState) -> AgentState {
+/// `state`, of a session of the agent `agent`, as a server answers it, with its open calls and
+/// its subagents.
+async fn answered(
+    project: &Project,
+    agent: &str,
+    mut state: AgentState,
+) -> Result<AgentState, Refused> {
     state.open_calls = crate::agent::open_calls(&state);
-    state
+    state.subagents = project.list_subagents(agent, &state.id).await?;
+    Ok(state)
+}
+
+async fn get_subagent(
+    project: Project,
+    Path((agent, id, sub)): Path<(String, String, String)>,
+) -> Result<Json<AgentState>, Refused> {
+    Ok(Json(project.get_subagent(&agent, &id, &sub).await?))
 }
 
 async fn set_session_version(
@@ -527,9 +543,8 @@ async fn get_app_session(
 ) -> Result<Json<AgentState>, Refused> {
     let user = project.app_user(bearer(&headers)).await?;
     let agent = project.agent_of(&user, &id).await?;
-    Ok(Json(answered(
-        project.get_session(&agent, &id).await?.state,
-    )))
+    let state = project.get_session(&agent, &id).await?.state;
+    Ok(Json(answered(&project, &agent, state).await?))
 }
 
 async fn remove_app_session(

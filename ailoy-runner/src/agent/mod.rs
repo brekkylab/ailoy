@@ -33,7 +33,7 @@ pub use store::*;
 
 use crate::{
     model::{Backend, LoginOrKey},
-    tool::{AskUser, Browser, Console, Web},
+    tool::{AskUser, Browser, Console, Subagents, Web},
 };
 
 /// A provider of the console, web and browser tools, running Claude and GPT through their CLI
@@ -46,6 +46,7 @@ pub fn builtin_provider() -> AgentProvider {
     provider.tools.set(Web::default());
     provider.tools.set(Browser);
     provider.tools.set(AskUser);
+    provider.tools.set(Subagents);
     provider.models.set("anthropic", LoginOrKey::new());
     provider.models.set("openai", LoginOrKey::new());
     for (org, backend) in [
