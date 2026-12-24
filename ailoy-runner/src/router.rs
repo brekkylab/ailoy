@@ -890,6 +890,7 @@ pub(crate) mod tests {
         model::{LangModelOptions, ModelKeyProvider, ThinkingEffort},
         swarm::{MemberSpec, MessageTag, SwarmEvent, SwarmState, TagSpec},
         tool::ToolDescBuilder,
+        volume::VolumeAgent,
         webhook::{SIGNATURE_HEADER, SWARM_IDLE, TURN_ENDED, TURN_FAILED},
     };
     use futures::{future::BoxFuture, stream::BoxStream};
@@ -1540,6 +1541,83 @@ pub(crate) mod tests {
         assert_eq!(refused.status(), Some(422));
         let none = Client::embed(admin_router(one(parrots(AgentSpec::new("parrot/x"), None))));
         assert_eq!(none.list_images().await.err().unwrap().status(), Some(422));
+    }
+
+    /// A volume is made, listed with the agent whose spec mounts it, by its name or as one
+    /// user's; its files written past axum's default body limit, listed directories first, read
+    /// back and removed with their directory; and the volume removed.
+    #[tokio::test]
+    async fn test_a_volume_s_files_are_written_read_and_removed() {
+        let virtx = crate::test_sandbox().await.client().clone();
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let (fixed, per_user) = (format!("data-{id}"), format!("home-{id}-{{user}}"));
+        let mut sandbox = SandboxSpec::new(virtx::Recipe::new("python:3.12-slim"));
+        sandbox.volumes = serde_json::from_value(json!([
+            {"volume": fixed, "path": "/data", "readonly": true},
+            {"volume": per_user, "path": "/home"},
+        ]))
+        .unwrap();
+        let spec = AgentSpec::new("parrot/x").sandbox(sandbox);
+        let client = Client::embed(admin_router(one(parrots(spec, Some(virtx)))));
+
+        let made = client.create_volume(Some(&fixed)).await.unwrap();
+        let mount = |path: &str, readonly| VolumeAgent {
+            agent: "p".into(),
+            path: path.into(),
+            readonly,
+        };
+        assert_eq!(made.agents, [mount("/data", true)]);
+        assert_eq!(made.pattern, None);
+        let users = format!("home-{id}-default.u_2e1");
+        let made = client.create_volume(Some(&users)).await.unwrap();
+        assert_eq!(made.agents, [mount("/home", false)]);
+        assert_eq!(made.pattern.as_deref(), Some(per_user.as_str()));
+        let picked = client.create_volume(None::<String>).await.unwrap();
+        assert!(picked.agents.is_empty() && picked.pattern.is_none());
+        client.remove_volume(&picked.name).await.unwrap();
+        let listed = client.list_volumes().await.unwrap();
+        let names: Vec<_> = listed.iter().map(|v| v.name.as_str()).collect();
+        assert!(names.contains(&fixed.as_str()) && names.contains(&users.as_str()));
+        assert!(!names.contains(&picked.name.as_str()), "{names:?}");
+
+        let content: Vec<u8> = (0..3 << 20).map(|i| i as u8).collect();
+        client.create_volume_dir(&fixed, "sub").await.unwrap();
+        (client.write_volume_file(&fixed, "sub/a b.bin", content.clone()))
+            .await
+            .unwrap();
+        client
+            .write_volume_file(&fixed, "a.txt", "hi")
+            .await
+            .unwrap();
+        let root = client.read_volume_dir(&fixed, "").await.unwrap();
+        let names: Vec<_> = root.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["sub", "a.txt"]);
+        assert!(root[0].metadata.is_dir);
+        let sub = client.read_volume_dir(&fixed, "sub").await.unwrap();
+        assert_eq!(sub.len(), 1);
+        assert_eq!(
+            (sub[0].name.as_str(), sub[0].metadata.size),
+            ("a b.bin", 3 << 20)
+        );
+        let read = client
+            .read_volume_file(&fixed, "sub/a b.bin")
+            .await
+            .unwrap();
+        assert!(read == content, "{} bytes read", read.len());
+
+        client.remove_volume_file(&fixed, "sub").await.unwrap();
+        let root = client.read_volume_dir(&fixed, "").await.unwrap();
+        assert_eq!(
+            root.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            ["a.txt"]
+        );
+        let missing = client.read_volume_file(&fixed, "sub/a b.bin").await;
+        assert_eq!(missing.err().unwrap().status(), Some(404));
+
+        client.remove_volume(&fixed).await.unwrap();
+        client.remove_volume(&users).await.unwrap();
+        let listed = client.list_volumes().await.unwrap();
+        assert!(listed.iter().all(|v| v.name != fixed && v.name != users));
     }
 
     /// An image is pulled onto the project's virtx, its log read to its end, and its job

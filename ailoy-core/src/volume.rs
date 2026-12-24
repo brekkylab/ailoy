@@ -79,3 +79,30 @@ fn is_spelled(name: &str) -> bool {
     true
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fixed name is its volume alone; one with `{user}` is each user's of its project.
+    #[test]
+    fn test_a_volume_of_a_spec_s_name() {
+        let cases = [
+            ("shared", "p", "shared", true),
+            ("shared", "p", "shared2", false),
+            ("home-{user}", "p", "home-p.u1", true),
+            ("home-{user}", "my.app", "home-my_2eapp.auth0_7ca_5fb", true),
+            ("home-{user}", "p", "home-q.u1", false),
+            ("home-{user}", "p", "home-p.", false),
+            ("home-{user}", "p", "home-p.u-1", false),
+            ("home-{user}", "p", "home-p.u_zz", false),
+            ("{user}-data", "p", "p.u1-data", true),
+            ("{user}-data", "p", "p.u1-data2", false),
+            ("{user}/{user}", "p", "p.a/p.a", true),
+            ("{user}/{user}", "p", "p.a/p.b", false),
+        ];
+        for (declared, project, name, expected) in cases {
+            let got = is_volume_of(declared, project, name);
+            assert_eq!(got, expected, "{declared} {project} {name}");
+        }
+    }
+}
