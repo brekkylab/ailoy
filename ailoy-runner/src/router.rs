@@ -1755,6 +1755,33 @@ pub(crate) mod tests {
         assert_eq!(error.status(), Some(404));
     }
 
+    /// A session is listed as running while it has a turn, and not once the turn is cancelled.
+    #[tokio::test]
+    async fn test_a_session_is_listed_as_running_while_its_turn_runs() {
+        let (client, id) = parrot_session("parrot/slow").await;
+        let client = Arc::new(client);
+        let running = || async {
+            let listed = client.list_session("p").await.unwrap();
+            listed
+                .iter()
+                .find(|session| session.id == id)
+                .unwrap()
+                .running
+        };
+        assert!(!running().await);
+
+        let turn = tokio::spawn({
+            let (client, id) = (client.clone(), id.clone());
+            async move { (client.run_stream("p", &id, &ping()).collect::<Vec<_>>()).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(running().await);
+
+        client.cancel_session("p", &id).await.unwrap();
+        turn.await.unwrap();
+        assert!(!running().await);
+    }
+
     /// A run that interrupts ends the turn its session has running as cancelled, and its own
     /// turn takes that one's place; with none running it is a run like any other.
     #[tokio::test]
