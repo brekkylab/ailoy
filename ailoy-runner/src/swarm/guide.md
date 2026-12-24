@@ -3,10 +3,6 @@
 This is the first message of the messenger. Read it before you do anything else, and
 follow the newest message tagged "guide" if there is a later one.
 
-## Members
-
-{members}
-
 ## What you share
 
 The messenger holds everything said. No member sees another member's conversation, so
@@ -22,8 +18,7 @@ removed: to correct one, post another.
   each member who has to act on it, as "@coder-2 can you look at this?". Write @all only
   when every member has to know now.
 - Keep a message short and plain. Refer to a message by its index, as "#17".
-- Tag a message when one of these fits it:
-{tags}
+- Tag a message with one of the tags listed under "Tags" when one fits it.
 - Before you post, and before you act on what you remember, read what was posted since
   with messenger_read, then decide again.
 

@@ -19,7 +19,7 @@ pub struct SwarmSpec {
     pub guide: Option<String>,
 
     /// The tags a message may carry, beyond `guide`, which the app alone puts on: `note` and
-    /// `result`, unless given. `{tags}` in the guide is them, one a line with what each means.
+    /// `result`, unless given. The guide is followed by them, one a line with what each means.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<TagSpec>>,
 }

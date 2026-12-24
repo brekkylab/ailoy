@@ -28,8 +28,7 @@ pub use messenger::{ALL, APP, Author, Messenger, is_name_char};
 
 use crate::message::Message;
 
-/// The guide a swarm's messenger starts with, unless given another: `{members}` is its
-/// members, one a line.
+/// The guide a swarm's messenger starts with, unless given another.
 const GUIDE: &str = include_str!("guide.md");
 
 /// What a tool reaches of the swarm its session is a member of.
@@ -102,7 +101,8 @@ pub struct Swarm {
 
 impl Swarm {
     /// The swarm `id` of the spec `spec`, of `members`, its messenger started with `guide`, or
-    /// the default one, which notifies nobody; and what it hands on, in order.
+    /// the default one, followed by its members and tags, which notifies nobody; and what it
+    /// hands on, in order.
     pub fn new(
         id: String,
         spec: String,
@@ -110,15 +110,11 @@ impl Swarm {
         tags: Vec<TagSpec>,
         guide: Option<&str>,
     ) -> (Swarm, mpsc::UnboundedReceiver<Notice>) {
-        let listed: Vec<String> = (members.iter())
-            .map(|member| format!("- {}", member.name))
-            .collect();
-        let meant: Vec<String> = (tags.iter())
-            .map(|tag| format!("  - \"{}\": {}", tag.name, tag.means))
-            .collect();
-        let guide = (guide.unwrap_or(GUIDE))
-            .replace("{members}", &listed.join("\n"))
-            .replace("{tags}", &meant.join("\n"));
+        let guide = format!(
+            "{}\n\n{}",
+            guide.unwrap_or(GUIDE).trim_end(),
+            listed(&members, &tags)
+        );
         let record = SwarmRecord {
             id,
             spec,
@@ -337,6 +333,25 @@ pub fn system_note(member: &str) -> String {
          `messenger_post` and `messenger_read`. Before you do anything else, read the \
          messenger's first message, the guide, with `messenger_read`, and follow it."
     )
+}
+
+/// The sections the guide is followed by: the members, and the tags with what each means.
+fn listed(members: &[Member], tags: &[TagSpec]) -> String {
+    let mut listed = String::from("## Members\n");
+    for member in members {
+        listed.push_str(&format!("\n- {}", member.name));
+    }
+    listed.push_str("\n\n## Tags\n");
+    if tags.is_empty() {
+        listed.push_str("\nA message carries no tag.");
+    }
+    for tag in tags {
+        match tag.means.as_str() {
+            "" => listed.push_str(&format!("\n- \"{}\"", tag.name)),
+            means => listed.push_str(&format!("\n- \"{}\": {means}", tag.name)),
+        }
+    }
+    listed
 }
 
 #[cfg(test)]
