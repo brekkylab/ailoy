@@ -740,7 +740,10 @@ async fn turn(
 pub(crate) mod tests {
     use ailoy_core::{
         AppClient, Client,
-        agent::{AgentSpec, KeptMessage, SandboxSpec, SessionEvent},
+        agent::{
+            AgentSpec, KeptMessage, SandboxSpec, SessionEvent, SubagentListOutputItem,
+            SubagentStatus,
+        },
         message::{FinishReason, MessageDeltaOutput, MessageOutput, Part, Role, into_messages},
         model::{LangModelOptions, ModelKeyProvider, ThinkingEffort},
         tool::ToolDescBuilder,
@@ -1050,8 +1053,106 @@ pub(crate) mod tests {
         asks_aside: bool,
         /// Asked a URL, opens it with `browser_navigate`, and answers what the call did.
         browses: bool,
+        /// Leads subagents as [`lead`] does.
+        leads: bool,
+        /// Works as a subagent as [`work`] does.
+        works: bool,
         /// What it answers: `pong`, unless given.
         says: Option<String>,
+    }
+
+    /// An assistant's message calling `name` with `args`, under an id its place in `messages`
+    /// makes.
+    fn calling(messages: &[Message], name: &str, args: crate::datatype::Value) -> MessageOutput {
+        MessageOutput {
+            message: Message::new(Role::Assistant).with_tool_calls([Part::function(
+                format!("c{}", messages.len()),
+                name,
+                args,
+            )]),
+            finish_reason: FinishReason::ToolCall {},
+            usage: None,
+        }
+    }
+
+    /// An assistant's message saying `text`.
+    fn saying(text: impl Into<String>) -> MessageOutput {
+        MessageOutput {
+            message: Message::new(Role::Assistant).with_contents([Part::text(text.into())]),
+            finish_reason: FinishReason::Stop {},
+            usage: None,
+        }
+    }
+
+    /// The text of `message`.
+    fn text_of(message: &Message) -> String {
+        message.contents.iter().filter_map(Part::as_text).collect()
+    }
+
+    /// As a session that spawns subagents: asked `spawn:<m>`, spawns the agent `w` as `a` with
+    /// `m`; `spawn-as:<agent>`, spawns `agent` as `b`; `send:<m>`, sends `a` `m`; `interrupt`
+    /// and `kill`, does so to `a`; `describe`, answers `spawn_agent`'s description. A tool's
+    /// result it answers with its text, and any other message with `pong`.
+    fn lead(messages: &[Message], tools: &[ToolDesc]) -> MessageOutput {
+        let last = messages.last().unwrap();
+        if last.role == Role::Tool {
+            let said = match last.contents.first().and_then(Part::as_value) {
+                Some(_) => "detached".to_owned(),
+                None => text_of(last),
+            };
+            return saying(said);
+        }
+        let asked = text_of(last);
+        let to_a = || crate::to_value!({"name": "a"});
+        match asked.split_once(':') {
+            _ if last.id.is_some() => saying("pong"),
+            Some(("spawn", m)) => calling(
+                messages,
+                "spawn_agent",
+                crate::to_value!({"agent": "w", "name": "a", "message": m}),
+            ),
+            Some(("spawn-as", agent)) => calling(
+                messages,
+                "spawn_agent",
+                crate::to_value!({"agent": agent, "name": "b", "message": "hi"}),
+            ),
+            Some(("send", m)) => calling(
+                messages,
+                "send_message",
+                crate::to_value!({"to": "a", "message": m}),
+            ),
+            _ if asked == "interrupt" => calling(messages, "interrupt_agent", to_a()),
+            _ if asked == "kill" => calling(messages, "kill_agent", to_a()),
+            _ if asked == "describe" => {
+                let spawn = tools.iter().find(|tool| tool.name == "spawn_agent");
+                saying(spawn.and_then(|tool| tool.description.clone()).unwrap_or_default())
+            }
+            _ => saying("pong"),
+        }
+    }
+
+    /// As a subagent: asked `wait`, calls `wait`; `tell`, calls `message_parent` with
+    /// `halfway`; `tools`, answers its tools' names; anything else, answers `did: ` and it. A
+    /// tool's result it answers with `done`.
+    fn work(messages: &[Message], tools: &[ToolDesc]) -> MessageOutput {
+        let last = messages.last().unwrap();
+        if last.role == Role::Tool {
+            return saying("done");
+        }
+        match text_of(last).as_str() {
+            "wait" => calling(messages, "wait", crate::to_value!({})),
+            "tell" => calling(
+                messages,
+                "message_parent",
+                crate::to_value!({"message": "halfway"}),
+            ),
+            "tools" => {
+                let mut names: Vec<_> = tools.iter().map(|tool| tool.name.clone()).collect();
+                names.sort();
+                saying(names.join(","))
+            }
+            asked => saying(format!("did: {asked}")),
+        }
     }
 
     impl InferLangModel for Parrot {
@@ -1067,7 +1168,7 @@ pub(crate) mod tests {
         fn infer_stream(
             &self,
             messages: &[Message],
-            _: &[ToolDesc],
+            tools: &[ToolDesc],
             _: &LangModelOptions,
         ) -> BoxStream<'static, anyhow::Result<MessageDeltaOutput>> {
             let slow = self.slow;
@@ -1087,6 +1188,8 @@ pub(crate) mod tests {
             let heard = asked.filter(|_| self.steps && stepped);
             let heard = heard.map(|asked| format!("heard: {asked}"));
             let output = match (self.fails, self.calls) {
+                _ if self.leads => Ok(lead(messages, tools).into()),
+                _ if self.works => Ok(work(messages, tools).into()),
                 _ if self.browses => match messages.last() {
                     Some(last) if last.role == Role::Tool => {
                         Ok(MessageDeltaOutput::from(MessageOutput {
@@ -1158,6 +1261,8 @@ pub(crate) mod tests {
                     asks: name == Some("asks"),
                     asks_aside: name == Some("asks-aside"),
                     browses: name == Some("browses"),
+                    leads: name == Some("leads"),
+                    works: name == Some("works"),
                     says: None,
                 }))
             },
@@ -1181,6 +1286,7 @@ pub(crate) mod tests {
             }),
         ));
         provider.tools.set(crate::tool::AskUser);
+        provider.tools.set(crate::tool::Subagents);
         // The tools a sandbox brings.
         provider.tools.set(crate::tool::Console);
         provider.tools.set(crate::tool::Browser);
@@ -1269,6 +1375,8 @@ pub(crate) mod tests {
                 asks: false,
                 asks_aside: false,
                 browses: false,
+                leads: false,
+                works: false,
                 says,
             };
             Box::pin(async move { Ok(Arc::new(parrot) as Arc<dyn InferLangModel>) })
@@ -2877,5 +2985,171 @@ print(f.read(n).decode() if op == 0x81 else f"closed {op}")
         let error = app.unwrap().browser_code().await.err().unwrap();
         assert_eq!(error.status(), Some(409));
         assert_eq!(error.code(), Some("no_user_browser"));
+    }
+
+    /// What the session `id` of `p` answers the message `text` with, the turn's last.
+    async fn said_to(client: &Client, id: &str, text: &str) -> String {
+        let query = Message::new(Role::User).with_contents([Part::text(text)]);
+        let deltas = client.run_stream("p", id, &query);
+        let deltas = deltas.map(|delta| delta.map_err(anyhow::Error::from));
+        let messages: Vec<_> = into_messages(deltas).collect().await;
+        let last = messages.last().unwrap().as_ref().unwrap();
+        text_of(&last.message)
+    }
+
+    /// A session of `p`, of [`parrots`], which spawns `w`: the project, a client of it, and the
+    /// session's id. `w` is described as `does work`, and names `ask_user` and subagents of its
+    /// own.
+    async fn leading() -> (Project, Arc<Client>, String) {
+        let project = parrots(AgentSpec::new("parrot/leads").subagents(["w"]), None);
+        let worker = AgentSpec::new("parrot/works")
+            .tools(["wait", "ask_user"])
+            .subagents(["w"])
+            .description("does work");
+        (project.put_agent("w", &AgentPutArgs::new(worker)).await).unwrap();
+        let client = Arc::new(Client::embed(admin_router(one(project.clone()))));
+        let args = SessionCreateArgs::new();
+        let id = client.create_session("p", &args).await.unwrap().id;
+        (project, client, id)
+    }
+
+    /// The completion messages of `state`'s history: the id of the call each brings the result
+    /// of, and its text.
+    fn completions(state: &AgentState) -> Vec<(String, String)> {
+        let completed = state.history.iter().filter(|m| m.role == Role::User);
+        let completed = completed.filter_map(|m| Some((m.id.clone()?, text_of(m))));
+        completed.collect()
+    }
+
+    /// Whether `state` has `n` completions, its last turn's answer after them, and its
+    /// subagents idle.
+    fn settled(state: &AgentState, n: usize) -> bool {
+        completions(state).len() == n
+            && state.history.last().is_some_and(|m| m.role == Role::Assistant)
+            && (state.subagents.iter()).all(|sub| sub.status == SubagentStatus::Idle)
+    }
+
+    /// A subagent's answer comes to its session as the result of the call that spawned it,
+    /// which begins a turn; the session lists it, its history is read by its name, its events
+    /// go to the session's subscribers as its own, and it goes with its session.
+    #[tokio::test]
+    async fn test_a_subagent_s_answer_comes_as_the_result_of_the_call_that_spawned_it() {
+        let (project, client, id) = leading().await;
+        let mut events = Box::pin(project.subscribe("p", &id).await.unwrap());
+        assert_eq!(said_to(&client, &id, "spawn:hi").await, "detached");
+        let state = state_once(&client, &id, |state| settled(state, 1)).await;
+        let done = completions(&state);
+        assert_eq!(done[0].0, "c1");
+        assert!(done[0].1.contains("did: hi"), "{}", done[0].1);
+        assert_eq!(text_of(state.history.last().unwrap()), "pong");
+        assert!(state.open_calls.is_empty());
+        let listed = SubagentListOutputItem {
+            id: "a".into(),
+            agent: "w".into(),
+            status: SubagentStatus::Idle,
+        };
+        assert_eq!(state.subagents, [listed]);
+        let kept = client.get_subagent("p", &id, "a").await.unwrap();
+        assert_eq!(kept.history[0].id.as_deref(), Some("c1"));
+        assert!(project.list_sessions("w").await.unwrap().is_empty());
+
+        let mut ended = false;
+        while let Ok(Some(event)) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), events.next()).await
+        {
+            if let SessionEvent::Subagent { id: of, event } = event {
+                assert_eq!(of, "a");
+                ended |= matches!(*event, SessionEvent::TurnEnded);
+            }
+        }
+        assert!(ended);
+
+        project.remove_session("p", &id).await.unwrap();
+        let gone = project.store().find_session(&format!("{id}.a")).await;
+        assert!(gone.unwrap().is_none());
+    }
+
+    /// Messages a subagent takes in one turn are answered by its last answer, given the last
+    /// call; each call before it is told so.
+    #[tokio::test]
+    async fn test_calls_a_subagent_takes_in_one_turn_are_answered_by_its_last_answer() {
+        let (_, client, id) = leading().await;
+        assert_eq!(said_to(&client, &id, "spawn:wait").await, "detached");
+        assert_eq!(said_to(&client, &id, "send:two").await, "detached");
+        let state = state_once(&client, &id, |state| settled(state, 2)).await;
+        let done: std::collections::HashMap<_, _> = completions(&state).into_iter().collect();
+        assert!(done["c5"].contains("did: two"), "{}", done["c5"]);
+        assert!(done["c1"].contains("together with the call c5"), "{}", done["c1"]);
+        let kept = client.get_subagent("p", &id, "a").await.unwrap();
+        let ids: Vec<_> = (kept.history.iter())
+            .filter(|m| m.role == Role::User)
+            .map(|m| m.id.as_deref())
+            .collect();
+        assert_eq!(ids, [Some("c1"), Some("c5")]);
+    }
+
+    /// A working subagent interrupted stops, its calls given the error, and stays; the user
+    /// answers none of its calls.
+    #[tokio::test]
+    async fn test_a_subagent_interrupted_stops_and_stays() {
+        let (_, client, id) = leading().await;
+        assert_eq!(said_to(&client, &id, "spawn:wait").await, "detached");
+        let answer = Message::new(Role::Tool)
+            .with_contents([Part::text("x")])
+            .with_id("c1");
+        let answered: Vec<_> = client.run_stream("p", &id, &answer).collect().await;
+        let error = answered[0].as_ref().err().unwrap();
+        assert_eq!(error.code(), Some("no_open_call"));
+
+        said_to(&client, &id, "interrupt").await;
+        let state = state_once(&client, &id, |state| settled(state, 1)).await;
+        let interrupted = (state.history.iter()).any(|m| text_of(m) == "interrupted a");
+        assert!(interrupted);
+        let done = completions(&state);
+        assert!(done[0].1.contains("stopped: the turn was cancelled"), "{}", done[0].1);
+        assert_eq!(state.subagents.len(), 1);
+        let again = said_to(&client, &id, "interrupt").await;
+        assert_eq!(again, "error: the subagent 'a' is not working");
+    }
+
+    /// Only an idle subagent is killed, and its name is free again.
+    #[tokio::test]
+    async fn test_only_an_idle_subagent_is_killed() {
+        let (_, client, id) = leading().await;
+        assert_eq!(said_to(&client, &id, "spawn:wait").await, "detached");
+        let refused = said_to(&client, &id, "kill").await;
+        assert_eq!(refused, "error: the subagent 'a' is working: interrupt it first");
+        state_once(&client, &id, |state| settled(state, 1)).await;
+
+        assert_eq!(said_to(&client, &id, "kill").await, "killed a");
+        let state = client.get_session("p", &id).await.unwrap();
+        assert!(state.subagents.is_empty());
+        let error = client.get_subagent("p", &id, "a").await.err().unwrap();
+        assert_eq!(error.status(), Some(404));
+        assert_eq!(said_to(&client, &id, "spawn:again").await, "detached");
+    }
+
+    /// A subagent spawns none, asks no one, and writes to its session by `message_parent`; a
+    /// session spawns only the agents its spec names, each described to its model.
+    #[tokio::test]
+    async fn test_a_subagent_spawns_none_and_writes_to_its_session() {
+        let (_, client, id) = leading().await;
+        assert_eq!(said_to(&client, &id, "spawn:tools").await, "detached");
+        let state = state_once(&client, &id, |state| settled(state, 1)).await;
+        let done = completions(&state);
+        assert!(done[0].1.contains("message_parent,wait"), "{}", done[0].1);
+        let described = said_to(&client, &id, "describe").await;
+        assert!(described.contains("- w: does work"), "{described}");
+        let refused = said_to(&client, &id, "spawn-as:p").await;
+        assert_eq!(refused, "error: 'p' is not an agent you can spawn");
+
+        let (_, client, id) = leading().await;
+        assert_eq!(said_to(&client, &id, "spawn:tell").await, "detached");
+        let state = state_once(&client, &id, |state| settled(state, 1)).await;
+        let written = (state.history.iter())
+            .filter(|m| m.role == Role::User && m.id.is_none())
+            .any(|m| text_of(m).ends_with("The subagent 'a' writes:\nhalfway"));
+        assert!(written, "{:?}", state.history);
+        assert!(completions(&state)[0].1.contains("done"));
     }
 }
