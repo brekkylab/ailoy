@@ -815,8 +815,10 @@ impl Project {
             .await
             .map_err(Error::Store)?;
         let sessions = sessions.ok_or_else(|| Refusal::NoAgent(agent.to_owned()))?;
+        let turns = self.turns.lock().await;
         let sessions = sessions.into_iter().map(|session| SessionListOutputItem {
             message_count: session.state.history.len(),
+            running: turns.contains_key(&session.state.id),
             id: session.state.id,
         });
         Ok(sessions.collect())

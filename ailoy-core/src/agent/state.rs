@@ -135,4 +135,8 @@ pub struct SessionListOutputItem {
 
     /// How many messages its history has.
     pub message_count: usize,
+
+    /// Whether it has a turn running, or one about to begin on its queue.
+    #[serde(default)]
+    pub running: bool,
 }
