@@ -152,7 +152,7 @@ impl BedrockApiModel {
             } else if self.is_vendor("openai") {
                 obj.insert(
                     "additionalModelRequestFields".into(),
-                    to_value!({"reasoning_effort": effort_name(effort)}),
+                    to_value!({"reasoning": {"effort": effort_name(effort)}}),
                 );
             } else {
                 log::warn!(
@@ -834,6 +834,21 @@ mod tests {
         let body = claude.body(&messages, &[], &options).unwrap();
         assert!(body["additionalModelRequestFields"]["thinking"].is_object());
         assert!(body.get("inferenceConfig").is_none());
+    }
+
+    #[test]
+    fn gpt_thinking_goes_as_a_reasoning_effort() {
+        let gpt = BedrockApiModel::new("global.openai.gpt-6.1-terra", "k", "us-east-1");
+        let messages = [Message::new(Role::User).with_contents([Part::text("hi")])];
+        let options = LangModelOptions {
+            thinking_effort: Some(ThinkingEffort::Low),
+            ..Default::default()
+        };
+        let body = gpt.body(&messages, &[], &options).unwrap();
+        assert_eq!(
+            body["additionalModelRequestFields"],
+            serde_json::json!({"reasoning": {"effort": "low"}})
+        );
     }
 
     #[test]
