@@ -30,7 +30,8 @@ const DEFAULT_REGION: &str = "us-east-1";
 ///
 /// Converse takes the same request for every model family; what it has no common field
 /// for, the thinking effort, goes in as the family's own field (Claude and OpenAI models).
-/// Image URLs are rejected, since Bedrock does not fetch them.
+/// Image URLs are rejected, since Bedrock does not fetch them. OpenAI models take no image
+/// in a tool result, so theirs follow the results in the same user turn.
 #[derive(Clone)]
 pub struct BedrockApiModel {
     model: String,
@@ -93,8 +94,11 @@ impl BedrockApiModel {
         tools: &[ToolDesc],
         options: &LangModelOptions,
     ) -> anyhow::Result<serde_json::Value> {
-        let mut body =
-            to_value!({"messages": conversation(messages, self.is_vendor("anthropic"))?});
+        let mut body = to_value!({"messages": conversation(
+                messages,
+                self.is_vendor("anthropic"),
+                !self.is_vendor("openai"),
+            )?});
         let obj = body.as_object_mut().unwrap();
 
         let system: Vec<Value> = messages
@@ -569,14 +573,21 @@ fn parse_frame(frame: &Frame) -> anyhow::Result<Option<MessageDeltaOutput>> {
 /// requires users and the assistant to alternate. Thinking is replayed, when
 /// `replay_thinking`, only on assistant turns after the last user message, as Claude
 /// requires; other models are not sent it, since some echo it back as text. Redacted
-/// reasoning (`redactedContent`) is not kept, since `Message` has no place for it.
-fn conversation(messages: &[Message], replay_thinking: bool) -> anyhow::Result<Value> {
+/// reasoning (`redactedContent`) is not kept, since `Message` has no place for it. Unless
+/// `images_in_tool_results`, a tool result's images go after the turn's other blocks,
+/// each under a line naming its call.
+fn conversation(
+    messages: &[Message],
+    replay_thinking: bool,
+    images_in_tool_results: bool,
+) -> anyhow::Result<Value> {
     let last_user = messages
         .iter()
         .rposition(|m| m.role == Role::User)
         .unwrap_or(messages.len());
-    let mut turns: Vec<(&'static str, Vec<Value>)> = Vec::new();
+    let mut turns: Vec<(&'static str, Vec<Value>, Vec<Value>)> = Vec::new();
     for (i, msg) in messages.iter().enumerate() {
+        let mut trailing = Vec::new();
         let (role, blocks) = match msg.role {
             Role::System => continue,
             Role::Tool => {
@@ -584,11 +595,18 @@ fn conversation(messages: &[Message], replay_thinking: bool) -> anyhow::Result<V
                     .id
                     .as_deref()
                     .context("a tool message has no id to match its call")?;
-                let mut content = msg
-                    .contents
-                    .iter()
-                    .map(tool_result_block)
-                    .collect::<anyhow::Result<Vec<_>>>()?;
+                let mut content = Vec::new();
+                for part in &msg.contents {
+                    match part {
+                        Part::Image { image } if !images_in_tool_results => {
+                            trailing
+                                .push(to_value!({"text": format!("Image from the {id} result:")}));
+                            trailing.push(image_block(image)?);
+                            content.push(to_value!({"text": "(image follows the tool results)"}));
+                        }
+                        _ => content.push(tool_result_block(part)?),
+                    }
+                }
                 if content.is_empty() {
                     // Converse rejects an empty result.
                     content.push(to_value!({"text": "(no output)"}));
@@ -640,13 +658,20 @@ fn conversation(messages: &[Message], replay_thinking: bool) -> anyhow::Result<V
             }
         };
         match turns.last_mut() {
-            Some((last_role, last_blocks)) if *last_role == role => last_blocks.extend(blocks),
-            _ => turns.push((role, blocks)),
+            Some((last_role, last_blocks, last_trailing)) if *last_role == role => {
+                last_blocks.extend(blocks);
+                last_trailing.extend(trailing);
+            }
+            _ => turns.push((role, blocks, trailing)),
         }
     }
     Ok(Value::Array(
         turns
             .into_iter()
+            .map(|(role, mut blocks, trailing)| {
+                blocks.extend(trailing);
+                (role, blocks)
+            })
             .filter(|(_, blocks)| !blocks.is_empty())
             .map(|(role, blocks)| to_value!({"role": role, "content": blocks}))
             .collect(),
@@ -993,7 +1018,7 @@ mod tests {
             Message::new(Role::User).with_contents([Part::text(""), Part::text("hi")]),
         ];
         assert_eq!(
-            json(conversation(&messages, false).unwrap()),
+            json(conversation(&messages, false, true).unwrap()),
             serde_json::json!([{"role": "user", "content": [{"text": "hi"}]}])
         );
     }
@@ -1013,7 +1038,7 @@ mod tests {
             Message::new(Role::User).with_contents([Part::text("and tomorrow?")]),
         ];
         assert_eq!(
-            json(conversation(&messages, false).unwrap()),
+            json(conversation(&messages, false, true).unwrap()),
             serde_json::json!([
                 {"role": "user", "content": [{"text": "Weather in Seoul and Busan?"}]},
                 {"role": "assistant", "content": [
@@ -1030,10 +1055,46 @@ mod tests {
     }
 
     #[test]
+    fn conversation_moves_tool_result_images_after_the_turn_when_asked() {
+        let image = Part::image_embedded("image/png", Bytes::from(vec![1, 2, 3])).unwrap();
+        let messages = [
+            Message::new(Role::User).with_contents([Part::text("Look")]),
+            Message::new(Role::Assistant).with_tool_calls([
+                Part::function("t1", "look", to_value!({})),
+                Part::function("t2", "look", to_value!({})),
+            ]),
+            Message::new(Role::Tool)
+                .with_id("t1")
+                .with_contents([Part::text("shot"), image.clone()]),
+            Message::new(Role::Tool)
+                .with_id("t2")
+                .with_contents([Part::text("ok")]),
+        ];
+        let png = serde_json::json!({"image": {"format": "png", "source": {"bytes": "AQID"}}});
+        assert_eq!(
+            json(conversation(&messages, false, false).unwrap())[2],
+            serde_json::json!({"role": "user", "content": [
+                {"toolResult": {"toolUseId": "t1", "content": [
+                    {"text": "shot"}, {"text": "(image follows the tool results)"}
+                ]}},
+                {"toolResult": {"toolUseId": "t2", "content": [{"text": "ok"}]}},
+                {"text": "Image from the t1 result:"},
+                png.clone()
+            ]})
+        );
+        assert_eq!(
+            json(conversation(&messages, false, true).unwrap())[2]["content"][0],
+            serde_json::json!({"toolResult": {"toolUseId": "t1", "content": [{"text": "shot"}, png]}})
+        );
+    }
+
+    #[test]
     fn conversation_fails_on_a_tool_message_without_an_id() {
         let messages = [Message::new(Role::Tool).with_contents([Part::text("sunny")])];
         assert_eq!(
-            conversation(&messages, false).unwrap_err().to_string(),
+            conversation(&messages, false, true)
+                .unwrap_err()
+                .to_string(),
             "a tool message has no id to match its call"
         );
     }
@@ -1051,7 +1112,7 @@ mod tests {
                 .with_contents([Part::text("a2")]),
         ];
         assert_eq!(
-            json(conversation(&messages, true).unwrap()),
+            json(conversation(&messages, true, true).unwrap()),
             serde_json::json!([
                 {"role": "user", "content": [{"text": "q1"}]},
                 {"role": "assistant", "content": [{"text": "a1"}]},
@@ -1063,7 +1124,7 @@ mod tests {
             ])
         );
         assert!(
-            !json(conversation(&messages, false).unwrap())
+            !json(conversation(&messages, false, true).unwrap())
                 .to_string()
                 .contains("reasoningContent")
         );
@@ -1078,7 +1139,7 @@ mod tests {
                 .with_contents([Part::text("a")]),
         ];
         assert_eq!(
-            json(conversation(&messages, true).unwrap()),
+            json(conversation(&messages, true, true).unwrap()),
             serde_json::json!([
                 {"role": "user", "content": [{"text": "q"}]},
                 {"role": "assistant", "content": [
