@@ -8,7 +8,7 @@ mod provider;
 pub use r#impl::{
     BedrockApiModel, ClaudeApiModel, ClaudeCliModel, CodexCliModel, DeepSeekApiModel,
     GeminiApiModel, GeminiCliModel, GlmApiModel, GptApiModel, KimiApiModel, OpenAiCompatibleModel,
-    OpenRouterApiModel, QwenApiModel,
+    OpenRouterApiModel, QwenApiModel, TrustedRouterApiModel,
 };
 pub use infer_decision_model::*;
 pub use infer_lang_model::*;

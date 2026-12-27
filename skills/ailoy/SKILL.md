@@ -29,6 +29,7 @@ A model is `<org>/<name>`: the maker's own name for it, the official API id for 
 | `api` (default for the other orgs) | The org's own API | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`, ... |
 | `bedrock` | Amazon Bedrock | `AWS_BEARER_TOKEN_BEDROCK`, and `AWS_REGION` (else `us-east-1`) |
 | `openrouter` | OpenRouter | `OPENROUTER_API_KEY` |
+| `trustedrouter` | TrustedRouter | `TRUSTEDROUTER_API_KEY` |
 | `self-hosted` | A server you run yourself: vLLM, llama-server, Ollama, LM Studio, SGLang, or another endpoint serving the OpenAI-compatible Chat Completions API. The model keeps its name whatever the server calls it | `SELF_HOSTED_BASE_URL` |
 
 So with Claude Code, Codex or Gemini CLI logged in on the host, no key is needed: `AgentBuilder("anthropic/claude-haiku-5-5")` runs on that login, and `AgentBuilder("anthropic")` alone runs the CLI's default model. To use a key instead, switch the org's backend before building the agent:

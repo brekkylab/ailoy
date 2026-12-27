@@ -1,8 +1,8 @@
 //! Builds language models from a desc, choosing how each one runs.
 //!
 //! A desc is `<org>/<name>`, or `<org>` alone for a CLI's default model. The provider set
-//! for the org decides how it runs: its CLI, its own API, Bedrock, OpenRouter or a server
-//! you run yourself.
+//! for the org decides how it runs: its CLI, its own API, Bedrock, OpenRouter, TrustedRouter
+//! or a server you run yourself.
 //!
 //! ```ignore
 //! use ailoy::model::*;
@@ -61,18 +61,20 @@
 //! | `LGAI-EXAONE` | —                  | [`OpenAiCompatibleModel`], [`BedrockApiModel`], [`OpenRouterApiModel`]                       |
 //! | any other     | —                  | [`BedrockApiModel`], [`OpenRouterApiModel`], [`OpenAiCompatibleModel`]                       |
 //!
-//! `cli` and `api` know the orgs in the table; `bedrock`, `openrouter` and `self-hosted` build
-//! a model for any org. An org without a provider set takes its default (see
-//! [`get_lang_model_provider`]). Claude Code and Codex run on their login, not on keys in the
-//! environment.
+//! [`TrustedRouterApiModel`] runs every org [`OpenRouterApiModel`] does.
+//!
+//! `cli` and `api` know the orgs in the table; `bedrock`, `openrouter`, `trustedrouter` and
+//! `self-hosted` build a model for any org. An org without a provider set takes its default
+//! (see [`get_lang_model_provider`]). Claude Code and Codex run on their login, not on keys
+//! in the environment.
 //! The own APIs read their key from `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
 //! `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`, `KIMI_API_KEY`, `ZAI_API_KEY`, `DASHSCOPE_API_KEY`
 //! and `EXAONE_API_KEY`; Bedrock from `AWS_BEARER_TOKEN_BEDROCK` (and `AWS_REGION`);
-//! OpenRouter from `OPENROUTER_API_KEY`; a server you run yourself from
-//! `SELF_HOSTED_BASE_URL`, with `SELF_HOSTED_API_KEY` if it is set. A [`LangModelServer`]
-//! names the server instead, one per org. EXAONE's API speaks the OpenAI-compatible Chat
-//! Completions API those servers do, so its models are [`OpenAiCompatibleModel`]s too. All
-//! but the CLIs need a name in the desc.
+//! OpenRouter from `OPENROUTER_API_KEY`; TrustedRouter from `TRUSTEDROUTER_API_KEY`; a
+//! server you run yourself from `SELF_HOSTED_BASE_URL`, with `SELF_HOSTED_API_KEY` if it is
+//! set. A [`LangModelServer`] names the server instead, one per org. EXAONE's API speaks the
+//! OpenAI-compatible Chat Completions API those servers do, so its models are
+//! [`OpenAiCompatibleModel`]s too. All but the CLIs need a name in the desc.
 
 mod catalog;
 
@@ -86,11 +88,12 @@ use anyhow::{Context as _, bail};
 use super::{
     BedrockApiModel, ClaudeApiModel, ClaudeCliModel, CodexCliModel, DeepSeekApiModel,
     GeminiApiModel, GeminiCliModel, GlmApiModel, GptApiModel, InferLangModel, KimiApiModel,
-    OpenAiCompatibleModel, OpenRouterApiModel, QwenApiModel, r#impl::env_key_and_region,
+    OpenAiCompatibleModel, OpenRouterApiModel, QwenApiModel, TrustedRouterApiModel,
+    r#impl::env_key_and_region,
 };
 
-/// How a model is run, spelled `"cli"`, `"api"`, `"bedrock"`, `"openrouter"` or
-/// `"self-hosted"` in its serde form.
+/// How a model is run, spelled `"cli"`, `"api"`, `"bedrock"`, `"openrouter"`,
+/// `"trustedrouter"` or `"self-hosted"` in its serde form.
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, strum::Display,
 )]
@@ -103,6 +106,7 @@ pub enum Backend {
     Api,
     Bedrock,
     OpenRouter,
+    TrustedRouter,
     /// A server you run yourself: vLLM, llama-server, Ollama, LM Studio or SGLang, through
     /// the OpenAI-compatible Chat Completions API they serve. Another endpoint serving that
     /// API, such as a LiteLLM gateway, runs here too. The desc stays the model's name;
@@ -357,6 +361,7 @@ fn required(name: Option<&str>) -> anyhow::Result<&str> {
 /// - OpenRouter: looked up in OpenRouter's catalog (see
 ///   [`catalog::OpenRouterCatalog::find`]), else [`openrouter_rule`]: `claude-sonnet-5-5`
 ///   runs `anthropic/claude-sonnet-5.5`.
+/// - TrustedRouter: the same, in TrustedRouter's catalog.
 /// - Self-hosted: as [`LangModelServer`] says, on the server [`LangModelServer::from_env`]
 ///   reads.
 ///
@@ -427,6 +432,15 @@ async fn build(
                 .and_then(|c| c.find(org, openrouter_vendor(org), name))
                 .unwrap_or_else(|| openrouter_rule(org, name));
             Arc::new(OpenRouterApiModel::from_env(id)?)
+        }
+        (Backend::TrustedRouter, _) => {
+            let name = required(name)?;
+            // Its ids are written as OpenRouter's are.
+            let id = catalog::trustedrouter_catalog()
+                .await
+                .and_then(|c| c.find(org, openrouter_vendor(org), name))
+                .unwrap_or_else(|| openrouter_rule(org, name));
+            Arc::new(TrustedRouterApiModel::from_env(id)?)
         }
         (Backend::SelfHosted, _) => LangModelServer::from_env()?.build(org, name).await?,
     })
@@ -582,10 +596,12 @@ mod tests {
             Backend::Api,
             Backend::Bedrock,
             Backend::OpenRouter,
+            Backend::TrustedRouter,
             Backend::SelfHosted,
         ] {
             assert_eq!(serde_json::to_value(backend).unwrap(), backend.to_string());
         }
+        assert_eq!(Backend::TrustedRouter.to_string(), "trustedrouter");
         assert_eq!(Backend::SelfHosted.to_string(), "self-hosted");
         set_lang_model_provider("moonshotai", Backend::Bedrock);
         assert_eq!(is("moonshotai"), Some(Backend::Bedrock));

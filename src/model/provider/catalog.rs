@@ -1,7 +1,7 @@
-//! Finds the id Bedrock, OpenRouter and a server of your own serve a model as, by matching a
-//! desc's name against what they list.
+//! Finds the id Bedrock, OpenRouter, TrustedRouter and a server of your own serve a model as,
+//! by matching a desc's name against what they list.
 //!
-//! Bedrock's and OpenRouter's catalogs are fetched once per process (per region, for Bedrock)
+//! Bedrock's and the routers' catalogs are fetched once per process (per region, for Bedrock)
 //! and kept, a failed fetch included, so building a model costs at most one round of
 //! requests. A server of your own is asked each time a model is built, since what it serves
 //! changes.
@@ -206,7 +206,7 @@ impl BedrockCatalog {
     }
 }
 
-/// The models OpenRouter lists.
+/// The models OpenRouter lists, or TrustedRouter, whose list has the same shape.
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct OpenRouterCatalog {
     #[serde(default)]
@@ -253,8 +253,8 @@ impl OpenRouterCatalog {
             .map(|e| e.id.clone())
     }
 
-    async fn fetch() -> anyhow::Result<Self> {
-        get_json("https://openrouter.ai/api/v1/models", None).await
+    async fn fetch(url: &str) -> anyhow::Result<Self> {
+        get_json(url, None).await
     }
 }
 
@@ -278,18 +278,34 @@ pub(super) async fn bedrock_catalog(region: &str, api_key: &str) -> Option<Arc<B
     catalog
 }
 
+/// A router's catalog once fetched, `Some(None)` when that failed.
+type RouterCache = Mutex<Option<Option<Arc<OpenRouterCatalog>>>>;
+
 /// OpenRouter's catalog, or `None` if it could not be fetched.
 pub(super) async fn openrouter_catalog() -> Option<Arc<OpenRouterCatalog>> {
-    static CACHE: Mutex<Option<Option<Arc<OpenRouterCatalog>>>> = Mutex::const_new(None);
-    let mut cache = CACHE.lock().await;
+    static CACHE: RouterCache = Mutex::const_new(None);
+    router_catalog(&CACHE, "OpenRouter", "https://openrouter.ai/api/v1/models").await
+}
+
+/// TrustedRouter's catalog, or `None` if it could not be fetched.
+pub(super) async fn trustedrouter_catalog() -> Option<Arc<OpenRouterCatalog>> {
+    static CACHE: RouterCache = Mutex::const_new(None);
+    let url = "https://api.trustedrouter.com/v1/models";
+    router_catalog(&CACHE, "TrustedRouter", url).await
+}
+
+async fn router_catalog(
+    cache: &RouterCache,
+    name: &str,
+    url: &str,
+) -> Option<Arc<OpenRouterCatalog>> {
+    let mut cache = cache.lock().await;
     if let Some(catalog) = &*cache {
         return catalog.clone();
     }
-    let catalog = OpenRouterCatalog::fetch()
+    let catalog = OpenRouterCatalog::fetch(url)
         .await
-        .inspect_err(|e| {
-            log::warn!("listing OpenRouter models failed, ids are built by rule: {e:#}")
-        })
+        .inspect_err(|e| log::warn!("listing {name} models failed, ids are built by rule: {e:#}"))
         .ok()
         .map(Arc::new);
     *cache = Some(catalog.clone());
@@ -447,5 +463,31 @@ mod tests {
             Some("openai/gpt-6.1-sol")
         );
         assert_eq!(c.find("anthropic", "anthropic", "claude-unknown-9"), None);
+    }
+
+    #[test]
+    fn test_trustedrouter_matches_by_slug() {
+        // It lists no Hugging Face id; its slugs are the repo names.
+        let c: OpenRouterCatalog = serde_json::from_value(serde_json::json!({"data": [
+            {"id": "anthropic/claude-sonnet-5.5", "name": "Anthropic: Claude Sonnet 5.5", "created": 0},
+            {"id": "zai-org/glm-4.6", "name": "GLM 4.6"},
+            {"id": "z-ai/glm-4.6", "name": "Z.ai: GLM 4.6"},
+            {"id": "qwen/qwen3-235b-a22b-instruct-2507", "name": "Qwen3 235B A22B Instruct 2507"},
+        ]}))
+        .unwrap();
+        assert_eq!(
+            c.find("anthropic", "anthropic", "claude-sonnet-5-5")
+                .as_deref(),
+            Some("anthropic/claude-sonnet-5.5")
+        );
+        assert_eq!(
+            c.find("zai-org", "z-ai", "GLM-4.6").as_deref(),
+            Some("z-ai/glm-4.6")
+        );
+        assert_eq!(
+            c.find("Qwen", "qwen", "Qwen3-235B-A22B-Instruct-2507")
+                .as_deref(),
+            Some("qwen/qwen3-235b-a22b-instruct-2507")
+        );
     }
 }

@@ -1,11 +1,12 @@
 //! `LangModel`, and the per-org providers models are built through.
 //!
-//! An org's provider is a backend (`'cli'`, `'api'`, `'bedrock'`, `'openrouter'` or
-//! `'self-hosted'`), a server of your own as an object (`{ backend: 'self-hosted',
-//! base_url: 'http://localhost:11434/v1' }`, with an `api_key` if the server wants one and
-//! `models` mapping a name to the id the server serves it as, as [`LangModelServer`] is in
-//! Rust), or a factory of JavaScript's own, as
-//! [`LangModelProvider::custom`] is in Rust: called with the org and the name after it (`null`
+//! An org's provider is a backend (`'cli'`, `'api'`, `'bedrock'`, `'openrouter'`,
+//! `'trustedrouter'` or `'self-hosted'`), a server of your own as an object
+//! (`{ backend: 'self-hosted', base_url: 'http://localhost:11434/v1' }`, with an `api_key`
+//! if the server wants one and `models` mapping a name to the id the server serves it as,
+//! as [`LangModelServer`] is in Rust), or a factory of JavaScript's own, as
+//! [`LangModelProvider::custom`] is in Rust: called with the org and the name after it
+//! (`null`
 //! for a desc naming only the org), it returns a model. That is a `LangModel`, used as is, or
 //! any object with
 //!

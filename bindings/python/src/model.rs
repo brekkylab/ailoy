@@ -1,11 +1,12 @@
 //! `LangModel`, and the per-org providers models are built through.
 //!
-//! An org's provider is a backend (`"cli"`, `"api"`, `"bedrock"`, `"openrouter"` or
-//! `"self-hosted"`), a server of your own as a dict (`{"backend": "self-hosted",
-//! "base_url": "http://localhost:11434/v1"}`, with an `api_key` if the server wants one and
-//! `models` mapping a name to the id the server serves it as, as [`LangModelServer`] is in
-//! Rust), or a factory of Python's own, as
-//! [`LangModelProvider::custom`] is in Rust: called with the org and the name after it (`None`
+//! An org's provider is a backend (`"cli"`, `"api"`, `"bedrock"`, `"openrouter"`,
+//! `"trustedrouter"` or `"self-hosted"`), a server of your own as a dict
+//! (`{"backend": "self-hosted", "base_url": "http://localhost:11434/v1"}`, with an
+//! `api_key` if the server wants one and `models` mapping a name to the id the server
+//! serves it as, as [`LangModelServer`] is in Rust), or a factory of Python's own, as
+//! [`LangModelProvider::custom`] is in Rust: called with the org and the name after it
+//! (`None`
 //! for a desc naming only the org), it returns a model. That is a `LangModel`, used as is, or
 //! any object with
 //!
@@ -221,9 +222,9 @@ fn custom(factory: Py<PyAny>) -> LangModelProvider {
 }
 
 /// Build the models of `org` (`"anthropic"`, `"openai"`, `"google"`, `"deepseek-ai"`, …)
-/// through `provider`: a backend — `"cli"`, `"api"`, `"bedrock"`, `"openrouter"` or
-/// `"self-hosted"` — a server dict, or a factory, as the module says. Replaces the
-/// provider the org had.
+/// through `provider`: a backend — `"cli"`, `"api"`, `"bedrock"`, `"openrouter"`,
+/// `"trustedrouter"` or `"self-hosted"` — a server dict, or a factory, as the module says.
+/// Replaces the provider the org had.
 #[pyfunction]
 fn set_lang_model_provider(org: String, provider: Bound<'_, PyAny>) -> PyResult<()> {
     let provider = if provider.is_instance_of::<pyo3::types::PyString>() {

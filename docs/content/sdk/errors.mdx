@@ -69,7 +69,7 @@ while let Some(output) = stream.next().await {
 
 ## Automatic retries
 
-Backends that call an HTTP API (`api`, `bedrock`, `openrouter` and `self-hosted`) retry a request up to 3 times when the server answers with status 429, 500, 502, 503, 504 or 529. Gemini's API (`google` on `api`) retries the same statuses except 429. Between attempts they wait for the time in the server's `Retry-After` header, or 1, 2 and then 4 seconds, at most 10 seconds. Each retry is logged as a warning (see [Logging](#logging)). If the last attempt fails, the error is raised. Retries can't be configured.
+Backends that call an HTTP API (`api`, `bedrock`, `openrouter`, `trustedrouter` and `self-hosted`) retry a request up to 3 times when the server answers with status 429, 500, 502, 503, 504 or 529. Gemini's API (`google` on `api`) retries the same statuses except 429. Between attempts they wait for the time in the server's `Retry-After` header, or 1, 2 and then 4 seconds, at most 10 seconds. Each retry is logged as a warning (see [Logging](#logging)). If the last attempt fails, the error is raised. Retries can't be configured.
 
 The `cli` backend doesn't retry: an error from the CLI is raised as it is.
 

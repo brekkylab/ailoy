@@ -149,7 +149,7 @@ class AgentSpec(TypedDict):
     memory: NotRequired[Memory]
 
 
-Backend = Literal["cli", "api", "bedrock", "openrouter", "self-hosted"]
+Backend = Literal["cli", "api", "bedrock", "openrouter", "trustedrouter", "self-hosted"]
 
 
 class LangModelServer(TypedDict):

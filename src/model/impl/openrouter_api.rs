@@ -27,13 +27,26 @@ use crate::{
     tool::ToolDesc,
 };
 
-const API_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
+/// A router serving this API: its name in errors, where it answers, and the app name it is
+/// sent as `X-Title`, if it is sent one.
+pub(super) struct Router {
+    pub(super) name: &'static str,
+    pub(super) url: &'static str,
+    pub(super) title: Option<&'static str>,
+}
+
+static OPENROUTER: Router = Router {
+    name: "OpenRouter",
+    url: "https://openrouter.ai/api/v1/chat/completions",
+    title: None,
+};
 
 /// Runs a model through OpenRouter.
 #[derive(Clone)]
 pub struct OpenRouterApiModel {
-    model: String,
+    pub(super) model: String,
     api_key: String,
+    router: &'static Router,
 }
 
 // Hand-written so the key stays out of logs.
@@ -50,9 +63,19 @@ impl OpenRouterApiModel {
     /// Runs `model`, an OpenRouter model id (e.g. `"anthropic/claude-sonnet-5.5"`), with
     /// `api_key`.
     pub fn new(model: impl Into<String>, api_key: impl Into<String>) -> Self {
+        Self::on(&OPENROUTER, model, api_key)
+    }
+
+    /// Runs `model` on another `router` that serves the same API.
+    pub(super) fn on(
+        router: &'static Router,
+        model: impl Into<String>,
+        api_key: impl Into<String>,
+    ) -> Self {
         Self {
             model: model.into(),
             api_key: api_key.into(),
+            router,
         }
     }
 
@@ -63,6 +86,19 @@ impl OpenRouterApiModel {
             .filter(|v| !v.trim().is_empty())
             .context("OPENROUTER_API_KEY is not set")?;
         Ok(Self::new(model, api_key))
+    }
+
+    /// The POST of `body` to the router, unsent.
+    pub(super) fn request(&self, body: &serde_json::Value) -> reqwest::RequestBuilder {
+        let request = CLIENT
+            .post(self.router.url)
+            .bearer_auth(&self.api_key)
+            .header("accept", "text/event-stream")
+            .json(body);
+        match self.router.title {
+            Some(title) => request.header("x-title", title),
+            None => request,
+        }
     }
 
     /// The streamed request body for one call.
@@ -158,10 +194,11 @@ impl InferLangModel for OpenRouterApiModel {
             Ok(body) => body,
             Err(e) => return Box::pin(stream::once(async move { Err(e) })),
         };
-        let api_key = self.api_key.clone();
+        let model = self.clone();
 
         Box::pin(async_stream::try_stream! {
-            let response = send(&api_key, &body).await?;
+            let name = model.router.name;
+            let response = send(&model, &body).await?;
 
             let mut saw_finish = false;
             // `reasoning_details` arrive in pieces, and are sent on whole at the end.
@@ -179,7 +216,7 @@ impl InferLangModel for OpenRouterApiModel {
                     None => buf.extend_from_slice(b"\n\n"),
                 }
                 while let Some(data) = next_event(&mut buf) {
-                    if let Some(out) = parse_chunk(&data, &mut details)? {
+                    if let Some(out) = parse_chunk(name, &data, &mut details)? {
                         saw_finish |= out.finish_reason.is_some();
                         yield out;
                     }
@@ -190,7 +227,7 @@ impl InferLangModel for OpenRouterApiModel {
             }
 
             if !saw_finish {
-                Err(anyhow::anyhow!("the OpenRouter stream ended before the reply finished"))?;
+                Err(anyhow::anyhow!("the {name} stream ended before the reply finished"))?;
             }
             if !details.is_empty() {
                 let mut out = MessageDeltaOutput::new();
@@ -214,20 +251,17 @@ static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|
 
 /// POSTs `body`, retrying 429s and 5xx overloads with backoff, and returns the successful
 /// response unread.
-async fn send(api_key: &str, body: &serde_json::Value) -> anyhow::Result<reqwest::Response> {
+async fn send(
+    model: &OpenRouterApiModel,
+    body: &serde_json::Value,
+) -> anyhow::Result<reqwest::Response> {
     const MAX_RETRIES: u32 = 3;
     const MAX_WAIT_SECS: u64 = 10;
     // Rate limits, and the transient errors and overloads (529) servers recover from.
     const RETRY_STATUSES: [u16; 6] = [429, 500, 502, 503, 504, 529];
 
     for attempt in 0..=MAX_RETRIES {
-        let response = CLIENT
-            .post(API_URL)
-            .bearer_auth(api_key)
-            .header("accept", "text/event-stream")
-            .json(body)
-            .send()
-            .await?;
+        let response = model.request(body).send().await?;
 
         let status = response.status();
         if status.is_success() {
@@ -251,15 +285,19 @@ async fn send(api_key: &str, body: &serde_json::Value) -> anyhow::Result<reqwest
         let text = response.text().await.unwrap_or_default();
         return Err(api_error(
             status.as_u16(),
-            format!("OpenRouter request failed with status {status}: {text}"),
+            format!(
+                "{} request failed with status {status}: {text}",
+                model.router.name
+            ),
         ));
     }
     unreachable!("retry loop returns or bails on every path")
 }
 
 /// Parses one stream chunk into a delta, gathering its `reasoning_details` into `details`;
-/// chunks that carry nothing else give `None`.
+/// chunks that carry nothing else give `None`. `router` names the sender in an error.
 fn parse_chunk(
+    router: &str,
     data: &str,
     details: &mut Vec<serde_json::Value>,
 ) -> anyhow::Result<Option<MessageDeltaOutput>> {
@@ -269,7 +307,7 @@ fn parse_chunk(
     let val: serde_json::Value = serde_json::from_str(data)?;
     if let Some(error) = val.get("error").filter(|e| !e.is_null()) {
         bail!(
-            "OpenRouter stream error: {}",
+            "{router} stream error: {}",
             error["message"].as_str().unwrap_or("(no message)")
         );
     }
@@ -475,6 +513,7 @@ mod tests {
     #[test]
     fn parse_chunk_ignores_null_error() {
         let out = parse_chunk(
+            "OpenRouter",
             r#"{"error":null,"choices":[{"delta":{"content":"hi"}}]}"#,
             &mut Vec::new(),
         )
@@ -488,6 +527,7 @@ mod tests {
 
         assert!(
             parse_chunk(
+                "OpenRouter",
                 r#"{"error":null,"choices":[{"delta":{}}]}"#,
                 &mut Vec::new()
             )
@@ -498,10 +538,15 @@ mod tests {
 
     #[test]
     fn parse_chunk_fails_on_error_object() {
-        let err = parse_chunk(r#"{"error":{"message":"boom"}}"#, &mut Vec::new()).unwrap_err();
+        let err = parse_chunk(
+            "OpenRouter",
+            r#"{"error":{"message":"boom"}}"#,
+            &mut Vec::new(),
+        )
+        .unwrap_err();
         assert_eq!(err.to_string(), "OpenRouter stream error: boom");
 
-        let err = parse_chunk(r#"{"error":{}}"#, &mut Vec::new()).unwrap_err();
+        let err = parse_chunk("OpenRouter", r#"{"error":{}}"#, &mut Vec::new()).unwrap_err();
         assert_eq!(err.to_string(), "OpenRouter stream error: (no message)");
     }
 
@@ -518,7 +563,7 @@ mod tests {
         let mut details = Vec::new();
         let mut acc = MessageDeltaOutput::new();
         for chunk in chunks {
-            if let Some(out) = parse_chunk(chunk, &mut details).unwrap() {
+            if let Some(out) = parse_chunk("OpenRouter", chunk, &mut details).unwrap() {
                 acc = acc.accumulate(out).unwrap();
             }
         }

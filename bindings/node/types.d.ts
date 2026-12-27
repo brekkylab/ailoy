@@ -139,7 +139,7 @@ export interface AgentSpec {
   memory?: Memory
 }
 
-export type Backend = 'cli' | 'api' | 'bedrock' | 'openrouter' | 'self-hosted'
+export type Backend = 'cli' | 'api' | 'bedrock' | 'openrouter' | 'trustedrouter' | 'self-hosted'
 
 /**
  * The `self-hosted` backend on a server of your own, given to `setLangModelProvider` in

@@ -62,23 +62,24 @@ A backend is how Ailoy reaches the model. Each org uses one backend at a time:
 | `api` | The org's own API | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`, `KIMI_API_KEY` (or `MOONSHOT_API_KEY`), `ZAI_API_KEY`, `DASHSCOPE_API_KEY` (Qwen) or `EXAONE_API_KEY` |
 | `bedrock` | Amazon Bedrock | `AWS_BEARER_TOKEN_BEDROCK`; the region from `AWS_REGION`, then `AWS_DEFAULT_REGION`, else `us-east-1` |
 | `openrouter` | OpenRouter | `OPENROUTER_API_KEY` |
+| `trustedrouter` | [TrustedRouter](https://trustedrouter.com?utm_source=ailoy) | `TRUSTEDROUTER_API_KEY` |
 | `self-hosted` | A server you run that serves the OpenAI-compatible Chat Completions API: vLLM, llama-server, Ollama, LM Studio or SGLang | `SELF_HOSTED_BASE_URL`, plus `SELF_HOSTED_API_KEY` if the server requires one |
 
 By default, Claude and GPT use `cli` when their CLI is logged in, else `api` when their key is set, else `cli`. Gemini uses `cli`, and the other orgs in [Name a model](#name-a-model) use `api`. Ailoy decides an org's default the first time the org is used, when you build a model or call `get_lang_model_provider`, and keeps it, so set keys and log in before then. `get_lang_model_provider` shows the backend it chose; `remove_lang_model_provider` lets the org decide again on its next use. A model given as the org alone, such as `anthropic`, runs only on `cli`.
 
 `cli` leaves out what the CLI would take from the environment instead of its login: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL` and `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX` or `CLAUDE_CODE_USE_FOUNDRY` for Claude Code, and `OPENAI_BASE_URL` for Codex.
 
-`cli` and `api` support only the orgs in [Name a model](#name-a-model). `bedrock`, `openrouter` and `self-hosted` work for any org, such as `meta-llama` or `mistralai`. An org outside that table has no default backend: set one with `set_lang_model_provider` before you build its model, or the build fails. Which backends support which orgs:
+`cli` and `api` support only the orgs in [Name a model](#name-a-model). `bedrock`, `openrouter`, `trustedrouter` and `self-hosted` work for any org, such as `meta-llama` or `mistralai`. An org outside that table has no default backend: set one with `set_lang_model_provider` before you build its model, or the build fails. Which backends support which orgs:
 
-| Org | `cli` | `api` | `bedrock` | `openrouter` | `self-hosted` |
-| --- | :-: | :-: | :-: | :-: | :-: |
-| `anthropic` | ✓ | ✓ | ✓ | ✓ | ✓ |
-| `openai` | ✓ | ✓ | ✓ | ✓ | ✓ |
-| `google` | ✓ | ✓ | | ✓ | ✓ |
-| `deepseek-ai`, `moonshotai`, `zai-org`, `Qwen`, `LGAI-EXAONE` | | ✓ | ✓ | ✓ | ✓ |
-| any other org | | | ✓ | ✓ | ✓ |
+| Org | `cli` | `api` | `bedrock` | `openrouter` | `trustedrouter` | `self-hosted` |
+| --- | :-: | :-: | :-: | :-: | :-: | :-: |
+| `anthropic` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `openai` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `google` | ✓ | ✓ | | ✓ | ✓ | ✓ |
+| `deepseek-ai`, `moonshotai`, `zai-org`, `Qwen`, `LGAI-EXAONE` | | ✓ | ✓ | ✓ | ✓ | ✓ |
+| any other org | | | ✓ | ✓ | ✓ | ✓ |
 
-Bedrock and OpenRouter use their own model ids. You still write `anthropic/claude-haiku-5-5`: Ailoy looks the model up in their catalogs and sends the matching id. For your own server, see [Use your own model server](#use-your-own-model-server).
+Bedrock, OpenRouter and TrustedRouter use their own model ids. You still write `anthropic/claude-haiku-5-5`: Ailoy looks the model up in their catalogs and sends the matching id. For your own server, see [Use your own model server](#use-your-own-model-server).
 
 ### Where the Codex and Gemini CLI backends look
 

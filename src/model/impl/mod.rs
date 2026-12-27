@@ -11,6 +11,7 @@ mod kimi_api;
 mod openai_compatible;
 mod openrouter_api;
 mod qwen_api;
+mod trustedrouter_api;
 
 pub use bedrock_api::*;
 pub use claude_api::*;
@@ -25,6 +26,7 @@ pub use kimi_api::*;
 pub use openai_compatible::*;
 pub use openrouter_api::*;
 pub use qwen_api::*;
+pub use trustedrouter_api::*;
 
 /// The program a CLI backend starts, for a command that runs in a directory of its own. A path
 /// names the program from the host's working directory, so it is made absolute; a bare name is

@@ -57,7 +57,7 @@ fn set_lang_model_provider(org: impl Into<String>, provider: impl Into<LangModel
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `org` | string | The part of the model name before the slash, such as `"anthropic"` or `"Qwen"`. |
-| `provider` | [`Backend`](/docs/sdk/types/#backend) | A backend by name: `"cli"`, `"api"`, `"bedrock"`, `"openrouter"` or `"self-hosted"`. |
+| `provider` | [`Backend`](/docs/sdk/types/#backend) | A backend by name: `"cli"`, `"api"`, `"bedrock"`, `"openrouter"`, `"trustedrouter"` or `"self-hosted"`. |
 | | [`LangModelServer`](/docs/sdk/types/#langmodelserver) | Your own server for this org: `{"backend": "self-hosted", "base_url": ..., "api_key": ..., "models": {...}}`. |
 | | factory function | Called with the org and the model name after the slash (`None`/`null` if there's none). Must return a [custom model](#custom-model) or a `LangModel` directly, not an awaitable. |
 
@@ -552,6 +552,7 @@ set_lang_model_provider("mine", LangModelProvider::custom(|_org, _name| {
 | `KimiApiModel` | `new(model, api_key)` | `KIMI_API_KEY` or `MOONSHOT_API_KEY` |
 | `QwenApiModel` | `new(model, api_key)` | `DASHSCOPE_API_KEY` |
 | `OpenRouterApiModel` | `new(model, api_key)` | `OPENROUTER_API_KEY` |
+| `TrustedRouterApiModel` | `new(model, api_key)` | `TRUSTEDROUTER_API_KEY` |
 | `BedrockApiModel` | `new(model, api_key, region)` | `AWS_BEARER_TOKEN_BEDROCK`; region from `AWS_REGION`, then `AWS_DEFAULT_REGION`, else `us-east-1` |
 | `OpenAiCompatibleModel` | `new(model, base_url)`, then `with_api_key(key)` | No `from_env` |
 | `ClaudeCliModel`, `CodexCliModel`, `GeminiCliModel` | `new()`, then `with_model(id)` and `with_program(path)` | No `from_env` |
