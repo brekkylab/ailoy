@@ -18,7 +18,7 @@ use crate::{
         Delta as _, FinishReason, Message, MessageDelta, MessageDeltaOutput, MessageOutput, Part,
         PartDelta, PartDeltaFunction, PartFunction, PartImage, Role, TokenUsage,
     },
-    model::{InferLangModel, LangModelOptions, ThinkingEffort, api_error},
+    model::{InferLangModel, LangModelOptions, RequestRefused, ThinkingEffort, api_error},
     to_value,
     tool::ToolDesc,
 };
@@ -32,6 +32,21 @@ const DEFAULT_REGION: &str = "us-east-1";
 /// It is not each model's own cap, up to 128000: Bedrock holds a call's `maxTokens` against the
 /// account's tokens per minute as it begins, so many calls at once would be throttled.
 const CLAUDE_MAX_TOKENS: i64 = 32000;
+
+/// Whose thinking a request hands back to the model.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Replay {
+    /// That of every assistant's message, of the turns before the latest only where signed.
+    ///
+    /// Claude keeps the thinking of earlier turns in its context, so a request without it has
+    /// another prefix than the one before: everything since is written to the prompt cache
+    /// anew, which costs more than plain input, each time a turn begins.
+    All,
+    /// That of the latest turn alone.
+    LatestTurn,
+    /// None: models other than Claude may echo it back as text.
+    Nothing,
+}
 
 /// Runs a model on Amazon Bedrock through the Converse API.
 ///
@@ -93,15 +108,19 @@ impl BedrockApiModel {
         )
     }
 
-    /// The request body for one call.
+    /// The request body for one call, which hands thinking back to Claude as `replay` says.
     fn body(
         &self,
         messages: &[Message],
         tools: &[ToolDesc],
         options: &LangModelOptions,
+        replay: Replay,
     ) -> anyhow::Result<serde_json::Value> {
-        let mut body =
-            to_value!({"messages": conversation(messages, self.is_vendor("anthropic"))?});
+        let replay = match self.is_vendor("anthropic") {
+            true => replay,
+            false => Replay::Nothing,
+        };
+        let mut body = to_value!({"messages": conversation(messages, replay)?});
         let obj = body.as_object_mut().unwrap();
 
         let system: Vec<Value> = messages
@@ -239,15 +258,25 @@ impl InferLangModel for BedrockApiModel {
         tools: &[ToolDesc],
         options: &LangModelOptions,
     ) -> BoxStream<'static, anyhow::Result<MessageDeltaOutput>> {
-        let body = match self.body(messages, tools, options) {
-            Ok(body) => body,
+        // The second goes out if the first is refused: Claude refuses the thinking of an earlier
+        // turn once the system prompt, the tools or a message before it has changed.
+        let bodies = self
+            .body(messages, tools, options, Replay::All)
+            .and_then(|all| {
+                let earlier = &messages[..crate::message::turn_start(messages)];
+                let latest = (earlier.iter().any(|m| m.signature.is_some()))
+                    .then(|| self.body(messages, tools, options, Replay::LatestTurn));
+                Ok((all, latest.transpose()?))
+            });
+        let (body, latest) = match bodies {
+            Ok(bodies) => bodies,
             Err(e) => return Box::pin(stream::once(async move { Err(e) })),
         };
         let url = self.url();
         let api_key = self.api_key.clone();
 
         Box::pin(async_stream::try_stream! {
-            let response = send(&url, &api_key, &body).await?;
+            let response = send_either(&url, &api_key, &body, latest.as_ref()).await?;
 
             let mut saw_finish = false;
             let mut bytes = response.bytes_stream();
@@ -363,6 +392,22 @@ async fn send(
         ));
     }
     unreachable!("retry loop returns or bails on every path")
+}
+
+/// [`send`]s `body`, and `other`, if there is one, once `body` is refused as a bad request.
+async fn send_either(
+    url: &str,
+    api_key: &str,
+    body: &serde_json::Value,
+    other: Option<&serde_json::Value>,
+) -> anyhow::Result<reqwest::Response> {
+    match (send(url, api_key, body).await, other) {
+        (Err(e), Some(other)) if e.is::<RequestRefused>() => {
+            log::warn!("{e:#}. Trying once more without the thinking of earlier turns");
+            send(url, api_key, other).await
+        }
+        (sent, _) => sent,
+    }
 }
 
 /// One event stream frame: its string headers and its payload.
@@ -578,11 +623,10 @@ fn parse_frame(frame: &Frame) -> anyhow::Result<Option<MessageDeltaOutput>> {
 }
 
 /// The conversation as Converse `messages`. System messages go in `system` instead. Tool
-/// results become user turns, and consecutive turns of one role are merged. Thinking is
-/// replayed, when `replay_thinking`, only on the assistant's messages of the latest turn, as
-/// Claude requires; other models are not sent it, since some echo it back as text. Redacted
-/// reasoning (`redactedContent`) is not kept, since `Message` has no place for it.
-fn conversation(messages: &[Message], replay_thinking: bool) -> anyhow::Result<Value> {
+/// results become user turns, and consecutive turns of one role are merged. Thinking goes back
+/// as `replay` says. Redacted reasoning (`redactedContent`) is not kept, since `Message` has no
+/// place for it.
+fn conversation(messages: &[Message], replay: Replay) -> anyhow::Result<Value> {
     let turn = crate::message::turn_start(messages);
     let mut turns: Vec<(&'static str, Vec<Value>)> = Vec::new();
     for (i, msg) in messages.iter().enumerate() {
@@ -612,8 +656,15 @@ fn conversation(messages: &[Message], replay_thinking: bool) -> anyhow::Result<V
                 // Thinking whose text was omitted comes back empty but signed, and goes
                 // back as is.
                 let thinking = msg.thinking.as_deref().unwrap_or_default();
-                if replay_thinking && i >= turn && (!thinking.is_empty() || msg.signature.is_some())
-                {
+                let replayed = match replay {
+                    Replay::All if i < turn => msg.signature.is_some(),
+                    Replay::LatestTurn if i < turn => false,
+                    Replay::All | Replay::LatestTurn => {
+                        !thinking.is_empty() || msg.signature.is_some()
+                    }
+                    Replay::Nothing => false,
+                };
+                if replayed {
                     let mut text = to_value!({"text": thinking});
                     if let Some(sig) = &msg.signature {
                         text.as_object_mut()
@@ -839,7 +890,7 @@ mod tests {
                 ..Default::default()
             };
             let model = BedrockApiModel::new(model, "k", "us-east-1");
-            model.body(&messages, &[], &options).unwrap()
+            model.body(&messages, &[], &options, Replay::All).unwrap()
         };
         let cap = serde_json::json!({"maxTokens": CLAUDE_MAX_TOKENS});
         let unset = body("global.anthropic.claude-sonnet-5-6", None);
@@ -865,7 +916,7 @@ mod tests {
 
         let claude = BedrockApiModel::new("us.anthropic.claude-sonnet-4-5", "k", "us-east-1");
         let body = claude
-            .body(&messages, &[], &LangModelOptions::default())
+            .body(&messages, &[], &LangModelOptions::default(), Replay::All)
             .unwrap();
         assert_eq!(
             body["system"].as_array().unwrap().last(),
@@ -876,7 +927,7 @@ mod tests {
 
         let nova = BedrockApiModel::new("us.amazon.nova-pro-v1:0", "k", "us-east-1");
         let body = nova
-            .body(&messages, &[], &LangModelOptions::default())
+            .body(&messages, &[], &LangModelOptions::default(), Replay::All)
             .unwrap();
         assert!(!body.to_string().contains("cachePoint"));
     }
@@ -997,7 +1048,7 @@ mod tests {
             Message::new(Role::User).with_contents([Part::text(""), Part::text("hi")]),
         ];
         assert_eq!(
-            json(conversation(&messages, false).unwrap()),
+            json(conversation(&messages, Replay::Nothing).unwrap()),
             serde_json::json!([{"role": "user", "content": [{"text": "hi"}]}])
         );
     }
@@ -1017,7 +1068,7 @@ mod tests {
             Message::new(Role::User).with_contents([Part::text("and tomorrow?")]),
         ];
         assert_eq!(
-            json(conversation(&messages, false).unwrap()),
+            json(conversation(&messages, Replay::Nothing).unwrap()),
             serde_json::json!([
                 {"role": "user", "content": [{"text": "Weather in Seoul and Busan?"}]},
                 {"role": "assistant", "content": [
@@ -1037,7 +1088,9 @@ mod tests {
     fn conversation_fails_on_a_tool_message_without_an_id() {
         let messages = [Message::new(Role::Tool).with_contents([Part::text("sunny")])];
         assert_eq!(
-            conversation(&messages, false).unwrap_err().to_string(),
+            conversation(&messages, Replay::Nothing)
+                .unwrap_err()
+                .to_string(),
             "a tool message has no id to match its call"
         );
     }
@@ -1055,7 +1108,7 @@ mod tests {
                 .with_contents([Part::text("r1")]),
             Message::new(Role::User).with_contents([Part::text("q2")]),
         ];
-        let sent = json(conversation(&messages, true).unwrap());
+        let sent = json(conversation(&messages, Replay::All).unwrap());
         assert!(
             sent[1]["content"][0]["reasoningContent"].is_object(),
             "{sent}"
@@ -1063,7 +1116,7 @@ mod tests {
     }
 
     #[test]
-    fn conversation_replays_thinking_only_after_the_last_user_message() {
+    fn conversation_replays_the_thinking_of_the_turns_asked_for() {
         let messages = [
             Message::new(Role::User).with_contents([Part::text("q1")]),
             Message::new(Role::Assistant)
@@ -1074,23 +1127,112 @@ mod tests {
                 .with_signatured_thinking("new thought", "sig_new")
                 .with_contents([Part::text("a2")]),
         ];
-        assert_eq!(
-            json(conversation(&messages, true).unwrap()),
-            serde_json::json!([
-                {"role": "user", "content": [{"text": "q1"}]},
-                {"role": "assistant", "content": [{"text": "a1"}]},
-                {"role": "user", "content": [{"text": "q2"}]},
-                {"role": "assistant", "content": [
-                    {"reasoningContent": {"reasoningText": {"text": "new thought", "signature": "sig_new"}}},
-                    {"text": "a2"}
-                ]}
-            ])
-        );
-        assert!(
-            !json(conversation(&messages, false).unwrap())
-                .to_string()
-                .contains("reasoningContent")
-        );
+        let sent = |replay| json(conversation(&messages, replay).unwrap());
+        let all = serde_json::json!([
+            {"role": "user", "content": [{"text": "q1"}]},
+            {"role": "assistant", "content": [
+                {"reasoningContent": {"reasoningText": {"text": "old thought", "signature": "sig_old"}}},
+                {"text": "a1"}
+            ]},
+            {"role": "user", "content": [{"text": "q2"}]},
+            {"role": "assistant", "content": [
+                {"reasoningContent": {"reasoningText": {"text": "new thought", "signature": "sig_new"}}},
+                {"text": "a2"}
+            ]}
+        ]);
+        assert_eq!(sent(Replay::All), all);
+        let mut latest = all;
+        latest[1]["content"].as_array_mut().unwrap().remove(0);
+        assert_eq!(sent(Replay::LatestTurn), latest);
+        let nothing = sent(Replay::Nothing).to_string();
+        assert!(!nothing.contains("reasoningContent"), "{nothing}");
+    }
+
+    #[test]
+    fn conversation_leaves_out_the_unsigned_thinking_of_earlier_turns() {
+        let thought = |text: &str| Message {
+            thinking: Some(text.into()),
+            ..Message::new(Role::Assistant).with_contents([Part::text("a")])
+        };
+        let messages = [
+            Message::new(Role::User).with_contents([Part::text("q1")]),
+            thought("old thought"),
+            Message::new(Role::User).with_contents([Part::text("q2")]),
+            thought("new thought"),
+        ];
+        let sent = json(conversation(&messages, Replay::All).unwrap()).to_string();
+        assert!(!sent.contains("old thought"), "{sent}");
+        assert!(sent.contains("new thought"), "{sent}");
+    }
+
+    /// What the prompt cache needs: a new turn sends everything the one before sent as it was.
+    #[test]
+    fn a_new_turn_leaves_what_was_sent_before_it_as_it_was() {
+        let call = Part::function("c1", "f", Value::object_empty());
+        let mut messages = vec![
+            Message::new(Role::System).with_contents([Part::text("be brief")]),
+            Message::new(Role::User).with_contents([Part::text("q1")]),
+            Message::new(Role::Assistant)
+                .with_signatured_thinking("", "sig_1")
+                .with_tool_calls([call]),
+            Message::new(Role::Tool)
+                .with_id("c1")
+                .with_contents([Part::text("r1")]),
+        ];
+        let claude = BedrockApiModel::new("global.anthropic.claude-sonnet-5-6", "k", "us-east-1");
+        let sent = |messages: &[Message]| {
+            let options = LangModelOptions::default();
+            let mut body = claude.body(messages, &[], &options, Replay::All).unwrap();
+            let latest = body["messages"].as_array_mut().unwrap().last_mut().unwrap();
+            // The cache point moves on with the conversation.
+            latest["content"].as_array_mut().unwrap().pop();
+            body["messages"].as_array().unwrap().clone()
+        };
+        let before = sent(&messages);
+        messages.extend([
+            Message::new(Role::Assistant)
+                .with_signatured_thinking("", "sig_2")
+                .with_contents([Part::text("a1")]),
+            Message::new(Role::User).with_contents([Part::text("q2")]),
+        ]);
+        assert_eq!(sent(&messages)[..before.len()], before);
+    }
+
+    /// A server that refuses a body that holds `refused`, and the bodies it was sent.
+    async fn server(
+        refused: &'static str,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = bodies.clone();
+        let app = axum::Router::new().fallback(move |body: String| async move {
+            let status = match body.contains(refused) {
+                true => axum::http::StatusCode::BAD_REQUEST,
+                false => axum::http::StatusCode::OK,
+            };
+            seen.lock().unwrap().push(body);
+            status
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (url, bodies)
+    }
+
+    #[tokio::test]
+    async fn a_refused_body_is_followed_by_the_other_one_once() {
+        let (url, bodies) = server("all").await;
+        let (all, latest) = (serde_json::json!("all"), serde_json::json!("latest"));
+        assert!(send_either(&url, "k", &all, Some(&latest)).await.is_ok());
+        assert_eq!(*bodies.lock().unwrap(), [r#""all""#, r#""latest""#]);
+
+        assert!(send_either(&url, "k", &latest, Some(&all)).await.is_ok());
+        assert_eq!(bodies.lock().unwrap().len(), 3);
+
+        for other in [None, Some(&all)] {
+            let error = send_either(&url, "k", &all, other).await.unwrap_err();
+            assert!(error.is::<RequestRefused>(), "{error:#}");
+        }
+        assert_eq!(bodies.lock().unwrap().len(), 6);
     }
 
     #[test]
@@ -1102,7 +1244,7 @@ mod tests {
                 .with_contents([Part::text("a")]),
         ];
         assert_eq!(
-            json(conversation(&messages, true).unwrap()),
+            json(conversation(&messages, Replay::All).unwrap()),
             serde_json::json!([
                 {"role": "user", "content": [{"text": "q"}]},
                 {"role": "assistant", "content": [
