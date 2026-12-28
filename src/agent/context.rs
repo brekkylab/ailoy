@@ -40,6 +40,8 @@ impl ContextManager {
     /// has its contents replaced by `"[context truncated]"` but keeps its `id`: Anthropic
     /// returns HTTP 400 for a tool-use id with no matching tool result.
     ///
+    /// The thinking after the first result replaced is [`unsign`]ed.
+    ///
     /// Whole turns are never dropped; that would need a post-truncation token estimate.
     pub(super) fn truncate_history(&self, history: &mut [Message]) {
         if history.is_empty() {
@@ -64,17 +66,30 @@ impl ContextManager {
         );
 
         // ── Replace Tool messages outside the preserve window with placeholders ────
-        for msg in history.iter_mut().take(preserve_from).skip(start_idx) {
+        let mut first_replaced = None;
+        for (i, msg) in history
+            .iter_mut()
+            .enumerate()
+            .take(preserve_from)
+            .skip(start_idx)
+        {
             if msg.role == Role::Tool {
                 let original_id = msg.id.clone();
                 let placeholder =
                     Message::new(Role::Tool).with_contents([Part::text("[context truncated]")]);
+                // One replaced as an earlier turn began does not change again.
+                if msg.contents != placeholder.contents {
+                    first_replaced.get_or_insert(i);
+                }
                 *msg = if let Some(id) = original_id {
                     placeholder.with_id(id)
                 } else {
                     placeholder
                 };
             }
+        }
+        if let Some(first) = first_replaced {
+            unsign(&mut history[first..]);
         }
     }
 
@@ -84,9 +99,8 @@ impl ContextManager {
     /// cache breaks once in several turns rather than every turn. Images a person attached are
     /// left alone.
     ///
-    /// Only for the start of a turn: Claude rejects a history altered before a thinking block
-    /// it is handed back, and at turn start none follows, since `marshal_messages` (Claude)
-    /// and `conversation` (Bedrock) replay thinking only after the last user message.
+    /// Only for the start of a turn: the thinking after the first image replaced is
+    /// [`unsign`]ed, and a turn in progress has to hand its own back.
     pub(super) fn cap_images(&self, history: &mut [Message]) {
         if self.max_images == 0 {
             return;
@@ -106,9 +120,21 @@ impl ContextManager {
             return;
         }
         let replaced = images.len().saturating_sub(self.preserve_recent_images);
+        if replaced > 0 {
+            unsign(&mut history[images[0].0..]);
+        }
         for (i, j) in images.into_iter().take(replaced) {
             history[i].contents[j] = Part::text(IMAGE_PLACEHOLDER);
         }
+    }
+}
+
+/// Take the signatures off `messages`, which follow one that was changed: Claude can refuse
+/// signed thinking once anything before it has changed, and it is sent back for earlier turns
+/// only where signed.
+fn unsign(messages: &mut [Message]) {
+    for message in messages {
+        message.signature = None;
     }
 }
 
@@ -362,6 +388,66 @@ mod tests {
             Some("ok"),
             "tool result inside preserve window must not be replaced"
         );
+    }
+
+    /// Whether each assistant message of `history` has its signature.
+    fn signed(history: &[Message]) -> Vec<bool> {
+        history
+            .iter()
+            .filter(|m| m.role == Role::Assistant)
+            .map(|m| m.signature.is_some())
+            .collect()
+    }
+
+    /// `message`, led by thinking that is signed.
+    fn thought(message: Message) -> Message {
+        message.with_signatured_thinking("hm", "sig")
+    }
+
+    #[test]
+    fn test_thinking_after_the_first_result_replaced_loses_its_signature() {
+        let turn = |id: &str| {
+            [
+                user("u"),
+                thought(tool_call_asst(id, "f")),
+                tool_result(id),
+                thought(asst("a")),
+            ]
+        };
+        let cm = ContextManager {
+            max_input_tokens: 30_000,
+            preserve_recent_turns: 2,
+            ..Default::default()
+        };
+        let mut history = vec![sys()];
+        history.extend(turn("c1"));
+        history.extend(turn("c2"));
+        history.push(user("u"));
+        cm.truncate_history(&mut history);
+        // The call before the first result keeps its signature.
+        assert_eq!(signed(&history), [true, false, false, false]);
+        assert!(
+            history
+                .iter()
+                .filter(|m| m.role == Role::Assistant)
+                .all(|m| m.thinking.as_deref() == Some("hm"))
+        );
+
+        // Truncated again with nothing new to replace, what was signed since stays signed.
+        history[4] = thought(asst("a"));
+        cm.truncate_history(&mut history);
+        assert_eq!(signed(&history), [true, true, false, false]);
+    }
+
+    #[test]
+    fn test_thinking_after_the_first_image_replaced_loses_its_signature() {
+        let mut history = vec![sys(), user("u1"), thought(asst("a1")), shot("c1")];
+        history.extend([thought(asst("a2")), shot("c2"), thought(asst("a3"))]);
+        with_images(2, 1).cap_images(&mut history);
+        assert_eq!(signed(&history), [true, true, true]);
+
+        with_images(1, 1).cap_images(&mut history);
+        assert_eq!(signed(&history), [true, false, false]);
     }
 
     #[test]
