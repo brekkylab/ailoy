@@ -16,12 +16,26 @@ pub(super) const TOOL_RESULT_PLACEHOLDER: &str = "[context truncated]";
 /// refuse a call without its result. Images a person attached are left alone.
 ///
 /// Only what is before the turn in progress is replaced: Claude refuses a thinking block
-/// handed back once anything before it has changed, and the backends replay the thinking of
-/// that turn alone. A turn begins after an assistant's message that calls no tool, so one a
-/// user message came into the middle of, or one that was cut short and goes on, is whole.
+/// handed back once anything before it has changed. The thinking of the turns before it loses
+/// its signature after the first message replaced, since a backend hands back that of an
+/// earlier turn only where signed. A turn begins after an assistant's message that calls no
+/// tool, so one a user message came into the middle of, or one that was cut short and goes on,
+/// is whole.
 pub(super) fn truncate_history(state: &mut AgentState, policy: &TruncationPolicy) {
     let turn = crate::message::turn_start(&state.history);
+    let Some(first) = replace_old(state, turn, policy) else {
+        return;
+    };
+    for message in &mut state.history[first..turn] {
+        message.signature = None;
+    }
+}
+
+/// Does the replacing of [`truncate_history`] in the messages before `turn`, and gives where the
+/// first message it changed is.
+fn replace_old(state: &mut AgentState, turn: usize, policy: &TruncationPolicy) -> Option<usize> {
     let history = &mut state.history[..turn];
+    let mut first = None;
     // Past `max_images` images in tool results, the oldest go until
     // `preserve_recent_images` remain: many at once, so the prompt cache breaks once in
     // several turns rather than every turn.
@@ -41,6 +55,7 @@ pub(super) fn truncate_history(state: &mut AgentState, policy: &TruncationPolicy
             let replaced = images.len().saturating_sub(policy.preserve_recent_images);
             for (i, j) in images.into_iter().take(replaced) {
                 history[i].contents[j] = Part::text(IMAGE_PLACEHOLDER);
+                first = first.or(Some(i));
             }
         }
     }
@@ -50,7 +65,7 @@ pub(super) fn truncate_history(state: &mut AgentState, policy: &TruncationPolicy
     // as the latest; with fewer turns than that, nothing changes.
     if policy.max_input_tokens == 0 || state.context_tokens.unwrap_or(0) <= policy.max_input_tokens
     {
-        return;
+        return first;
     }
     // Each turn before it begins where a user message follows the turn before, or nothing but
     // the system message.
@@ -64,12 +79,14 @@ pub(super) fn truncate_history(state: &mut AgentState, policy: &TruncationPolicy
         0 => history.len(),
         earlier => match begun.iter().rev().nth(earlier - 1) {
             Some(at) => *at,
-            None => return,
+            None => return first,
         },
     };
-    for message in &mut history[..preserve_from] {
-        if message.role == Role::Tool {
-            message.contents = vec![Part::text(TOOL_RESULT_PLACEHOLDER)];
+    let replaced = vec![Part::text(TOOL_RESULT_PLACEHOLDER)];
+    for (at, message) in history[..preserve_from].iter_mut().enumerate() {
+        if message.role == Role::Tool && message.contents != replaced {
+            message.contents = replaced.clone();
+            first = Some(first.map_or(at, |first: usize| first.min(at)));
             // The model no longer has what that call read of a file to change it by.
             let read_by = |seen: &ailoy_core::agent::SeenFile| {
                 seen.read_by.is_some() && seen.read_by == message.id
@@ -77,6 +94,7 @@ pub(super) fn truncate_history(state: &mut AgentState, policy: &TruncationPolicy
             state.files.retain(|_, seen| !read_by(seen));
         }
     }
+    first
 }
 
 #[cfg(test)]
@@ -159,6 +177,50 @@ mod tests {
         assert_eq!(truncated(&state.history), [true, false, false]);
         assert_eq!(images_in(&state.history), 2);
         assert_eq!(crate::message::turn_start(&state.history), 5);
+    }
+
+    /// Thinking keeps its signature before the first result replaced and in the turn just begun,
+    /// and loses it in between; what was replaced once changes nothing the next time.
+    #[test]
+    fn test_thinking_after_a_replaced_result_loses_its_signature() {
+        let signed = |message: Message| message.with_signatured_thinking("hm", "sig");
+        let turn = |n: usize| {
+            let id = format!("c{n}");
+            [user("u"), signed(call(&id)), result(&id), signed(asst("a"))]
+        };
+        let signatures = |state: &AgentState| -> Vec<bool> {
+            let answers = state.history.iter().filter(|m| m.role == Role::Assistant);
+            answers.map(|m| m.signature.is_some()).collect()
+        };
+        let policy = TruncationPolicy {
+            max_input_tokens: 10,
+            preserve_recent_turns: 2,
+            ..Default::default()
+        };
+        let mut history = vec![sys()];
+        history.extend([turn(1), turn(2)].concat());
+        history.push(user("u"));
+        let mut state = AgentState::new().with_history(history);
+
+        state.context_tokens = Some(10);
+        truncate_history(&mut state, &policy);
+        assert_eq!(signatures(&state), [true; 4]);
+
+        state.context_tokens = Some(11);
+        truncate_history(&mut state, &policy);
+        assert_eq!(truncated(&state.history), [true, false]);
+        assert_eq!(signatures(&state), [true, false, false, false]);
+        let thinking = |m: &Message| m.role != Role::Assistant || m.thinking.is_some();
+        assert!(state.history.iter().all(thinking));
+
+        // The next turn begins: only the second result is replaced now.
+        state.history.push(signed(asst("a")));
+        state.history.push(user("u"));
+        state.history[2].signature = Some("sig".to_owned());
+        state.history[4].signature = Some("sig".to_owned());
+        truncate_history(&mut state, &policy);
+        assert_eq!(truncated(&state.history), [true, true]);
+        assert_eq!(signatures(&state), [true, true, false, false, false]);
     }
 
     /// A file is remembered no longer once the result of the call that read it is replaced:

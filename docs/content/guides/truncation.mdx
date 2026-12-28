@@ -72,7 +72,8 @@ At the start of each turn, after your message is added to the history, the agent
 
 - A turn is a user message and everything after it, up to the next user message. The last `preserve_recent_turns` turns, including the one just started, are left as they are. `1` and `0` both keep only the current turn.
 - In older turns, the content of each tool result becomes `[context truncated]`. The result keeps the id of the call it answers, because some APIs, such as Anthropic's, reject a tool call without a result.
-- The system message, your messages and the model's messages (tool calls included) are never changed. No message is removed.
+- The system message, your messages and the text and tool calls of the model's messages are never changed. No message is removed.
+- The model's [`thinking`](/docs/sdk/types/) stays in the history, but in the older turns it loses its `signature` from the first replaced result on, and is not sent back to the model.
 
 The placeholders replace the results in the agent's history, so `agent.history()` shows them too, and they stay in it.
 
