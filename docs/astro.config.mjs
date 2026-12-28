@@ -81,6 +81,10 @@ export default defineConfig({
         { tag: 'link', attrs: { rel: 'stylesheet', href: FONTS } }
       ],
       customCss: ['./preview/styles/starlight.css'],
+      // Starlight renders ::: asides only in its default content folder and those named here. The
+      // links it would add to headings there are off: they wrap each heading in a div, and
+      // starlight.css numbers the steps of a .steps-flow only on an h2 directly inside it.
+      markdown: { processedDirs: ['./content/'], headingLinks: false },
       editLink: { baseUrl: 'https://github.com/brekkylab/ailoy/edit/main/docs/' },
       components: {
         Header: './preview/components/docs/Header.astro',
