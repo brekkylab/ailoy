@@ -10,7 +10,7 @@ use futures::{
     stream::{self, BoxStream},
 };
 
-use super::next_event;
+use super::{ThinkingReplay, has_earlier_thinking, next_event, send_either};
 use crate::{
     datatype::Value,
     message::{
@@ -84,16 +84,30 @@ impl ClaudeApiModel {
         Ok(Self::new(model, api_key))
     }
 
+    /// The [`body`](Self::body) for one call and, when it has thinking of earlier turns, the one
+    /// without it for [`send_either`].
+    fn bodies(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDesc],
+        options: &LangModelOptions,
+    ) -> (serde_json::Value, Option<serde_json::Value>) {
+        let body = |replay| self.body(messages, tools, options, replay);
+        let without = has_earlier_thinking(messages).then(|| body(ThinkingReplay::LatestTurn));
+        (body(ThinkingReplay::EveryTurn), without)
+    }
+
     /// The streamed request body for one call.
     fn body(
         &self,
         messages: &[Message],
         tools: &[ToolDesc],
         options: &LangModelOptions,
+        replay: ThinkingReplay,
     ) -> serde_json::Value {
         let mut body = to_value!({
             "model": self.model.as_str(),
-            "messages": marshal_messages(messages),
+            "messages": marshal_messages(messages, replay),
             "stream": true,
             "cache_control": {"type": "ephemeral"},
         });
@@ -187,11 +201,12 @@ impl InferLangModel for ClaudeApiModel {
             let e = anyhow::anyhow!("a tool message has no id to match its call");
             return Box::pin(stream::once(async move { Err(e) }));
         }
-        let body = self.body(messages, tools, options);
+        let (body, without) = self.bodies(messages, tools, options);
         let api_key = self.api_key.clone();
 
         Box::pin(async_stream::try_stream! {
-            let response = send(&api_key, &body).await?;
+            let send = |body| send(&api_key, body);
+            let response = send_either(send, body, without).await?;
 
             let mut seen_role = None;
             let mut saw_finish = false;
@@ -247,7 +262,7 @@ static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|
 
 /// POSTs `body`, retrying 429s and 5xx overloads with backoff, and returns the successful
 /// response unread.
-async fn send(api_key: &str, body: &serde_json::Value) -> anyhow::Result<reqwest::Response> {
+async fn send(api_key: &str, body: serde_json::Value) -> anyhow::Result<reqwest::Response> {
     const MAX_RETRIES: u32 = 3;
     const MAX_WAIT_SECS: u64 = 10;
     // Rate limits, and the transient errors and overloads (529) servers recover from.
@@ -259,7 +274,7 @@ async fn send(api_key: &str, body: &serde_json::Value) -> anyhow::Result<reqwest
             .header("x-api-key", api_key)
             .header("anthropic-version", API_VERSION)
             .header("accept", "text/event-stream")
-            .json(body);
+            .json(&body);
         #[cfg(target_arch = "wasm32")]
         let request = request.header("anthropic-dangerous-direct-browser-access", "true");
         let response = request.send().await?;
@@ -382,10 +397,9 @@ fn parse_usage(usage: &Value) -> Option<TokenUsage> {
     })
 }
 
-/// Messages in the API's form. System messages go in the top-level `system` instead.
-/// Thinking is replayed only on assistant turns after the last user message, as the API
-/// requires.
-fn marshal_messages(messages: &[Message]) -> Value {
+/// Messages in the API's form, with the thinking `replay` includes. System messages go in the
+/// top-level `system` instead.
+fn marshal_messages(messages: &[Message], replay: ThinkingReplay) -> Value {
     let last_user = messages
         .iter()
         .rposition(|m| m.role == Role::User)
@@ -395,7 +409,7 @@ fn marshal_messages(messages: &[Message]) -> Value {
             .iter()
             .enumerate()
             .filter(|(_, m)| m.role != Role::System)
-            .map(|(i, m)| marshal_message(m, i > last_user))
+            .map(|(i, m)| marshal_message(m, replay.includes(m, i > last_user)))
             .collect(),
     )
 }
@@ -428,10 +442,9 @@ fn marshal_message(msg: &Message, include_thinking: bool) -> Value {
     }
 
     let mut content = Vec::new();
-    // Thinking whose text was omitted comes back empty but signed, and goes back as is.
     // Redacted thinking (`redacted_thinking`) is not kept: `Message` has no place for it.
-    let thinking = msg.thinking.as_deref().unwrap_or_default();
-    if include_thinking && (!thinking.is_empty() || msg.signature.is_some()) {
+    if include_thinking {
+        let thinking = msg.thinking.as_deref().unwrap_or_default();
         let mut part = to_value!({"type": "thinking", "thinking": thinking});
         if let Some(sig) = &msg.signature {
             part.as_object_mut()
@@ -581,7 +594,8 @@ mod tests {
     fn every_request_carries_the_models_output_cap() {
         let model = ClaudeApiModel::new("claude-sonnet-5-5", "k");
         let messages = [Message::new(Role::User).with_contents([Part::text("hi")])];
-        let body = model.body(&messages, &[], &LangModelOptions::default());
+        let options = LangModelOptions::default();
+        let body = model.body(&messages, &[], &options, ThinkingReplay::EveryTurn);
         assert_eq!(body["max_tokens"], 128000);
     }
 
@@ -828,6 +842,40 @@ mod tests {
         }
     }
 
+    // ---- bodies ----
+
+    /// What the prompt cache needs: a new turn sends everything the one before sent as it was.
+    #[test]
+    fn a_new_turn_leaves_what_was_sent_before_it_as_it_was() {
+        let mut messages = vec![
+            Message::new(Role::User).with_contents([Part::text("q1")]),
+            Message::new(Role::Assistant)
+                .with_signatured_thinking("", "sig_1")
+                .with_tool_calls([Part::function("c1", "f", to_value!({}))]),
+            Message::new(Role::Tool)
+                .with_id("c1")
+                .with_contents([Part::text("r1")]),
+        ];
+        let model = ClaudeApiModel::new("claude-sonnet-5-6", "k");
+        let bodies = |messages: &[Message]| {
+            let (body, without) = model.bodies(messages, &[], &LangModelOptions::default());
+            (body["messages"].as_array().unwrap().clone(), without)
+        };
+        let (before, without) = bodies(&messages);
+        assert_eq!(without, None);
+
+        messages.extend([
+            Message::new(Role::Assistant)
+                .with_signatured_thinking("", "sig_2")
+                .with_contents([Part::text("a1")]),
+            Message::new(Role::User).with_contents([Part::text("q2")]),
+        ]);
+        let (after, without) = bodies(&messages);
+        assert_eq!(after[..before.len()], before);
+        let without = without.unwrap().to_string();
+        assert!(!without.contains("sig_"), "{without}");
+    }
+
     // ---- marshal_messages ----
 
     #[test]
@@ -837,7 +885,7 @@ mod tests {
             Message::new(Role::User).with_contents([Part::text("hi")]),
         ];
         assert_eq!(
-            json(marshal_messages(&messages)),
+            json(marshal_messages(&messages, ThinkingReplay::EveryTurn)),
             serde_json::json!([
                 {"role": "user", "content": [{"type": "text", "text": "hi"}]}
             ])
@@ -845,7 +893,7 @@ mod tests {
     }
 
     #[test]
-    fn marshal_messages_sends_thinking_only_after_the_last_user_message() {
+    fn marshal_messages_sends_the_thinking_of_the_turns_asked_for() {
         let messages = [
             Message::new(Role::User).with_contents([Part::text("q1")]),
             Message::new(Role::Assistant)
@@ -856,18 +904,23 @@ mod tests {
                 .with_signatured_thinking("new thought", "sig_new")
                 .with_contents([Part::text("a2")]),
         ];
-        assert_eq!(
-            json(marshal_messages(&messages)),
-            serde_json::json!([
-                {"role": "user", "content": [{"type": "text", "text": "q1"}]},
-                {"role": "assistant", "content": [{"type": "text", "text": "a1"}]},
-                {"role": "user", "content": [{"type": "text", "text": "q2"}]},
-                {"role": "assistant", "content": [
-                    {"type": "thinking", "thinking": "new thought", "signature": "sig_new"},
-                    {"type": "text", "text": "a2"}
-                ]}
-            ])
-        );
+        let mut sent = serde_json::json!([
+            {"role": "user", "content": [{"type": "text", "text": "q1"}]},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "old thought", "signature": "sig_old"},
+                {"type": "text", "text": "a1"}
+            ]},
+            {"role": "user", "content": [{"type": "text", "text": "q2"}]},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "new thought", "signature": "sig_new"},
+                {"type": "text", "text": "a2"}
+            ]}
+        ]);
+        let every = marshal_messages(&messages, ThinkingReplay::EveryTurn);
+        assert_eq!(json(every), sent);
+        sent[1]["content"].as_array_mut().unwrap().remove(0);
+        let latest = marshal_messages(&messages, ThinkingReplay::LatestTurn);
+        assert_eq!(json(latest), sent);
     }
 
     #[test]
@@ -887,7 +940,7 @@ mod tests {
             ]),
         ];
         assert_eq!(
-            json(marshal_messages(&messages)),
+            json(marshal_messages(&messages, ThinkingReplay::EveryTurn)),
             serde_json::json!([
                 {"role": "user", "content": [{"type": "text", "text": "Weather in Seoul?"}]},
                 {"role": "assistant", "content": [
@@ -927,7 +980,7 @@ mod tests {
                 .with_contents([Part::text("It is sunny.")]),
         ];
         assert_eq!(
-            json(marshal_messages(&messages)),
+            json(marshal_messages(&messages, ThinkingReplay::EveryTurn)),
             serde_json::json!([
                 {"role": "user", "content": [{"type": "text", "text": "Weather in Seoul?"}]},
                 {"role": "assistant", "content": [
@@ -957,7 +1010,7 @@ mod tests {
                 .with_contents([Part::text("hello")]),
         ];
         assert_eq!(
-            json(marshal_messages(&messages)),
+            json(marshal_messages(&messages, ThinkingReplay::EveryTurn)),
             serde_json::json!([
                 {"role": "user", "content": [{"type": "text", "text": "hi"}]},
                 {"role": "assistant", "content": [

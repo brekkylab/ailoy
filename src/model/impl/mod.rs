@@ -26,6 +26,61 @@ pub use openai_compatible::*;
 pub use openrouter_api::*;
 pub use qwen_api::*;
 
+use crate::{
+    message::{Message, Role},
+    model::RequestRefused,
+};
+
+/// Whose thinking a request hands back to Claude.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThinkingReplay {
+    /// That of every turn, of the turns before the latest only where signed.
+    ///
+    /// Claude keeps the thinking of earlier turns in its context, from Opus 4.5, Sonnet 4.6 and
+    /// Haiku 5.5 on (older models take it out themselves). A request without it has another
+    /// prefix than the one before, so each time a turn begins, everything since would be written
+    /// to the prompt cache anew.
+    EveryTurn,
+    /// That of the latest turn alone.
+    LatestTurn,
+}
+
+impl ThinkingReplay {
+    /// Whether `msg` goes out with its thinking, `in_latest_turn` or before it. Thinking whose
+    /// text was omitted comes back empty but signed, and goes back as is.
+    fn includes(self, msg: &Message, in_latest_turn: bool) -> bool {
+        let signed = msg.signature.is_some();
+        if in_latest_turn {
+            return signed || msg.thinking.as_ref().is_some_and(|t| !t.is_empty());
+        }
+        signed && self == Self::EveryTurn
+    }
+}
+
+/// Whether a turn before the latest has thinking that [`ThinkingReplay::EveryTurn`] includes.
+fn has_earlier_thinking(messages: &[Message]) -> bool {
+    let last_user = messages.iter().rposition(|m| m.role == Role::User);
+    let earlier = &messages[..last_user.unwrap_or(messages.len())];
+    earlier.iter().any(|m| m.signature.is_some())
+}
+
+/// `send`s `body` and, once it is refused, `without`: the same request without the thinking of
+/// earlier turns. Claude can refuse that thinking once the system prompt, the tools or a message
+/// before it has changed.
+async fn send_either<T, F: Future<Output = anyhow::Result<T>>>(
+    send: impl Fn(serde_json::Value) -> F,
+    body: serde_json::Value,
+    without: Option<serde_json::Value>,
+) -> anyhow::Result<T> {
+    match (send(body).await, without) {
+        (Err(e), Some(without)) if e.is::<RequestRefused>() => {
+            log::warn!("{e:#}. Trying once more without the thinking of earlier turns");
+            send(without).await
+        }
+        (sent, _) => sent,
+    }
+}
+
 /// The program a CLI backend starts, for a command that runs in a directory of its own. A path
 /// names the program from the host's working directory, so it is made absolute; a bare name is
 /// left to the PATH.
@@ -60,7 +115,71 @@ fn next_event(buf: &mut Vec<u8>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{cli_program, next_event};
+    use super::{ThinkingReplay, cli_program, has_earlier_thinking, next_event, send_either};
+    use crate::{
+        message::{Message, Part, Role},
+        model::api_error,
+    };
+
+    #[test]
+    fn thinking_of_an_earlier_turn_is_included_only_where_signed() {
+        let signed = Message::new(Role::Assistant).with_signatured_thinking("", "sig");
+        let unsigned = Message {
+            thinking: Some("hm".into()),
+            ..Message::new(Role::Assistant)
+        };
+        let none = Message::new(Role::Assistant).with_contents([Part::text("a")]);
+        for (replay, in_latest_turn, included) in [
+            (ThinkingReplay::EveryTurn, true, [true, true, false]),
+            (ThinkingReplay::EveryTurn, false, [true, false, false]),
+            (ThinkingReplay::LatestTurn, true, [true, true, false]),
+            (ThinkingReplay::LatestTurn, false, [false, false, false]),
+        ] {
+            assert_eq!(
+                [&signed, &unsigned, &none].map(|m| replay.includes(m, in_latest_turn)),
+                included,
+                "{replay:?}, in_latest_turn: {in_latest_turn}"
+            );
+        }
+    }
+
+    #[test]
+    fn earlier_thinking_is_the_signed_thinking_before_the_last_user_message() {
+        let user = || Message::new(Role::User).with_contents([Part::text("q")]);
+        let signed = || Message::new(Role::Assistant).with_signatured_thinking("", "sig");
+        assert!(!has_earlier_thinking(&[user(), signed()]));
+        assert!(has_earlier_thinking(&[user(), signed(), user()]));
+        let unsigned = Message::new(Role::Assistant).with_contents([Part::text("a")]);
+        assert!(!has_earlier_thinking(&[user(), unsigned, user()]));
+    }
+
+    #[tokio::test]
+    async fn a_refused_body_is_followed_by_the_one_without_earlier_thinking_once() {
+        // The status each body is answered with, and the bodies sent.
+        for (statuses, without, sent) in [
+            ([200, 200], Some("latest"), vec!["all"]),
+            ([400, 200], Some("latest"), vec!["all", "latest"]),
+            ([400, 400], Some("latest"), vec!["all", "latest"]),
+            ([400, 200], None, vec!["all"]),
+            // A server that is busy or a key it does not know says nothing about the thinking.
+            ([529, 200], Some("latest"), vec!["all"]),
+            ([401, 200], Some("latest"), vec!["all"]),
+        ] {
+            let bodies = std::cell::RefCell::new(Vec::new());
+            let send = |body: serde_json::Value| {
+                let status = statuses[usize::from(body == "latest")];
+                bodies.borrow_mut().push(body);
+                std::future::ready(match status {
+                    200 => Ok(()),
+                    _ => Err(api_error(status, "no".into())),
+                })
+            };
+            let answer = send_either(send, "all".into(), without.map(Into::into)).await;
+            assert_eq!(*bodies.borrow(), sent, "{statuses:?}");
+            let last = statuses[sent.len() - 1];
+            assert_eq!(answer.is_ok(), last == 200, "{statuses:?}");
+        }
+    }
 
     #[test]
     fn a_cli_program_path_is_resolved_from_the_host_s_directory() {
