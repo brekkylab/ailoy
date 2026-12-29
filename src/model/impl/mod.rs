@@ -34,7 +34,7 @@ use crate::{
 /// Whose thinking a request hands back to Claude.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ThinkingReplay {
-    /// That of every turn, of the turns before the latest only where signed.
+    /// That of every turn.
     ///
     /// Claude keeps the thinking of earlier turns in its context, from Opus 4.5, Sonnet 4.6 and
     /// Haiku 5.5 on (older models take it out themselves). A request without it has another
@@ -46,14 +46,11 @@ enum ThinkingReplay {
 }
 
 impl ThinkingReplay {
-    /// Whether `msg` goes out with its thinking, `in_latest_turn` or before it. Thinking whose
-    /// text was omitted comes back empty but signed, and goes back as is.
+    /// Whether `msg` goes out with its thinking, `in_latest_turn` or before it. Claude refuses
+    /// thinking without a signature. Thinking whose text was omitted comes back empty but
+    /// signed, and goes back as is.
     fn includes(self, msg: &Message, in_latest_turn: bool) -> bool {
-        let signed = msg.signature.is_some();
-        if in_latest_turn {
-            return signed || msg.thinking.as_ref().is_some_and(|t| !t.is_empty());
-        }
-        signed && self == Self::EveryTurn
+        msg.signature.is_some() && (in_latest_turn || self == Self::EveryTurn)
     }
 }
 
@@ -115,14 +112,34 @@ fn next_event(buf: &mut Vec<u8>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ThinkingReplay, cli_program, has_earlier_thinking, next_event, send_either};
+    use super::{
+        BedrockApiModel, ClaudeApiModel, GeminiApiModel, OpenRouterApiModel, ThinkingReplay,
+        cli_program, has_earlier_thinking, next_event, send_either,
+    };
     use crate::{
         message::{Message, Part, Role},
-        model::api_error,
+        model::{InferLangModel, api_error},
     };
 
     #[test]
-    fn thinking_of_an_earlier_turn_is_included_only_where_signed() {
+    fn claude_binds_its_thinking_to_the_history_through_every_backend() {
+        let bedrock = |id: &str| BedrockApiModel::new(id, "key", "us-east-1");
+        let openrouter = |id: &str| OpenRouterApiModel::new(id, "key");
+        let models: [(&dyn InferLangModel, bool); 6] = [
+            (&ClaudeApiModel::new("claude-opus-5-6", "key"), true),
+            (&bedrock("global.anthropic.claude-opus-5-6"), true),
+            (&openrouter("anthropic/claude-opus-5.6"), true),
+            (&bedrock("openai.gpt-oss-120b-1:0"), false),
+            (&openrouter("google/gemini-3.8-flash"), false),
+            (&GeminiApiModel::new("gemini-3.8-flash", "key"), false),
+        ];
+        for (i, (model, binds)) in models.into_iter().enumerate() {
+            assert_eq!(model.binds_thinking_to_history(), binds, "model {i}");
+        }
+    }
+
+    #[test]
+    fn thinking_is_included_only_where_signed() {
         let signed = Message::new(Role::Assistant).with_signatured_thinking("", "sig");
         let unsigned = Message {
             thinking: Some("hm".into()),
@@ -130,9 +147,9 @@ mod tests {
         };
         let none = Message::new(Role::Assistant).with_contents([Part::text("a")]);
         for (replay, in_latest_turn, included) in [
-            (ThinkingReplay::EveryTurn, true, [true, true, false]),
+            (ThinkingReplay::EveryTurn, true, [true, false, false]),
             (ThinkingReplay::EveryTurn, false, [true, false, false]),
-            (ThinkingReplay::LatestTurn, true, [true, true, false]),
+            (ThinkingReplay::LatestTurn, true, [true, false, false]),
             (ThinkingReplay::LatestTurn, false, [false, false, false]),
         ] {
             assert_eq!(

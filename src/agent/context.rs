@@ -11,10 +11,11 @@ pub struct ContextManager {
     /// Number of recent user turns to preserve after truncation (system message is always
     /// preserved separately). The turn just begun is one of them, so `0` keeps it too.
     pub preserve_recent_turns: usize,
-    /// Images in tool results the history may hold at the start of a turn; over it, the
+    /// Images in tool results the history may hold as the model is called; over it, the
     /// oldest become a placeholder. `0` turns the cap off.
     pub max_images: usize,
-    /// Images in tool results left once the cap is passed.
+    /// Images in tool results left once the cap is passed. Those the model has yet to see
+    /// always stay.
     pub preserve_recent_images: usize,
 }
 
@@ -30,7 +31,7 @@ impl Default for ContextManager {
 }
 
 /// What stands in for an image [`cap_images`](ContextManager::cap_images) replaced.
-pub(super) const IMAGE_PLACEHOLDER: &str = "[image from an earlier turn removed]";
+pub(super) const IMAGE_PLACEHOLDER: &str = "[earlier image removed]";
 
 impl ContextManager {
     /// Truncate the conversation history to reduce context size.
@@ -96,15 +97,15 @@ impl ContextManager {
     /// Over [`max_images`](Self::max_images) images in the tool results of `history`, replace
     /// the oldest by [`IMAGE_PLACEHOLDER`] until
     /// [`preserve_recent_images`](Self::preserve_recent_images) remain: many at once, so the prompt
-    /// cache breaks once in several turns rather than every turn. Images a person attached are
-    /// left alone.
+    /// cache breaks once in many images rather than at each. Images a person attached are left
+    /// alone, and so are those that came after the model's last message, which it has yet to see.
     ///
-    /// Only for the start of a turn: the thinking after the first image replaced is
-    /// [`unsign`]ed, and a turn in progress has to hand its own back.
-    pub(super) fn cap_images(&self, history: &mut [Message]) {
+    /// Returns the index of the first message changed.
+    pub(super) fn cap_images(&self, history: &mut [Message]) -> Option<usize> {
         if self.max_images == 0 {
-            return;
+            return None;
         }
+        let seen = history.iter().rposition(|m| m.role == Role::Assistant)?;
         let images: Vec<(usize, usize)> = history
             .iter()
             .enumerate()
@@ -117,22 +118,21 @@ impl ContextManager {
             })
             .collect();
         if images.len() <= self.max_images {
-            return;
+            return None;
         }
-        let replaced = images.len().saturating_sub(self.preserve_recent_images);
-        if replaced > 0 {
-            unsign(&mut history[images[0].0..]);
-        }
-        for (i, j) in images.into_iter().take(replaced) {
+        let over = images.len().saturating_sub(self.preserve_recent_images);
+        let mut first_replaced = None;
+        for (i, j) in images.into_iter().take(over).filter(|(i, _)| *i < seen) {
             history[i].contents[j] = Part::text(IMAGE_PLACEHOLDER);
+            first_replaced.get_or_insert(i);
         }
+        first_replaced
     }
 }
 
 /// Take the signatures off `messages`, which follow one that was changed: Claude can refuse
-/// signed thinking once anything before it has changed, and it is sent back for earlier turns
-/// only where signed.
-fn unsign(messages: &mut [Message]) {
+/// signed thinking once anything before it has changed, and is sent only what is signed.
+pub(super) fn unsign(messages: &mut [Message]) {
     for message in messages {
         message.signature = None;
     }
@@ -440,14 +440,26 @@ mod tests {
     }
 
     #[test]
-    fn test_thinking_after_the_first_image_replaced_loses_its_signature() {
+    fn test_the_cap_tells_the_first_message_it_changed() {
         let mut history = vec![sys(), user("u1"), thought(asst("a1")), shot("c1")];
         history.extend([thought(asst("a2")), shot("c2"), thought(asst("a3"))]);
-        with_images(2, 1).cap_images(&mut history);
+        assert_eq!(with_images(2, 1).cap_images(&mut history), None);
+        assert_eq!(with_images(1, 1).cap_images(&mut history), Some(3));
+        // What becomes of the thinking after it is for the agent to say.
         assert_eq!(signed(&history), [true, true, true]);
+    }
 
-        with_images(1, 1).cap_images(&mut history);
-        assert_eq!(signed(&history), [true, false, false]);
+    #[test]
+    fn test_images_the_model_has_yet_to_see_are_not_replaced() {
+        let mut history = vec![sys(), user("u1"), asst("a1"), shot("c1"), shot("c2")];
+        assert_eq!(with_images(1, 0).cap_images(&mut history), None);
+        assert_eq!(images_in(&history), 2);
+
+        history.push(asst("a2"));
+        history.push(shot("c3"));
+        assert_eq!(with_images(1, 0).cap_images(&mut history), Some(3));
+        assert_eq!(images_in(&history), 1);
+        assert!(history[6].contents[1].is_image());
     }
 
     #[test]
@@ -509,6 +521,7 @@ mod tests {
         let mut history = vec![sys(), user("u1")];
         history.extend((1..=12).map(|n| shot(&format!("c{n}"))));
 
+        history.push(asst("a1"));
         with_images(0, 0).cap_images(&mut history);
         assert_eq!(images_in(&history), 12);
 

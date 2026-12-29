@@ -18,7 +18,7 @@ Call `context_manager(...)` (`contextManager` in Node.js) on the builder. Any se
 | --- | --- | --- |
 | `max_input_tokens` (`maxInputTokens`) | `0` | The input size, in tokens, above which old tool results are replaced. `0` turns this off. |
 | `preserve_recent_turns` (`preserveRecentTurns`) | `3` | How many of the most recent turns are never changed. |
-| `max_images` (`maxImages`) | `30` | How many tool-result images the history can hold at the start of a turn. `0` turns the cap off. |
+| `max_images` (`maxImages`) | `30` | How many tool-result images the history can hold when the model is called. `0` turns the cap off. |
 | `preserve_recent_images` (`preserveRecentImages`) | `10` | How many tool-result images are kept once the cap is reached. |
 
 <Tabs syncKey="lang">
@@ -83,12 +83,12 @@ Some limits to be aware of:
 
 ## How the image cap works
 
-At the start of each turn, if tool results hold more than `max_images` images, the oldest are replaced with `[image from an earlier turn removed]` until `preserve_recent_images` remain.
+Before each call to the model, if tool results hold more than `max_images` images, the oldest are replaced with `[earlier image removed]` until `preserve_recent_images` remain. This happens in the middle of a turn too, so one long turn with many screenshots doesn't send them all.
 
 - Only images in tool results count: screenshots, images read with `imgread`, images an MCP tool returns. Images you attach to your own messages are never replaced.
-- As with the token limit, `thinking` loses its `signature` from the first replaced image on.
-- Nothing is replaced during a turn, so a turn with many screenshots sends them all until the next turn starts.
-- The cap counts images across all turns, including the most recent ones.
+- The cap counts images across all turns, including the current one.
+- Images the model hasn't seen yet are never replaced, even when one reply's calls return more than `preserve_recent_images`.
+- With Claude, `thinking` loses its `signature` from the first replaced image on, as with the token limit, so Claude is no longer sent that part of its reasoning. Other models keep theirs.
 
 ## Large images are resized
 

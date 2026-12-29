@@ -275,6 +275,10 @@ impl InferLangModel for BedrockApiModel {
             }
         })
     }
+
+    fn binds_thinking_to_history(&self) -> bool {
+        self.is_vendor("anthropic")
+    }
 }
 
 fn effort_name(effort: ThinkingEffort) -> &'static str {
