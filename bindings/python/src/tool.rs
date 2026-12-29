@@ -5,8 +5,8 @@
 //! keyword arguments; non-object arguments as the one positional argument. A parameter named
 //! `context` is passed the run's context. The callable returns the result or an awaitable of it,
 //! and the result must be what a message can hold: `None`, a bool, a number, a string, or a list or
-//! dict of those. A Python tool is not handed the sandbox; one that runs
-//! commands holds its own `virtx.Sandbox`.
+//! dict of those. A Python tool is not handed the sandbox; one that runs commands holds its own
+//! `virtx.Sandbox`.
 //!
 //! A hook is called with the tool call and the run's context, and a post-hook also with the
 //! result; see the hook types below for what each returns. Each is bridged the same way a tool

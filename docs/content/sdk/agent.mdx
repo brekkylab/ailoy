@@ -63,7 +63,7 @@ while let Some(output) = stream.next().await {
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `query` | string or [`Message`](/docs/sdk/types/#message) | A string becomes a user message with one text part. Rust accepts `&str`, `String`, or `Message`. |
-| `context` | any (Python, Node.js) | Handed to every [hook](/docs/guides/tools/#hooks) this turn, and to the [tool functions](/docs/guides/tools/#the-run-context) that take it. Optional; with none, a hook gets `None`/`null`. Rust supplies it with [`run_with_ctx`](#run_with_ctx). |
+| `context` | any (Python), any value JSON can hold (Node.js) | Handed to every [hook](/docs/guides/tools/#hooks) this turn, and to the [tool functions](/docs/guides/tools/#the-run-context) that take it. In Node.js, each gets a JSON copy, and `run` throws when JSON cannot hold the context. Optional; with none, a hook gets `None`/`null`. Rust supplies it with [`run_with_ctx`](#run_with_ctx). |
 
 **Returns** an async iterator of [`MessageOutput`](/docs/sdk/types/#messageoutput).
 
