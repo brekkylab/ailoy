@@ -24,11 +24,12 @@ fn descs_to_py(py: Python<'_>, descs: &[ToolDesc]) -> PyResult<Py<PyAny>> {
     Ok(to_py(py, &descs)?.unbind())
 }
 
-fn ensure_callable(py: Python<'_>, func: &Py<PyAny>) -> PyResult<()> {
+/// `ValueError` saying that `what` has to be callable, unless `func` is.
+pub fn ensure_callable(py: Python<'_>, func: &Py<PyAny>, what: &str) -> PyResult<()> {
     if func.bind(py).is_callable() {
         Ok(())
     } else {
-        Err(PyValueError::new_err("a tool's func has to be callable"))
+        Err(PyValueError::new_err(format!("{what} has to be callable")))
     }
 }
 
@@ -36,8 +37,8 @@ fn ensure_callable(py: Python<'_>, func: &Py<PyAny>) -> PyResult<()> {
 /// [`crate::tool`] for how `func` is called.
 #[pyfunction]
 fn set_tool_provider(py: Python<'_>, name: String, func: Py<PyAny>) -> PyResult<()> {
-    ensure_callable(py, &func)?;
-    set_tool_provider_rs(name, tool_func(func));
+    ensure_callable(py, &func, "a tool's func")?;
+    set_tool_provider_rs(name, tool_func(py, func, false));
     Ok(())
 }
 
@@ -50,13 +51,15 @@ fn remove_tool_provider(name: String) -> bool {
 /// Build the tool `desc` describes by calling `func`, and hand `desc` back.
 ///
 /// `desc` is `{"name": ..., "description": ..., "parameters": <JSON schema>}`; the name is
-/// what the model calls and what the provider is set under.
+/// what the model calls and what the provider is set under. A `context` among the parameters is
+/// the model's to give, so `func` is then not passed the run's.
 #[pyfunction]
 fn register_tool<'py>(desc: Bound<'py, PyAny>, func: Py<PyAny>) -> PyResult<Bound<'py, PyAny>> {
     let py = desc.py();
-    ensure_callable(py, &func)?;
+    ensure_callable(py, &func, "a tool's func")?;
     let parsed: ToolDesc = from_py(&desc, "a tool description")?;
-    set_tool_provider_rs(parsed.name.clone(), tool_func(func));
+    let models = parsed.parameters.pointer("/properties/context").is_some();
+    set_tool_provider_rs(parsed.name.clone(), tool_func(py, func, models));
     to_py(py, &parsed)
 }
 
