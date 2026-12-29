@@ -611,3 +611,43 @@ test('an argument of the wrong JavaScript type is INVALID_ARG', () => {
   assert.throws(() => LangModel.create(42), invalid)
   assert.throws(() => Agent.fromSpec({ model: 'm' }, 42), invalid)
 })
+
+test('a tool shows the model the parts of the message it returns', async (t) => {
+  let result
+  const model = {
+    infer(messages) {
+      const last = messages.at(-1)
+      if (last.role === 'tool') {
+        result = last
+        return { message: { role: 'assistant', contents: [] }, finish_reason: { type: 'stop' } }
+      }
+      const call = { type: 'function', id: 'c1', function: { name: 'shot', arguments: {} } }
+      return {
+        message: { role: 'assistant', contents: [], tool_calls: [call] },
+        finish_reason: { type: 'tool_call' },
+      }
+    },
+  }
+  setLangModelProvider('shooting', () => model)
+  t.after(() => removeLangModelProvider('shooting'))
+  const run = async (returned) => {
+    const desc = registerTool({ name: 'shot', parameters: { type: 'object' } }, returned)
+    const agent = await new AgentBuilder('shooting/m').tool(desc).build()
+    for await (const _ of agent.run('go')) {
+    }
+    assert.equal(result.id, 'c1')
+    return result.contents
+  }
+  const text = { type: 'text', text: 'the page' }
+  const image = {
+    type: 'image',
+    image: { type: 'embedded', mime_type: 'image/png', data: Buffer.from('png') },
+  }
+  const message = { role: 'tool', id: 'mine', contents: [text, image] }
+  assert.deepEqual(await run(() => message), [text, image])
+  assert.deepEqual(await run(async () => message), [text, image])
+  assert.deepEqual(await run(() => ({ role: 'tool' })), [{ type: 'value', value: { role: 'tool' } }])
+  assert.deepEqual(await run(() => text), [{ type: 'value', value: text }])
+  const [error] = await run(() => ({ role: 'tool', contents: ['the page'] }))
+  assert.match(error.text, /^error: not a tool message/)
+})

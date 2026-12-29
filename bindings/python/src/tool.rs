@@ -2,15 +2,21 @@
 //!
 //! The model's arguments, a dict whose keys the tool's parameters schema names, are passed as
 //! keyword arguments; non-object arguments as the one positional argument. The callable returns
-//! the result or an awaitable of it, and the result must be what a message can hold: `None`, a
-//! bool, a number, a string, or a list or dict of those.
+//! the result or an awaitable of it, and the result must be a tool message, whose parts the model
+//! gets as they are, or what a message can hold: `None`, a bool, a number, a string, or a list or
+//! dict of those.
 //!
 //! A Python tool is not handed the sandbox; one that runs commands holds its own
 //! `virtx.Sandbox`.
 
 use std::sync::Arc;
 
-use ailoy::{datatype::Value, tool::ToolFunc, tool_func};
+use ailoy::{
+    datatype::Value,
+    message::{Message, Part, Role},
+    tool::ToolFunc,
+    tool_func,
+};
 use pyo3::{prelude::*, types::PyDict};
 use pyo3_async_runtimes::{TaskLocals, into_future_with_locals, tokio::get_current_locals};
 
@@ -18,12 +24,16 @@ use crate::convert::{from_py, to_py};
 
 pub fn tool_func(func: Py<PyAny>) -> ToolFunc {
     let func = Arc::new(func);
-    tool_func!(async |args: Value| -> Result<Value, String> with [func = func.clone()] {
-        call(func, args).await.map_err(|error| error.to_string())
+    tool_func!(async |args: Value, id: String| -> Message with [func = func.clone()] {
+        let contents = call(func, args)
+            .await
+            .unwrap_or_else(|error| vec![Part::text(format!("error: {error}"))]);
+        Message::new(Role::Tool).with_contents(contents).with_id(id)
     })
 }
 
-async fn call(func: Arc<Py<PyAny>>, args: Value) -> PyResult<Value> {
+/// The parts `func` returns: a tool message's own, or anything else as one value.
+async fn call(func: Arc<Py<PyAny>>, args: Value) -> PyResult<Vec<Part>> {
     let returned = call_py(move |py| {
         let args = to_py(py, &args)?;
         match args.cast::<PyDict>() {
@@ -32,7 +42,25 @@ async fn call(func: Arc<Py<PyAny>>, args: Value) -> PyResult<Value> {
         }
     })
     .await?;
-    Python::attach(|py| from_py(returned.bind(py), "a tool result a message can hold"))
+    Python::attach(|py| {
+        let returned = returned.bind(py);
+        if is_tool_message(returned)? {
+            return Ok(from_py::<Message>(returned, "a tool message")?.contents);
+        }
+        let value: Value = from_py(returned, "a tool result a message can hold")?;
+        Ok(vec![Part::value(value)])
+    })
+}
+
+/// Whether `returned` is a dict with the role `"tool"` and `contents`.
+fn is_tool_message(returned: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let Ok(dict) = returned.cast::<PyDict>() else {
+        return Ok(false);
+    };
+    match dict.get_item("role")? {
+        Some(role) => Ok(role.eq("tool")? && dict.contains("contents")?),
+        None => Ok(false),
+    }
 }
 
 /// Call into Python with `f` and await what it returns if that is awaitable.

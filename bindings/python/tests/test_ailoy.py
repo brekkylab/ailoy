@@ -69,6 +69,21 @@ class FakeModel(BaseHTTPRequestHandler):
 MODEL = "fake/model"
 
 
+class CallsOnce:
+    """A model that calls the tool ``name``, and keeps the result it is then handed."""
+
+    def __init__(self, name):
+        self.name, self.result = name, None
+
+    def infer(self, messages, tools, options):
+        if messages[-1]["role"] == "tool":
+            self.result = messages[-1]
+            return {"message": {"role": "assistant", "contents": []}, "finish_reason": {"type": "stop"}}
+        call = {"type": "function", "id": "c1", "function": {"name": self.name, "arguments": {}}}
+        message = {"role": "assistant", "contents": [], "tool_calls": [call]}
+        return {"message": message, "finish_reason": {"type": "tool_call"}}
+
+
 @pytest.fixture(scope="module", autouse=True)
 def fake_model():
     server = ThreadingHTTPServer(("127.0.0.1", 0), FakeModel)
@@ -505,3 +520,28 @@ async def test_the_agent_runs_in_the_callers_sandbox():
         await sandbox.remove()
         outputs = await run(later, 'shell {"cmd": "true"}')
         assert "404" in json.dumps(outputs[1]["message"]["contents"])
+
+
+async def test_a_tool_shows_the_model_the_parts_of_the_message_it_returns():
+    text = {"type": "text", "text": "the page"}
+    image = {"type": "image", "image": {"type": "embedded", "mime_type": "image/png", "data": b"png"}}
+    model = CallsOnce("shot")
+    ailoy.set_lang_model_provider("shooting", lambda org, name: model)
+    try:
+        for returned, got in [
+            ({"role": "tool", "id": "mine", "contents": [text, image]}, [text, image]),
+            ({"role": "tool"}, [{"type": "value", "value": {"role": "tool"}}]),
+            (text, [{"type": "value", "value": text}]),
+        ]:
+            agent = await AgentBuilder("shooting/m").tool(tool("shot", lambda r=returned: r)).build()
+            async for _ in agent.run("go"):
+                pass
+            assert (model.result["id"], model.result["contents"]) == ("c1", got)
+
+        malformed = {"role": "tool", "contents": ["the page"]}
+        agent = await AgentBuilder("shooting/m").tool(tool("shot", lambda: malformed)).build()
+        async for _ in agent.run("go"):
+            pass
+        assert "not a tool message" in model.result["contents"][0]["text"]
+    finally:
+        ailoy.remove_lang_model_provider("shooting")
