@@ -38,7 +38,7 @@ impl ToolCall {
     /// saying so, with nothing of that result or of why the hook failed, which may quote it.
     pub fn post_hook_failed(&self) -> Message {
         let reason = format!(
-            "tool '{}' ran, but a hook failed on its result, which is withheld",
+            "a hook failed on the result of '{}', which is withheld",
             self.name
         );
         tool_error(self.id.clone(), reason)

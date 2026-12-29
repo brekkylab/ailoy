@@ -25,10 +25,9 @@ pub struct AgentState {
     /// The browser this agent drives; `None` means no browser tools.
     pub(crate) browser: Option<Arc<BrowserSession>>,
 
-    /// Asked, in order, whether each tool call runs; the first to deny stops it.
+    /// The pre-hooks and post-hooks of the agent made with this state, which takes them out of it.
     pub(crate) tool_pre_hooks: Vec<Arc<dyn ToolPreHook>>,
 
-    /// Each tool result passes through these, in order, before it reaches the history.
     pub(crate) tool_post_hooks: Vec<Arc<dyn ToolPostHook>>,
 }
 
@@ -49,12 +48,16 @@ impl AgentState {
     }
 
     /// Ask `hook` whether each tool call runs, after the hooks already added.
+    ///
+    /// The agent made with this state keeps its hooks for good: replacing
+    /// [`Agent::state`](super::Agent::state) leaves them in place and adds none.
     pub fn with_tool_pre_hook(mut self, hook: Arc<dyn ToolPreHook>) -> Self {
         self.tool_pre_hooks.push(hook);
         self
     }
 
-    /// Pass each tool result through `hook`, after the hooks already added.
+    /// Pass each tool result through `hook`, after the hooks already added. The agent keeps it as
+    /// it does a [pre-hook](Self::with_tool_pre_hook).
     pub fn with_tool_post_hook(mut self, hook: Arc<dyn ToolPostHook>) -> Self {
         self.tool_post_hooks.push(hook);
         self
