@@ -44,22 +44,22 @@ async fn call(func: Arc<Py<PyAny>>, args: Value) -> PyResult<Vec<Part>> {
     .await?;
     Python::attach(|py| {
         let returned = returned.bind(py);
-        if is_tool_message(returned)? {
-            return Ok(from_py::<Message>(returned, "a tool message")?.contents);
+        if let Some(contents) = message_contents(returned)? {
+            return from_py(&contents, "a tool message");
         }
         let value: Value = from_py(returned, "a tool result a message can hold")?;
         Ok(vec![Part::value(value)])
     })
 }
 
-/// Whether `returned` is a dict with the role `"tool"` and `contents`.
-fn is_tool_message(returned: &Bound<'_, PyAny>) -> PyResult<bool> {
+/// The `contents` of a dict with the role `"tool"`; `None` for anything else.
+fn message_contents<'py>(returned: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
     let Ok(dict) = returned.cast::<PyDict>() else {
-        return Ok(false);
+        return Ok(None);
     };
     match dict.get_item("role")? {
-        Some(role) => Ok(role.eq("tool")? && dict.contains("contents")?),
-        None => Ok(false),
+        Some(role) if role.eq("tool")? => dict.get_item("contents"),
+        _ => Ok(None),
     }
 }
 

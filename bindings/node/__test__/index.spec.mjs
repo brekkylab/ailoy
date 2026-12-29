@@ -641,13 +641,20 @@ test('a tool shows the model the parts of the message it returns', async (t) => 
   const text = { type: 'text', text: 'the page' }
   const image = {
     type: 'image',
-    image: { type: 'embedded', mime_type: 'image/png', data: Buffer.from('png') },
+    image: { type: 'embedded', mime_type: 'image/png', data: Buffer.from([0x89, 0x50, 0x4e, 0x47]) },
   }
   const message = { role: 'tool', id: 'mine', contents: [text, image] }
   assert.deepEqual(await run(() => message), [text, image])
   assert.deepEqual(await run(async () => message), [text, image])
   assert.deepEqual(await run(() => ({ role: 'tool' })), [{ type: 'value', value: { role: 'tool' } }])
   assert.deepEqual(await run(() => text), [{ type: 'value', value: text }])
-  const [error] = await run(() => ({ role: 'tool', contents: ['the page'] }))
-  assert.match(error.text, /^error: not a tool message/)
+  const list = ['tool', [text]]
+  assert.deepEqual(await run(() => list), [{ type: 'value', value: list }])
+  assert.deepEqual(await run(() => ({ ...message, id: 5 })), [text, image])
+  const { mime_type, ...untyped } = image.image
+  const malformed = { role: 'tool', contents: [text, { type: 'image', image: untyped }] }
+  for (const returned of [() => malformed, async () => malformed]) {
+    const [error] = await run(returned)
+    assert.match(error.text, /^error: not a tool message: missing field `mime_type`/)
+  }
 })

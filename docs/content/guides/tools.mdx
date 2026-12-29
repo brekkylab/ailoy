@@ -290,7 +290,7 @@ tool_func!(|_args: Value, id: String| -> Message {
     Message::new(Role::Tool)
         .with_contents([
             Part::text("The page after signing in."),
-            Part::image_embedded("image/png", png_bytes).unwrap(),
+            Part::image_embedded("image/png", png_bytes.clone()).unwrap(),
         ])
         .with_id(id)
 })

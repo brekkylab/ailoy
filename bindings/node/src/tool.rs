@@ -17,13 +17,11 @@ use ailoy::{
     tool_func,
 };
 use napi::{
-    Status,
-    bindgen_prelude::{FromNapiValue, Promise},
+    JsValue, Status, ValueType,
+    bindgen_prelude::{FromNapiValue, JsObjectValue, Object, Promise, Unknown},
     sys,
     threadsafe_function::ThreadsafeFunction,
 };
-
-use serde::de::DeserializeOwned;
 
 use crate::convert::Json;
 
@@ -33,68 +31,72 @@ use crate::convert::Json;
 pub type Callback =
     ThreadsafeFunction<Json<Value>, Returned<ToolResult>, Json<Value>, Status, false, true>;
 
-/// What a tool returned: a tool message, or anything else a message can hold as one value.
-#[derive(serde::Deserialize)]
-#[serde(untagged)]
-pub enum ToolResult {
-    Message(ToolMessage),
-    Value(Value),
-}
+/// The parts a tool returned: a tool message's own, or anything else as one value.
+pub struct ToolResult(Vec<Part>);
 
-/// An object with the role `'tool'` and `contents`. Its id is the call's, whatever it says.
-#[derive(serde::Deserialize)]
-pub struct ToolMessage {
-    #[serde(rename = "role")]
-    _role: ToolRole,
-    contents: Vec<Part>,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum ToolRole {
-    Tool,
-}
-
-impl ToolResult {
-    fn contents(self) -> Result<Vec<Part>, String> {
-        match self {
-            ToolResult::Message(message) => Ok(message.contents),
-            ToolResult::Value(value) => {
-                let is_message = value.pointer("/role").and_then(Value::as_str) == Some("tool")
-                    && value.pointer("/contents").is_some();
-                if is_message {
-                    return Err("not a tool message: its contents are not parts".into());
-                }
-                Ok(vec![Part::value(value)])
-            }
+impl FromNapiValue for ToolResult {
+    unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> napi::Result<Self> {
+        let returned = unsafe { Unknown::from_napi_value(env, napi_val)? };
+        if let Some(contents) = message_contents(&returned)? {
+            let Json(parts) = unsafe { Json::from_napi_value(env, contents.raw()) }
+                .map_err(|e| invalid("a tool message", e))?;
+            return Ok(Self(parts));
         }
+        let Json(value) = unsafe { Json::<Value>::from_napi_value(env, napi_val) }
+            .map_err(|e| invalid("a tool result a message can hold", e))?;
+        Ok(Self(vec![Part::value(value)]))
+    }
+}
+
+fn invalid(what: &str, error: napi::Error) -> napi::Error {
+    napi::Error::new(Status::InvalidArg, format!("not {what}: {}", error.reason))
+}
+
+/// The `contents` of an object with the role `'tool'`; `None` for anything else.
+fn message_contents<'env>(returned: &Unknown<'env>) -> napi::Result<Option<Unknown<'env>>> {
+    if returned.get_type()? != ValueType::Object {
+        return Ok(None);
+    }
+    let object: Object<'env> = unsafe { returned.cast()? };
+    if object.is_array()? || !object.has_named_property("contents")? {
+        return Ok(None);
+    }
+    match object.get::<Unknown>("role")? {
+        Some(role) if role.get_type()? == ValueType::String => {
+            let role: String = unsafe { role.cast()? };
+            if role != "tool" {
+                return Ok(None);
+            }
+            object.get_named_property_unchecked("contents").map(Some)
+        }
+        _ => Ok(None),
     }
 }
 
 /// What calling a JavaScript function returned: the result, or a promise of it.
-pub enum Returned<T: DeserializeOwned + Send + 'static> {
+pub enum Returned<T: FromNapiValue + Send + 'static> {
     Ready(T),
-    Pending(Promise<Json<T>>),
+    Pending(Promise<T>),
 }
 
-impl<T: DeserializeOwned + Send + 'static> Returned<T> {
+impl<T: FromNapiValue + Send + 'static> Returned<T> {
     /// The result, once a promise of it settles.
     pub async fn settle(self) -> Result<T, String> {
         match self {
             Returned::Ready(value) => Ok(value),
-            Returned::Pending(promise) => promise.await.map(|json| json.0).map_err(reason),
+            Returned::Pending(promise) => promise.await.map_err(reason),
         }
     }
 }
 
-impl<T: DeserializeOwned + Send + 'static> FromNapiValue for Returned<T> {
+impl<T: FromNapiValue + Send + 'static> FromNapiValue for Returned<T> {
     unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> napi::Result<Self> {
         let mut is_promise = false;
         napi::check_status!(unsafe { sys::napi_is_promise(env, napi_val, &mut is_promise) })?;
         Ok(if is_promise {
             Returned::Pending(unsafe { Promise::from_napi_value(env, napi_val)? })
         } else {
-            Returned::Ready(unsafe { Json::<T>::from_napi_value(env, napi_val)? }.0)
+            Returned::Ready(unsafe { T::from_napi_value(env, napi_val)? })
         })
     }
 }
@@ -114,8 +116,8 @@ async fn call(func: &Callback, args: Value) -> Result<Vec<Part>, String> {
         .await
         .map_err(reason)?
         .settle()
-        .await?
-        .contents()
+        .await
+        .map(|result| result.0)
 }
 
 /// The error's own message. A rejection comes back wrapped once more, as

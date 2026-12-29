@@ -524,7 +524,7 @@ async def test_the_agent_runs_in_the_callers_sandbox():
 
 async def test_a_tool_shows_the_model_the_parts_of_the_message_it_returns():
     text = {"type": "text", "text": "the page"}
-    image = {"type": "image", "image": {"type": "embedded", "mime_type": "image/png", "data": b"png"}}
+    image = {"type": "image", "image": {"type": "embedded", "mime_type": "image/png", "data": b"\x89PNG"}}
     model = CallsOnce("shot")
     ailoy.set_lang_model_provider("shooting", lambda org, name: model)
     try:
@@ -532,16 +532,19 @@ async def test_a_tool_shows_the_model_the_parts_of_the_message_it_returns():
             ({"role": "tool", "id": "mine", "contents": [text, image]}, [text, image]),
             ({"role": "tool"}, [{"type": "value", "value": {"role": "tool"}}]),
             (text, [{"type": "value", "value": text}]),
+            (["tool", [text]], [{"type": "value", "value": ["tool", [text]]}]),
+            ({"role": "tool", "id": 5, "contents": [text, image]}, [text, image]),
         ]:
             agent = await AgentBuilder("shooting/m").tool(tool("shot", lambda r=returned: r)).build()
             async for _ in agent.run("go"):
                 pass
             assert (model.result["id"], model.result["contents"]) == ("c1", got)
 
-        malformed = {"role": "tool", "contents": ["the page"]}
+        untyped = {"type": "image", "image": {"type": "embedded", "data": b"\x89PNG"}}
+        malformed = {"role": "tool", "contents": [text, untyped]}
         agent = await AgentBuilder("shooting/m").tool(tool("shot", lambda: malformed)).build()
         async for _ in agent.run("go"):
             pass
-        assert "not a tool message" in model.result["contents"][0]["text"]
+        assert "not a tool message: missing field `mime_type`" in model.result["contents"][0]["text"]
     finally:
         ailoy.remove_lang_model_provider("shooting")
