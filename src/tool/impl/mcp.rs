@@ -614,7 +614,6 @@ mod tests {
         // Pure: an MCP call needs no console, so the stream is `'static`.
         let out = func
             .call_pure(crate::to_value!({ "message": "hello" }), "call-1")
-            .expect("MCP tools are pure")
             .next()
             .await
             .expect("one output");
@@ -634,7 +633,6 @@ mod tests {
             .get("test__odd_name_tool")
             .expect("the renamed tool was registered")
             .call_pure(Value::object_empty(), "call-1")
-            .unwrap()
             .next()
             .await
             .unwrap();
@@ -660,7 +658,6 @@ mod tests {
             .get("test__echo")
             .unwrap()
             .call_pure(crate::to_value!({ "message": "boom" }), "call-1")
-            .unwrap()
             .next()
             .await
             .unwrap();
@@ -682,7 +679,6 @@ mod tests {
             .get("test__echo")
             .unwrap()
             .call_pure(Value::string("just a string"), "call-1")
-            .unwrap()
             .next()
             .await
             .unwrap();

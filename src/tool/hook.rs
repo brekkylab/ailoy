@@ -7,7 +7,7 @@
 
 use futures::future::BoxFuture;
 
-use super::func::tool_error;
+use super::{ToolEnv, func::tool_error};
 use crate::{datatype::Value, message::Message};
 
 /// One tool call, as a [`ToolPreHook`] or [`ToolPostHook`] is asked of it.
@@ -54,8 +54,9 @@ pub enum ToolVerdict {
 /// tool runs, and the first [`ToolVerdict::Deny`] stops the call. May wait, on an operator for one.
 /// A hook that panics refuses the call.
 pub trait ToolPreHook: Send + Sync {
-    /// Whether `call` runs.
-    fn before(&self, call: &ToolCall) -> BoxFuture<'static, ToolVerdict>;
+    /// Whether `call` runs. `env` is what the call would run with, lent until this returns: what
+    /// the future needs of it, such as the run's [`context`](ToolEnv::context), is cloned out first.
+    fn before(&self, call: &ToolCall, env: ToolEnv<'_>) -> BoxFuture<'static, ToolVerdict>;
 }
 
 /// A host's say over what an agent's tool result says. Its hooks run in order, each on what the
@@ -67,6 +68,11 @@ pub trait ToolPreHook: Send + Sync {
 /// down after the last one.
 pub trait ToolPostHook: Send + Sync {
     /// The result `call` gives the model, from the one it was handed. It answers `call` whatever
-    /// id and role the message has.
-    fn after(&self, call: &ToolCall, result: Message) -> BoxFuture<'static, Message>;
+    /// id and role the message has. `env` is what the call ran with, lent until this returns.
+    fn after(
+        &self,
+        call: &ToolCall,
+        result: Message,
+        env: ToolEnv<'_>,
+    ) -> BoxFuture<'static, Message>;
 }
