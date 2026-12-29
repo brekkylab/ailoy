@@ -93,7 +93,8 @@ pub async fn write(sandbox: &Sandbox, path: &str, content: impl AsRef<[u8]>) -> 
 }
 
 /// `path` as the files API names it: from the root, without its leading `/`. A relative one is
-/// from the directory commands run in, as a command would read it.
+/// from the sandbox's own working directory, as a command run by [`exec`] would read it; a directory
+/// given to [`exec_in`] does not count.
 pub async fn resolve(sandbox: &Sandbox, path: &str) -> Result<String, Error> {
     let absolute = if path.starts_with('/') {
         path.to_owned()

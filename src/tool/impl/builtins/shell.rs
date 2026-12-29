@@ -113,6 +113,9 @@ pub fn get_shell_tool_func() -> ToolFunc {
 /// The shell tool with an environment exported to each command and a working directory it runs in,
 /// created if it is not there: for an embedder that gives its sandbox a scratch directory or a
 /// fixed environment of its own. An empty environment and `None` give the plain [shell](get_shell_tool_func).
+///
+/// The directory is the shell's alone: the built-in file tools, such as `read` and `write`, take a
+/// relative path from the sandbox's own working directory.
 pub fn get_shell_tool_func_in(env: Vec<(String, String)>, cwd: Option<String>) -> ToolFunc {
     tool_func!(async |args: Value, sandbox: &Sandbox| -> Value with [env = env.clone(), cwd = cwd.clone()] {
         let cmd = match args.pointer("/cmd").and_then(|v| v.as_str()) {
