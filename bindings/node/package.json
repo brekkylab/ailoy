@@ -35,7 +35,7 @@
     "test": "node --test '__test__/**/*.spec.mjs'"
   },
   "dependencies": {
-    "@brekkylab/virtx": "^0.3.0"
+    "@brekkylab/virtx": "^0.4.0"
   },
   "devDependencies": {
     "@napi-rs/cli": "^3.12.0"
