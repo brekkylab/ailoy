@@ -323,6 +323,34 @@ mod tests {
         assert!(stdout.contains("ailoy"), "stdout: {stdout:?}");
     }
 
+    /// Every command gets the environment and runs in the directory, made if it is not there,
+    /// and the plain shell in the same sandbox gets neither.
+    #[tokio::test]
+    async fn test_commands_run_with_the_environment_and_directory_given() {
+        let env = vec![("AILOY_GREETING".to_owned(), "hello there".to_owned())];
+        let bound = get_shell_tool_func_in(env, Some("/scratch/work".to_owned()));
+        let plain = get_shell_tool_func();
+        let sandbox = test_sandbox().await;
+        let cmd = r#"echo "$AILOY_GREETING|$PWD|${PATH:+path}""#;
+        let mut said = Vec::new();
+        for f in [&bound, &bound, &plain] {
+            let msg = f
+                .call(to_value!({ "cmd": cmd }), "", &sandbox)
+                .next()
+                .await
+                .unwrap()
+                .message;
+            let value = msg.contents[0].as_value().unwrap();
+            let stdout = value.pointer("/stdout").and_then(|v| v.as_str());
+            said.push(stdout.unwrap_or_default().trim().to_owned());
+        }
+        assert_eq!(said[..2], ["hello there|/scratch/work|path"; 2]);
+        assert!(
+            said[2].starts_with("|/") && !said[2].contains("/scratch/work"),
+            "{said:?}"
+        );
+    }
+
     #[tokio::test]
     async fn test_timeout_secs_bounds_the_command() {
         let f = get_shell_tool_func();
