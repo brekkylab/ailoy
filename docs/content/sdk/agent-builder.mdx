@@ -58,6 +58,8 @@ In Python and Node.js, the builder is changed in place, and `build()` empties it
 | [Constructor](#constructor) | Starts a builder for a model. |
 | [`instruction`](#instruction) | Sets the system prompt. |
 | [`tool`](#tool), [`tools`](#tools) | Add tools by their description. |
+| [`tool_pre_hook`](#tool_pre_hook) | Watches or refuses each tool call before it runs. |
+| [`tool_post_hook`](#tool_post_hook) | Rewrites each tool call's result. |
 | [`web_search_tool`](#web_search_tool) | Adds `web_search`. |
 | [`web_fetch_tool`](#web_fetch_tool) | Adds `web_fetch`. |
 | [`sandbox`](#sandbox) | Gives the agent a sandbox and the shell and file tools. |
@@ -189,6 +191,70 @@ Adds several tools at once, such as the list an [MCP registration](/docs/sdk/too
 
 </TabItem>
 </Tabs>
+
+## tool_pre_hook
+
+Adds a hook asked before each tool call runs, to watch it or refuse it. Hooks are asked in the order added, and the first to deny refuses the call. Node.js: `toolPreHook`. See [Hooks](/docs/guides/tools/#hooks).
+
+<Tabs syncKey="lang">
+<TabItem label="Python" icon="seti:python">
+
+```python
+.tool_pre_hook(hook: Callable) -> AgentBuilder
+```
+
+</TabItem>
+<TabItem label="Node.js" icon="seti:javascript">
+
+```js
+.toolPreHook(hook: ToolPreHook): AgentBuilder
+```
+
+</TabItem>
+<TabItem label="Rust" icon="seti:rust">
+
+```rust
+.tool_pre_hook(hook: Arc<dyn ToolPreHook>) -> AgentBuilder
+```
+
+</TabItem>
+</Tabs>
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `hook` | callable (Python/Node.js), `Arc<dyn ToolPreHook>` (Rust) | Called with the call (`id`, `name`, `args`) and the run's context. Returns `ToolVerdict.deny(reason)` to refuse the call, or `ToolVerdict.allow()`/nothing to allow it. One that throws refuses the call. May be async. |
+
+## tool_post_hook
+
+Adds a hook asked after each tool call that was not refused, to rewrite its result before the model sees it. Hooks are asked in the order added. Node.js: `toolPostHook`. See [Hooks](/docs/guides/tools/#hooks).
+
+<Tabs syncKey="lang">
+<TabItem label="Python" icon="seti:python">
+
+```python
+.tool_post_hook(hook: Callable) -> AgentBuilder
+```
+
+</TabItem>
+<TabItem label="Node.js" icon="seti:javascript">
+
+```js
+.toolPostHook(hook: ToolPostHook): AgentBuilder
+```
+
+</TabItem>
+<TabItem label="Rust" icon="seti:rust">
+
+```rust
+.tool_post_hook(hook: Arc<dyn ToolPostHook>) -> AgentBuilder
+```
+
+</TabItem>
+</Tabs>
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `hook` | callable (Python/Node.js), `Arc<dyn ToolPostHook>` (Rust) | Called with the call, its result, and the run's context. Returns a message to replace the result, or nothing to keep it. One that throws withholds it: the model gets an error instead. May be async. |
 
 ## web_search_tool
 

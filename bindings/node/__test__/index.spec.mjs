@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -19,6 +19,7 @@ const {
   removeToolProvider,
   setLangModelProvider,
   setToolProvider,
+  ToolVerdict,
 } = ailoy
 const { Client } = virtx
 
@@ -657,4 +658,287 @@ test('a tool shows the model the parts of the message it returns', async (t) => 
     const [error] = await run(returned)
     assert.match(error.text, /^error: not a tool message: missing field `mime_type`/)
   }
+
+  // A post-hook gets the parts, and what it returns keeps the image; the tool still gets the context.
+  const desc = registerTool({ name: 'shot', parameters: { type: 'object' } }, (_, context) => ({
+    role: 'tool',
+    contents: [{ type: 'text', text: context.page }, image],
+  }))
+  const agent = await new AgentBuilder('shooting/m')
+    .tool(desc)
+    .toolPostHook((_call, shot) => ({ ...shot, contents: [...shot.contents, text] }))
+    .build()
+  for await (const _ of agent.run('go', { context: { page: 'home' } })) {
+  }
+  assert.deepEqual(result.contents, [{ type: 'text', text: 'home' }, image, text])
+})
+
+// ---- tool hooks -------------------------------------------------------------------------------
+
+test('a pre-hook can refuse a tool call, and the tool never runs', async (t) => {
+  const server = await fakeModel()
+  t.after(() => server.close())
+  serve('fake', server)
+
+  const calls = []
+  const desc = registerTool(ADD, async ({ a, b }) => {
+    calls.push([a, b])
+    return a + b
+  })
+
+  const agent = await new AgentBuilder('fake/model')
+    .tool(desc)
+    .toolPreHook((call, _context) => ToolVerdict.deny(`no ${call.name}`))
+    .build()
+  try {
+    const outputs = []
+    for await (const output of agent.run('what is 2 + 3?')) outputs.push(output)
+    assert.deepEqual(calls, []) // refused before it ran
+    assert.match(outputs[1].message.contents[0].text, /refused: no add/)
+  } finally {
+    await agent.close()
+  }
+})
+
+test('a post-hook can rewrite a tool result', async (t) => {
+  const server = await fakeModel()
+  t.after(() => server.close())
+  serve('fake', server)
+
+  const desc = registerTool(ADD, async ({ a, b }) => a + b)
+  const agent = await new AgentBuilder('fake/model')
+    .tool(desc)
+    .toolPostHook((_call, result, _context) => {
+      result.contents = [{ type: 'text', text: 'NINE' }]
+      return result
+    })
+    .build()
+  try {
+    const outputs = []
+    for await (const output of agent.run('what is 2 + 3?')) outputs.push(output)
+    assert.match(outputs[2].message.contents[0].text, /NINE/)
+  } finally {
+    await agent.close()
+  }
+})
+
+test('a hook reads the context the run was given', async (t) => {
+  const server = await fakeModel()
+  t.after(() => server.close())
+  serve('fake', server)
+
+  const calls = []
+  const desc = registerTool(ADD, async ({ a, b }) => {
+    calls.push([a, b])
+    return a + b
+  })
+  const gate = (_call, context) => (context?.block ? ToolVerdict.deny('blocked') : null)
+
+  const agent = await new AgentBuilder('fake/model').tool(desc).toolPreHook(gate).build()
+  try {
+    for await (const _ of agent.run('what is 2 + 3?')) {
+    }
+    assert.deepEqual(calls, [[2, 3]]) // no context → allowed
+
+    const outputs = []
+    for await (const output of agent.run('what is 2 + 3?', { context: { block: true } })) {
+      outputs.push(output)
+    }
+    assert.deepEqual(calls, [[2, 3]]) // still only the first run's call; this one was refused
+    assert.match(outputs[1].message.contents[0].text, /refused: blocked/)
+  } finally {
+    await agent.close()
+  }
+})
+
+/** One turn under `hook` as a pre-hook: whether `add` ran, and the text of its result, if any. */
+async function gated(t, hook) {
+  const server = await fakeModel()
+  t.after(() => server.close())
+  serve('fake', server)
+  let ran = false
+  const desc = registerTool(ADD, ({ a, b }) => {
+    ran = true
+    return a + b
+  })
+  const agent = await new AgentBuilder('fake/model').tool(desc).toolPreHook(hook).build()
+  try {
+    const outputs = []
+    for await (const output of agent.run('what is 2 + 3?')) outputs.push(output)
+    return { ran, text: outputs[1].message.contents[0].text }
+  } finally {
+    await agent.close()
+  }
+}
+
+test('a pre-hook allows a call by its verdict or by returning nothing', async (t) => {
+  const allowing = [
+    () => ToolVerdict.allow(),
+    async () => ToolVerdict.allow(),
+    () => {},
+    async () => null,
+  ]
+  for (const hook of allowing) {
+    assert.equal((await gated(t, hook)).ran, true, String(hook))
+  }
+})
+
+test('a pre-hook that denies, throws or returns anything else refuses the call', async (t) => {
+  const refusing = [
+    () => ToolVerdict.deny(''),
+    async () => ToolVerdict.deny('no'),
+    () => {
+      throw new Error('broken')
+    },
+    async () => {
+      throw new Error('broken')
+    },
+    () => ({ allow: undefined }),
+    async () => ({ allow: null }),
+    () => ({ deny: 'no', allow: true }),
+    () => ({ reason: 'not a verdict' }),
+    async () => ({ reason: 'not a verdict' }),
+    () => ({}),
+    () => [],
+    () => false,
+    () => 'no',
+  ]
+  for (const hook of refusing) {
+    const { ran, text } = await gated(t, hook)
+    assert.equal(ran, false, String(hook))
+    assert.match(text, /the call to 'add' was refused: /)
+    assert.doesNotMatch(text, /broken/) // what a hook throws may hold a secret
+  }
+})
+
+test('a post-hook that returns nothing keeps the result, and one that fails withholds it', async (t) => {
+  const withheld = "error: a hook failed on the result of 'add', which is withheld"
+  const cases = [
+    [() => {}, { type: 'value', value: 5 }],
+    [async () => null, { type: 'value', value: 5 }],
+    [
+      (_call, result) => {
+        throw new Error(`broken on ${JSON.stringify(result)}`)
+      },
+      { type: 'text', text: withheld },
+    ],
+    [
+      async () => {
+        throw new Error('broken')
+      },
+      { type: 'text', text: withheld },
+    ],
+    [() => 'not a message', { type: 'text', text: withheld }],
+  ]
+  for (const [hook, expected] of cases) {
+    const server = await fakeModel()
+    t.after(() => server.close())
+    serve('fake', server)
+    const desc = registerTool(ADD, ({ a, b }) => a + b)
+    const agent = await new AgentBuilder('fake/model').tool(desc).toolPostHook(hook).build()
+    try {
+      const outputs = []
+      for await (const output of agent.run('what is 2 + 3?')) outputs.push(output)
+      assert.deepEqual(outputs[1].message.contents, [expected], String(hook))
+    } finally {
+      await agent.close()
+    }
+  }
+})
+
+test('runStream hands each hook the call and the context, and null without one', async (t) => {
+  const server = await fakeModel()
+  t.after(() => server.close())
+  serve('fake', server)
+  const seen = []
+  const agent = await new AgentBuilder('fake/model')
+    .tool(registerTool(ADD, ({ a, b }) => a + b))
+    .toolPreHook((call, context) => {
+      seen.push(['pre', call.name, call.args, context])
+    })
+    .toolPostHook((call, _result, context) => {
+      seen.push(['post', call.name, call.args, context])
+    })
+    .build()
+  try {
+    for (const options of [{ context: { budget: 5 } }, { context: undefined }, undefined]) {
+      for await (const _ of agent.runStream('what is 2 + 3?', options)) {
+      }
+    }
+    const args = { a: 2, b: 3 }
+    const both = (context) => [
+      ['pre', 'add', args, context],
+      ['post', 'add', args, context],
+    ]
+    assert.deepEqual(seen, [...both({ budget: 5 }), ...both(null), ...both(null)])
+  } finally {
+    await agent.close()
+  }
+})
+
+test('a tool gets a copy of the context after its arguments, and only those without one', async (t) => {
+  const server = await fakeModel()
+  t.after(() => server.close())
+  serve('fake', server)
+  const seen = []
+  const add = (...given) => {
+    seen.push(given)
+    if (given[1]) given[1].budget = 0
+    return 5
+  }
+  const agent = await new AgentBuilder('fake/model').tool(registerTool(ADD, add)).build()
+  const context = { budget: 5 }
+  try {
+    for (const options of [{ context }, { context: undefined }, undefined]) {
+      for await (const _ of agent.run('what is 2 + 3?', options)) {
+      }
+    }
+    const args = { a: 2, b: 3 }
+    assert.deepEqual(seen, [[args, { budget: 0 }], [args], [args]])
+    assert.deepEqual(context, { budget: 5 })
+  } finally {
+    await agent.close()
+  }
+})
+
+test('a hook gets the context as JSON has it, and run rejects one JSON cannot hold', async (t) => {
+  const server = await fakeModel()
+  t.after(() => server.close())
+  serve('fake', server)
+  let seen
+  const agent = await new AgentBuilder('fake/model')
+    .tool(registerTool(ADD, ({ a, b }) => a + b))
+    .toolPreHook((_call, context) => {
+      seen = context
+    })
+    .build()
+  try {
+    const contexts = [
+      { org: 1767000000000, at: new Date(0), missing: undefined, f() {}, url: new URL('http://x/') },
+      [1, 'two', null],
+      'a string',
+      null,
+    ]
+    for (const context of contexts) {
+      for await (const _ of agent.run('what is 2 + 3?', { context })) {
+      }
+      assert.deepEqual(seen, JSON.parse(JSON.stringify(context)))
+    }
+    const cycle = {}
+    cycle.self = cycle
+    for (const context of [cycle, { n: 1n }, () => {}]) {
+      assert.throws(() => agent.run('what is 2 + 3?', { context }), { code: 'INVALID_ARG' })
+    }
+  } finally {
+    await agent.close()
+  }
+})
+
+test('binding.d.ts imports every type of types.d.ts it names', () => {
+  const read = (file) => readFileSync(new URL(`../${file}`, import.meta.url), 'utf8')
+  const [, imported, body] = read('binding.d.ts').match(/import type \{([^}]*)\} from '\.\/types'\n([^]*)/)
+  const code = body.replace(/\/\*[^]*?\*\//g, '')
+  const declared = [...read('types.d.ts').matchAll(/^export (?:type|interface) (\w+)/gm)]
+  const named = declared.map(([, name]) => name).filter((name) => code.match(`\\b${name}\\b`))
+  assert.deepEqual(imported.split(',').map((name) => name.trim()).sort(), named.sort())
 })

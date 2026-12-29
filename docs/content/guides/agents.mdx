@@ -126,6 +126,10 @@ let agent = Agent::try_with_state(spec, state).await?;
 `.sandbox(...)` on the builder adds the shell and file tools to the agent. A sandbox passed to `from_spec` does not: the spec must already list those tools. In Rust, call `.sandbox_tools()` on the `AgentSpec` to add them. Python and Node.js have no equivalent, so to restore an agent that has a sandbox, use `AgentBuilder` with `.history(...)` and `.sandbox(...)` instead.
 :::
 
+:::caution[A spec does not carry hooks]
+An agent made from a spec has none of the [hooks](/docs/guides/tools/#hooks) the saved agent had, and `from_spec` takes none. To restore an agent with its hooks, use `AgentBuilder` with `.history(...)` and add them again. In Rust, `AgentState` also takes them, with `with_tool_pre_hook` and `with_tool_post_hook`.
+:::
+
 ## Close the agent
 
 In Python and Node.js, call `close()` when you're done. It releases the model, any browser the agent started, and the agent's connection to the sandbox. If a turn is still running, `close()` waits for it to finish. In Python, `async with agent:` closes the agent at the end of the block. In Rust, the agent releases everything when it is dropped.

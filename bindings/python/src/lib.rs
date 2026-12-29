@@ -24,6 +24,7 @@ mod tool;
 #[pymodule]
 fn _ailoy(m: &Bound<'_, PyModule>) -> PyResult<()> {
     error::register(m)?;
+    tool::register(m)?;
     registry::register(m)?;
     agent::register(m)?;
     model::register(m)?;

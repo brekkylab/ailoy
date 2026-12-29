@@ -1,4 +1,4 @@
-use std::{collections::HashMap, panic::AssertUnwindSafe, sync::Arc};
+use std::{any::Any, collections::HashMap, panic::AssertUnwindSafe, sync::Arc};
 
 use crate::console::Sandbox;
 use anyhow::Context as _;
@@ -19,7 +19,10 @@ use crate::{
     datatype::Value,
     message::{Delta as _, FinishReason, Message, MessageDeltaOutput, MessageOutput, Part, Role},
     model::{InferLangModel, LangModelOptions, RequestRefused, create_lang_model},
-    tool::{ToolDesc, ToolFunc, create_tool, r#impl::get_web_search_tool_factory, tool_error},
+    tool::{
+        ToolCall, ToolDesc, ToolEnv, ToolFunc, ToolPostHook, ToolPreHook, ToolVerdict, create_tool,
+        r#impl::get_web_search_tool_factory, tool_error,
+    },
 };
 
 /// Per-part size limit for tool results, past which the middle is cut out.
@@ -43,6 +46,13 @@ pub struct Agent {
     pub(super) tool_descs: Vec<ToolDesc>,
 
     tools: HashMap<String, ToolFunc>,
+
+    /// Asked, in order, whether each tool call runs; the first to deny stops it. These and the
+    /// post-hooks are the agent's own, so they hold when `state` is replaced.
+    tool_pre_hooks: Vec<Arc<dyn ToolPreHook>>,
+
+    /// Each tool result passes through these, in order, before it reaches the history.
+    tool_post_hooks: Vec<Arc<dyn ToolPostHook>>,
 
     pub state: AgentState,
 
@@ -127,6 +137,8 @@ impl Agent {
             options: spec.model_options.unwrap_or_default(),
             tool_descs,
             tools,
+            tool_pre_hooks: std::mem::take(&mut state.tool_pre_hooks),
+            tool_post_hooks: std::mem::take(&mut state.tool_post_hooks),
             state,
             context_manager: None,
         })
@@ -189,7 +201,24 @@ impl Agent {
         &mut self,
         query: impl Into<Message>,
     ) -> BoxStream<'_, anyhow::Result<MessageOutput>> {
-        let query = query.into();
+        self.run_inner(query.into(), None)
+    }
+
+    /// Like [`run`](Self::run), but lends every tool and hook of the turn `context`, which each
+    /// reads with [`ToolEnv::context`]. The agent does not keep it: the next turn has its own.
+    pub fn run_with_ctx(
+        &mut self,
+        query: impl Into<Message>,
+        context: Arc<dyn Any + Send + Sync>,
+    ) -> BoxStream<'_, anyhow::Result<MessageOutput>> {
+        self.run_inner(query.into(), Some(context))
+    }
+
+    fn run_inner(
+        &mut self,
+        query: Message,
+        context: Option<Arc<dyn Any + Send + Sync>>,
+    ) -> BoxStream<'_, anyhow::Result<MessageOutput>> {
         Box::pin(async_stream::try_stream! {
             self.begin_turn(query).await;
             let mut committed = false;
@@ -234,7 +263,7 @@ impl Agent {
                     break;
                 }
 
-                let mut results = self.call_tools(calls);
+                let mut results = self.call_tools(calls, context.clone());
                 while let Some(message) = results.next().await {
                     let message = message?;
                     self.state.history.push(message.clone());
@@ -251,7 +280,24 @@ impl Agent {
         &mut self,
         query: impl Into<Message>,
     ) -> BoxStream<'_, anyhow::Result<MessageDeltaOutput>> {
-        let query = query.into();
+        self.run_stream_inner(query.into(), None)
+    }
+
+    /// Like [`run_stream`](Self::run_stream), but lends `context` as
+    /// [`run_with_ctx`](Self::run_with_ctx) does.
+    pub fn run_stream_with_ctx(
+        &mut self,
+        query: impl Into<Message>,
+        context: Arc<dyn Any + Send + Sync>,
+    ) -> BoxStream<'_, anyhow::Result<MessageDeltaOutput>> {
+        self.run_stream_inner(query.into(), Some(context))
+    }
+
+    fn run_stream_inner(
+        &mut self,
+        query: Message,
+        context: Option<Arc<dyn Any + Send + Sync>>,
+    ) -> BoxStream<'_, anyhow::Result<MessageDeltaOutput>> {
         Box::pin(async_stream::try_stream! {
             self.begin_turn(query).await;
             let mut committed = false;
@@ -308,7 +354,7 @@ impl Agent {
                     break;
                 }
 
-                let mut results = self.call_tools(calls);
+                let mut results = self.call_tools(calls, context.clone());
                 while let Some(message) = results.next().await {
                     let message = message?;
                     self.state.history.push(message.clone());
@@ -347,8 +393,14 @@ impl Agent {
 
     /// Run `calls` concurrently, yielding each result as a [`Role::Tool`] message as it
     /// finishes, one per call.
-    fn call_tools(&self, calls: Vec<Part>) -> BoxStream<'static, anyhow::Result<Message>> {
+    fn call_tools(
+        &self,
+        calls: Vec<Part>,
+        context: Option<Arc<dyn Any + Send + Sync>>,
+    ) -> BoxStream<'static, anyhow::Result<Message>> {
         let sandbox = self.state.sandbox.clone();
+        let pre_hooks = self.tool_pre_hooks.clone();
+        let post_hooks = self.tool_post_hooks.clone();
         calls
             .iter()
             .filter_map(Part::as_function)
@@ -360,6 +412,9 @@ impl Agent {
                     args.clone(),
                     tool,
                     sandbox.clone(),
+                    context.clone(),
+                    pre_hooks.clone(),
+                    post_hooks.clone(),
                 )
             })
             .collect::<FuturesUnordered<_>>()
@@ -510,14 +565,80 @@ fn restore_results(history: &mut [Message], saved: Vec<Message>) {
 
 /// Run one tool call to its result, the last message its stream yields.
 ///
-/// Whatever goes wrong (an unknown tool, a missing sandbox, a panic) becomes the result,
-/// so the model gets exactly one per call and can recover.
+/// Whatever goes wrong (an unknown tool, a missing sandbox, a refusal, a panic) becomes the
+/// result, so the model gets exactly one per call and can recover.
+#[allow(clippy::too_many_arguments)]
 async fn call_tool(
     id: String,
     name: String,
     args: Value,
     tool: Option<ToolFunc>,
     sandbox: Option<Sandbox>,
+    context: Option<Arc<dyn Any + Send + Sync>>,
+    pre_hooks: Vec<Arc<dyn ToolPreHook>>,
+    post_hooks: Vec<Arc<dyn ToolPostHook>>,
+) -> Message {
+    let call = ToolCall::new(id.clone(), name.clone(), args.clone());
+    let env = ToolEnv::new(sandbox.as_ref(), context.as_deref());
+    let mut message = match refusal(&pre_hooks, &call, env).await {
+        Some(reason) => tool_error(
+            id.clone(),
+            format!("the call to '{name}' was refused: {reason}"),
+        ),
+        None => {
+            let result = run_tool(id.clone(), name, args, tool, env).await;
+            rewrite(&post_hooks, &call, result, env).await
+        }
+    };
+    // Whatever a post-hook made of it, the message is the result of this call.
+    message.role = Role::Tool;
+    message.id = Some(id);
+    cap_tool_result(fit_images_off_runtime(message).await)
+}
+
+/// Why `call` may not run: the reason of the first of `hooks` to deny it. A hook that panics
+/// denies it, since it may be the one that would have.
+async fn refusal(
+    hooks: &[Arc<dyn ToolPreHook>],
+    call: &ToolCall,
+    env: ToolEnv<'_>,
+) -> Option<String> {
+    for hook in hooks {
+        let verdict = AssertUnwindSafe(async { hook.before(call, env).await });
+        match verdict.catch_unwind().await {
+            Ok(ToolVerdict::Allow) => {}
+            Ok(ToolVerdict::Deny(reason)) => return Some(reason),
+            Err(_) => return Some("a hook panicked".to_owned()),
+        }
+    }
+    None
+}
+
+/// `result` as each of `hooks` in turn rewrites it. One that panics leaves an error in its place,
+/// since it may be the one that would have hidden something.
+async fn rewrite(
+    hooks: &[Arc<dyn ToolPostHook>],
+    call: &ToolCall,
+    mut result: Message,
+    env: ToolEnv<'_>,
+) -> Message {
+    for hook in hooks {
+        let rewritten = AssertUnwindSafe(async { hook.after(call, result, env).await });
+        result = match rewritten.catch_unwind().await {
+            Ok(rewritten) => rewritten,
+            Err(_) => call.post_hook_failed(),
+        };
+    }
+    result
+}
+
+/// Run `tool`, or say why it could not be, before any hook or size limit applies to the result.
+async fn run_tool(
+    id: String,
+    name: String,
+    args: Value,
+    tool: Option<ToolFunc>,
+    env: ToolEnv<'_>,
 ) -> Message {
     let Some(tool) = tool else {
         return tool_error(id, format!("there is no tool named '{name}'"));
@@ -527,28 +648,16 @@ async fn call_tool(
         Some(item)
     }
     let call_id = id.clone();
-    let run = async move {
-        match tool.call_pure(args.clone(), call_id.clone()) {
-            Some(stream) => Ok(stream.fold(None, last).await),
-            None => {
-                let Some(sandbox) = sandbox.as_ref() else {
-                    return Err("it needs a sandbox, and the agent has none; \
-                                give it one with `AgentBuilder::sandbox`");
-                };
-                Ok(tool.call(args, call_id, sandbox).fold(None, last).await)
-            }
-        }
-    };
+    let run = async move { tool.call(args, call_id, env).fold(None, last).await };
 
     let mut message = match AssertUnwindSafe(run).catch_unwind().await {
-        Ok(Ok(Some(output))) => output.message,
-        Ok(Ok(None)) => return tool_error(id, format!("tool '{name}' produced no output")),
-        Ok(Err(e)) => return tool_error(id, format!("tool '{name}' failed: {e}")),
+        Ok(Some(output)) => output.message,
+        Ok(None) => return tool_error(id, format!("tool '{name}' produced no output")),
         Err(_) => return tool_error(id, format!("tool '{name}' panicked")),
     };
     message.role = Role::Tool;
     message.id.get_or_insert(id);
-    cap_tool_result(fit_images_off_runtime(message).await)
+    message
 }
 
 /// Clamp every part of a tool result, so large payloads (e.g. web pages) don't pile up in
@@ -777,6 +886,338 @@ mod tests {
             .count()
     }
 
+    /// Each tool result of `history` by its call id, as its parts' debug form.
+    fn results_by_id(history: &[Message]) -> HashMap<String, String> {
+        history
+            .iter()
+            .filter(|m| m.role == Role::Tool)
+            .map(|m| (m.id.clone().unwrap(), format!("{:?}", m.contents)))
+            .collect()
+    }
+
+    /// The built agent has the builder's hooks: the refused tool never starts and its refusal
+    /// skips the post-hook, while a call that failed still goes through it.
+    #[tokio::test]
+    async fn test_a_refused_call_never_runs_and_a_failed_one_reaches_the_post_hook() {
+        let ran = Arc::new(StdMutex::new(0));
+        let count = ran.clone();
+        set_tool_provider(
+            "guarded",
+            tool_func!(|_args: Value| -> Value {
+                *count.lock().unwrap() += 1;
+                Value::Null
+            }),
+        );
+        let script = [
+            calls(&[("c1", "echo"), ("c2", "guarded"), ("c3", "missing")]),
+            answer("done"),
+        ];
+        let (_model, spec) = scripted("test-agent-hook", script);
+        let mut agent = crate::agent::AgentBuilder::new(spec.model)
+            .tools(spec.tools)
+            .tool(ToolDescBuilder::new("guarded").build())
+            .tool_pre_hook(Arc::new(Before(|call: &ToolCall| {
+                match call.name.as_str() {
+                    "guarded" => ToolVerdict::Deny("not on this task".into()),
+                    _ => ToolVerdict::Allow,
+                }
+            })))
+            .tool_post_hook(Arc::new(After(|mut result: Message| {
+                result.contents.push(Part::text("[after]"));
+                result
+            })))
+            .build()
+            .await
+            .unwrap();
+        agent.run("go").for_each(|_| async {}).await;
+
+        let results = results_by_id(agent.history());
+        assert_eq!(*ran.lock().unwrap(), 0);
+        assert!(results["c1"].contains("echoed") && results["c1"].contains("[after]"));
+        assert!(results["c2"].contains("refused: not on this task"));
+        assert!(!results["c2"].contains("[after]"));
+        assert!(results["c3"].contains("no tool named") && results["c3"].contains("[after]"));
+    }
+
+    #[tokio::test]
+    async fn test_the_hooks_outlive_a_replaced_state() {
+        let turn = |id| [calls(&[(id, "echo"), ("shot", "shot")]), answer("done")];
+        let script = turn("c1").into_iter().chain(turn("c2"));
+        let (_model, spec) = scripted("test-agent-hooks-new-state", script);
+        let state = AgentState::new()
+            .with_tool_pre_hook(Arc::new(Before(|call: &ToolCall| {
+                match call.name.as_str() {
+                    "shot" => ToolVerdict::Deny("no".into()),
+                    _ => ToolVerdict::Allow,
+                }
+            })))
+            .with_tool_post_hook(Arc::new(After(|m: Message| {
+                m.with_contents([Part::text("[after]")])
+            })));
+        let mut agent = Agent::try_with_state(spec, state).await.unwrap();
+        agent.run("go").for_each(|_| async {}).await;
+        agent.state = AgentState::new();
+        agent.run("go").for_each(|_| async {}).await;
+
+        let results = results_by_id(agent.history());
+        assert!(results["c2"].contains("[after]"));
+        assert!(results["shot"].contains("refused: no"));
+    }
+
+    /// A pre-hook from a closure over the call.
+    struct Before<F>(F);
+
+    impl<F: Fn(&ToolCall) -> ToolVerdict + Send + Sync> ToolPreHook for Before<F> {
+        fn before(&self, call: &ToolCall, _: ToolEnv<'_>) -> BoxFuture<'static, ToolVerdict> {
+            Box::pin(std::future::ready((self.0)(call)))
+        }
+    }
+
+    /// A post-hook from a closure over the result.
+    struct After<F>(F);
+
+    impl<F: Fn(Message) -> Message + Send + Sync> ToolPostHook for After<F> {
+        fn after(
+            &self,
+            _: &ToolCall,
+            result: Message,
+            _: ToolEnv<'_>,
+        ) -> BoxFuture<'static, Message> {
+            Box::pin(std::future::ready((self.0)(result)))
+        }
+    }
+
+    /// The results of one turn that calls `echo` as `c1` and `shot` as `c2`, under `state`'s hooks.
+    async fn hooked_results(model: &str, state: AgentState) -> HashMap<String, Message> {
+        let script = [calls(&[("c1", "echo"), ("c2", "shot")]), answer("done")];
+        let (_model, spec) = scripted(model, script);
+        let mut agent = Agent::try_with_state(spec, state).await.unwrap();
+        let outputs: Vec<_> = agent.run("go").collect().await;
+        assert!(outputs.iter().all(Result::is_ok));
+        let results = agent.history().iter().filter(|m| m.role == Role::Tool);
+        results
+            .map(|m| (m.id.clone().unwrap(), m.clone()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_pre_hooks_run_in_order_until_one_denies() {
+        let asked = Arc::new(StdMutex::new(Vec::new()));
+        let hook = |name: &'static str, verdict: ToolVerdict| {
+            let asked = asked.clone();
+            Arc::new(Before(move |call: &ToolCall| {
+                asked.lock().unwrap().push((call.id.clone(), name));
+                verdict.clone()
+            }))
+        };
+        let state = AgentState::new()
+            .with_tool_pre_hook(hook("first", ToolVerdict::Allow))
+            .with_tool_pre_hook(hook("second", ToolVerdict::Deny("no".into())))
+            .with_tool_pre_hook(hook("third", ToolVerdict::Allow));
+        let results = hooked_results("test-agent-pre-hook-order", state).await;
+
+        assert!(text_of(&results["c1"]).ends_with("refused: no"));
+        let asked = asked.lock().unwrap();
+        let of_c1: Vec<_> = asked.iter().filter(|(id, _)| id == "c1").collect();
+        assert_eq!(
+            of_c1.iter().map(|(_, name)| *name).collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_post_hooks_each_rewrite_what_the_last_returned() {
+        let mark = |mark: &'static str| {
+            Arc::new(After(move |mut result: Message| {
+                result.contents.push(Part::text(mark));
+                result
+            }))
+        };
+        let state = AgentState::new()
+            .with_tool_post_hook(mark("first"))
+            .with_tool_post_hook(mark("second"));
+        let results = hooked_results("test-agent-post-hook-order", state).await;
+
+        let marks: Vec<_> = results["c1"]
+            .contents
+            .iter()
+            .filter_map(Part::as_text)
+            .collect();
+        assert_eq!(marks, ["first", "second"]);
+    }
+
+    #[tokio::test]
+    async fn test_a_rewritten_result_still_answers_its_call_within_the_size_limit() {
+        let state = AgentState::new().with_tool_post_hook(Arc::new(After(|_| {
+            Message::new(Role::User)
+                .with_contents([Part::text("x".repeat(2 * MAX_TOOL_RESULT_CHARS))])
+                .with_id("another")
+        })));
+        let results = hooked_results("test-agent-post-hook-result", state).await;
+
+        assert_eq!(results.len(), 2);
+        for id in ["c1", "c2"] {
+            assert!(text_of(&results[id]).contains("characters omitted"));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_a_post_hook_reads_a_long_result_whole() {
+        const LONG: usize = 2 * MAX_TOOL_RESULT_CHARS;
+        set_tool_provider(
+            "long",
+            tool_func!(|_args: Value| -> Value { Value::string("x".repeat(LONG)) }),
+        );
+        let script = [calls(&[("c1", "long")]), answer("done")];
+        let (_model, spec) = scripted("test-agent-post-hook-whole", script);
+        let spec = spec.tool(ToolDescBuilder::new("long").build());
+        let read = Arc::new(StdMutex::new(0));
+        let seen = read.clone();
+        let state = AgentState::new().with_tool_post_hook(Arc::new(After(move |m: Message| {
+            let value = m.contents[0].as_value().and_then(|v| v.as_str());
+            *seen.lock().unwrap() = value.map_or(0, str::len);
+            m
+        })));
+        let mut agent = Agent::try_with_state(spec, state).await.unwrap();
+        agent.run("go").for_each(|_| async {}).await;
+
+        assert_eq!(*read.lock().unwrap(), LONG);
+        let kept = &results_by_id(agent.history())["c1"];
+        assert_eq!(kept.matches("characters omitted").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_a_pre_hook_that_panics_refuses_the_call() {
+        suppress_panics!();
+        let state = AgentState::new()
+            .with_tool_pre_hook(Arc::new(Before(|_: &ToolCall| -> ToolVerdict { panic!() })));
+        let results = hooked_results("test-agent-pre-hook-panic", state).await;
+
+        assert!(text_of(&results["c1"]).ends_with("refused: a hook panicked"));
+        assert!(text_of(&results["c2"]).ends_with("refused: a hook panicked"));
+    }
+
+    #[tokio::test]
+    async fn test_a_post_hook_that_panics_withholds_the_result() {
+        suppress_panics!();
+        let state =
+            AgentState::new().with_tool_post_hook(Arc::new(After(|_| -> Message { panic!() })));
+        let results = hooked_results("test-agent-post-hook-panic", state).await;
+
+        let withheld = "error: a hook failed on the result of 'shot', which is withheld";
+        assert_eq!(text_of(&results["c2"]), withheld);
+        assert_eq!(images_in(&[results["c2"].clone()]), 0);
+    }
+
+    /// Refuses a call when the run's context says so.
+    struct RefuseByContext;
+
+    impl ToolPreHook for RefuseByContext {
+        fn before(&self, _: &ToolCall, env: ToolEnv<'_>) -> BoxFuture<'static, ToolVerdict> {
+            let verdict = match env.context::<String>() {
+                Some(context) if context == "refuse" => ToolVerdict::Deny(context.clone()),
+                _ => ToolVerdict::Allow,
+            };
+            Box::pin(std::future::ready(verdict))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_a_context_reaches_the_tools_and_hooks_of_its_own_turn() {
+        set_tool_provider(
+            "echo_context",
+            ToolProvider::from(ToolFunc::new(|_args, id, env: ToolEnv<'_>| {
+                let seen = env.context::<String>().map_or("none", String::as_str);
+                let message = Message::new(Role::Tool)
+                    .with_contents([Part::text(seen)])
+                    .with_id(id);
+                stream::once(std::future::ready(tool_output(message))).boxed()
+            })),
+        );
+        let turn = |id| [calls(&[(id, "echo_context")]), answer("done")];
+        let script = ["c1", "c2", "c3", "c4"].into_iter().flat_map(turn);
+        let (_model, spec) = scripted("test-agent-context", script);
+        let spec = spec.tool(ToolDescBuilder::new("echo_context").build());
+        let state = AgentState::new().with_tool_pre_hook(Arc::new(RefuseByContext));
+        let mut agent = Agent::try_with_state(spec, state).await.unwrap();
+
+        let context = |s: &str| Arc::new(s.to_owned());
+        agent.run_with_ctx("go", context("one")).count().await;
+        agent
+            .run_stream_with_ctx("go", context("two"))
+            .count()
+            .await;
+        agent.run_with_ctx("go", context("refuse")).count().await;
+        agent.run("go").count().await;
+
+        let results = agent.history().iter().filter(|m| m.role == Role::Tool);
+        assert_eq!(
+            results.map(text_of).collect::<Vec<_>>(),
+            [
+                "one",
+                "two",
+                "error: the call to 'echo_context' was refused: refuse",
+                "none"
+            ]
+        );
+    }
+
+    /// Records the context and the sandbox each hook was lent.
+    #[derive(Clone, Default)]
+    struct Lent(Arc<StdMutex<Vec<String>>>);
+
+    impl Lent {
+        fn record(&self, hook: &str, env: ToolEnv<'_>) {
+            let context = env.context::<String>().map_or("none", String::as_str);
+            let sandbox = env.sandbox().is_some();
+            let lent = format!("{hook}: context {context}, sandbox {sandbox}");
+            self.0.lock().unwrap().push(lent);
+        }
+    }
+
+    impl ToolPreHook for Lent {
+        fn before(&self, _: &ToolCall, env: ToolEnv<'_>) -> BoxFuture<'static, ToolVerdict> {
+            self.record("pre", env);
+            Box::pin(std::future::ready(ToolVerdict::Allow))
+        }
+    }
+
+    impl ToolPostHook for Lent {
+        fn after(
+            &self,
+            _: &ToolCall,
+            result: Message,
+            env: ToolEnv<'_>,
+        ) -> BoxFuture<'static, Message> {
+            self.record("post", env);
+            Box::pin(std::future::ready(result))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_both_hooks_are_lent_the_context_and_the_sandbox() {
+        let sandbox = crate::test_sandbox().await;
+        let script = [calls(&[("c1", "missing")]), answer("done")];
+        let (_model, spec) = scripted("test-agent-lent-hooks", script);
+        let lent = Lent::default();
+        let state = AgentState::new()
+            .with_sandbox(sandbox.clone())
+            .with_tool_pre_hook(Arc::new(lent.clone()))
+            .with_tool_post_hook(Arc::new(lent.clone()));
+        let mut agent = Agent::try_with_state(spec, state).await.unwrap();
+
+        let context = Arc::new("one".to_owned());
+        agent.run_with_ctx("go", context).count().await;
+
+        assert_eq!(
+            *lent.0.lock().unwrap(),
+            [
+                "pre: context one, sandbox true",
+                "post: context one, sandbox true"
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn test_a_string_query_is_a_user_message() {
         let (model, spec) = scripted("test-agent-string-turns", [answer("one"), answer("two")]);
@@ -892,8 +1333,7 @@ mod tests {
             text_of(&results["c3"]),
             "error: there is no tool named 'missing'"
         );
-        assert!(text_of(&results["c4"]).starts_with("error: tool 'sandbox_only' failed: "));
-        assert!(text_of(&results["c4"]).contains("needs a sandbox"));
+        assert!(text_of(&results["c4"]).starts_with("error: this tool needs a sandbox"));
         assert_eq!(text_of(agent.history().last().unwrap()), "done");
     }
 
