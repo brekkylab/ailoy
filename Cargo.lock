@@ -3905,9 +3905,9 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "virtx"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d23a7f0549f8547ac8f98b18b59972f45423c89debc376be656e94881cf93979"
+checksum = "923cdf4519ecb565005472aa7e8dbb3467e123c825d8535fc8325658b617c84e"
 dependencies = [
  "futures-core",
  "libloading 0.8.9",
@@ -3919,9 +3919,9 @@ dependencies = [
 
 [[package]]
 name = "virtx-core"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b7571947560fe36a035e703fe5c9c39291105572f2461fab8e6699c76776300d"
+checksum = "ad9301cea54fe2e459d7c42fbbe0761a09f9d26474534a078d643777f076db83"
 dependencies = [
  "anyhow",
  "async-stream",

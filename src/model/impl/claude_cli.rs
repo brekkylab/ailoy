@@ -67,11 +67,18 @@ const NON_LOGIN_ENV: [&str; 6] = [
 ///   results are written into it as a transcript, with images in user
 ///   messages and tool results placed where they were.
 /// - System and assistant messages are text only.
-/// - Consecutive prompts share a prefix, but the CLI does not read the earlier
-///   turns back from the prompt cache yet: its own cache breakpoint comes
-///   after the transcript, so each call writes the history to the cache again.
+/// - Consecutive prompts share a prefix. The transcript carries a cache
+///   breakpoint on its last block (see `render_prompt`), so the next call, whose
+///   transcript starts with this one, is served the shared prefix from the cache.
+///   Without it the CLI's own breakpoint only ever lands after the context it
+///   appends (the date and working directory, which differ per call), so each
+///   call rewrites the whole history and reads back only the system prompt.
+///   The API looks for the earlier breakpoint only among the 20 blocks that end
+///   at the new one, so a call whose new turns take 20 blocks or more (a turn is
+///   one, and each image in it adds two) writes its whole transcript again.
 /// - The CLI adds context of its own to the request: the signed-in user's
-///   email, the working directory and the date reach the model.
+///   email, the working directory and the date reach the model. The working
+///   directory is an empty one made for the call, not the host process's.
 /// - A structured reply the CLI rejects is asked for again in the same run. The reply's
 ///   usage is that of the run's last request, whose input is what the next call carries
 ///   forward; the input and output of the requests that made the rejected attempts are not
@@ -156,7 +163,7 @@ impl ClaudeCliModel {
             Some(file.into_temp_path())
         };
 
-        let mut command = Command::new(&self.program);
+        let mut command = Command::new(super::cli_program(&self.program)?);
         command.args([
             "-p",
             "--input-format",
@@ -209,11 +216,21 @@ impl ClaudeCliModel {
             // Dropping a stream mid-reply ends the process with it.
             .kill_on_drop(true);
 
+        // Run in an empty directory of our own, not the host's: Claude Code tells the model its
+        // working directory and whether it is a git repository, and a project there becomes a
+        // competing identity ("a coding assistant for <that project>") against the system prompt.
+        let cwd = tempfile::Builder::new()
+            .prefix("ailoy-claude-cwd-")
+            .tempdir()
+            .context("failed to create a working directory for the claude CLI")?;
+        command.current_dir(cwd.path());
+
         Ok(Invocation {
             command,
             prompt,
             tools: tools.to_vec(),
             _system_file: system_file,
+            _cwd: cwd,
         })
     }
 }
@@ -311,6 +328,12 @@ impl InferLangModel for ClaudeCliModel {
                             Some("message_start") => {
                                 start_usage = inner["message"]["usage"].clone();
                                 calls.clear();
+                                // Drop any tool_use block left open by the previous message — one a
+                                // refusal cut off before its `content_block_stop`. Kept, its
+                                // half-written arguments would be taken by this message's next
+                                // `content_block_stop` (even a thinking block's) and surface as a
+                                // truncated tool call on a `tool_use` finish.
+                                tool_use = None;
                                 continue;
                             }
                             Some("content_block_start") => {
@@ -351,18 +374,19 @@ impl InferLangModel for ClaudeCliModel {
                                 if name == STRUCTURED_OUTPUT {
                                     structured_json = input;
                                 } else if let Some(name) = name.strip_prefix(TOOL_PREFIX) {
-                                    let arguments: serde_json::Value = if input.trim().is_empty() {
-                                        serde_json::json!({})
-                                    } else {
-                                        serde_json::from_str(&input).with_context(|| {
-                                            format!("the arguments of a call to {name}: {input}")
-                                        })?
-                                    };
+                                    // Emit the arguments as the CLI streamed them, unparsed (like
+                                    // the Anthropic API backend), so a call cut short before its
+                                    // JSON closed, by a safety refusal or a length limit, does not
+                                    // fail the turn here. Such a call is never emitted: only a
+                                    // message that ends at `tool_use` emits its calls, in the
+                                    // `message_delta` arm below.
+                                    let arguments =
+                                        if input.trim().is_empty() { "{}".to_owned() } else { input };
                                     calls.push(PartDelta::Function {
                                         id: Some(id),
-                                        function: PartDeltaFunction::WithParsedArgs {
+                                        function: PartDeltaFunction::WithStringArgs {
                                             name: name.to_owned(),
-                                            arguments: arguments.into(),
+                                            arguments,
                                         },
                                     });
                                 }
@@ -451,6 +475,9 @@ struct Invocation {
     /// The file holding the system prompt, removed when dropped; kept for as long as the
     /// process runs.
     _system_file: Option<tempfile::TempPath>,
+    /// The CLI's empty working directory, removed when dropped; kept for as long as the process
+    /// runs so the model never sees the host's own directory.
+    _cwd: tempfile::TempDir,
 }
 
 impl Invocation {
@@ -646,8 +673,8 @@ impl Content {
 ///
 /// Every turn is written the same way whether it is the latest or an earlier one,
 /// and starts a content block of its own, so the prompt of one call is the start of
-/// the next one's, block for block. (The CLI does not reuse it from the cache yet;
-/// see [`ClaudeCliModel`].)
+/// the next one's, block for block. The last block carries a cache breakpoint, so the
+/// next call reads this prompt back from the cache (see [`ClaudeCliModel`]).
 fn render_prompt(conversation: &[&Message]) -> anyhow::Result<Vec<serde_json::Value>> {
     // Tool results carry only the call id; the name comes from the call.
     let names: HashMap<&str, &str> = conversation
@@ -700,6 +727,20 @@ fn render_prompt(conversation: &[&Message]) -> anyhow::Result<Vec<serde_json::Va
             prompt.text("\n\n");
         }
         prompt.turn(turn, &names)?;
+    }
+    // A cache breakpoint on the transcript's last block, for the next call to read this prompt
+    // back from the cache (see `ClaudeCliModel`). The CLI puts one of its own after the
+    // transcript, and the API refuses a breakpoint with a longer ttl than one before it: with the
+    // default 5m here, the request fails with "a ttl='1h' cache_control block must not come after
+    // a ttl='5m' cache_control block", so the CLI's is 1h. With `1h` here the order holds whatever
+    // the CLI's ttl is.
+    if let Some(block) = prompt.blocks.last_mut()
+        && let Some(obj) = block.as_object_mut()
+    {
+        obj.insert(
+            "cache_control".to_owned(),
+            serde_json::json!({"type": "ephemeral", "ttl": "1h"}),
+        );
     }
     Ok(prompt.blocks)
 }
@@ -907,6 +948,68 @@ mod tests {
             .await
     }
 
+    /// The CLI runs in a fresh empty directory of ours, never the host process's own working
+    /// directory — so a project sitting there can't bleed into the model's environment context.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_cli_runs_in_its_own_empty_directory_not_the_host_s() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("claude");
+        let pwd_file = dir.path().join("pwd");
+        // Record where it was started, then drain stdin as the real CLI does.
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\npwd > '{}'\nexec cat > /dev/null\n",
+                pwd_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let model = ClaudeCliModel::new().with_program(program.to_string_lossy());
+        let messages = [Message::new(Role::User).with_contents([Part::text("Weather?")])];
+        // No reply is emitted, so infer errors — all we assert is where the CLI ran, and that
+        // the directory is gone once the call returns.
+        let _ = model
+            .infer(&messages, &[], &LangModelOptions::default())
+            .await;
+
+        let ran_in = std::fs::read_to_string(&pwd_file).expect("the CLI should have started");
+        let ran_in = ran_in.trim();
+        assert!(ran_in.contains("ailoy-claude-cwd-"), "ran in {ran_in}");
+        assert_ne!(
+            std::path::Path::new(ran_in),
+            std::env::current_dir().unwrap(),
+            "ran in the host's own working directory"
+        );
+        assert!(
+            !std::path::Path::new(ran_in).exists(),
+            "{ran_in} was left behind"
+        );
+    }
+
+    /// A program path is made absolute from the host's working directory, which the CLI does
+    /// not run in; a bare name is left to the PATH.
+    #[test]
+    fn a_program_path_is_resolved_from_the_host_s_directory() {
+        let messages = [Message::new(Role::User).with_contents([Part::text("Weather?")])];
+        let program = |model: ClaudeCliModel| {
+            let invocation = model
+                .invocation(&messages, &[], &LangModelOptions::default())
+                .unwrap();
+            invocation.command.as_std().get_program().to_owned()
+        };
+        let path = std::path::Path::new("bin").join("claude");
+        assert_eq!(
+            program(ClaudeCliModel::new().with_program(path.to_string_lossy())),
+            std::env::current_dir().unwrap().join(&path)
+        );
+        assert_eq!(program(ClaudeCliModel::new()), "claude");
+    }
+
     fn event(event: serde_json::Value) -> serde_json::Value {
         serde_json::json!({"type": "stream_event", "event": event})
     }
@@ -1015,6 +1118,102 @@ mod tests {
         assert_eq!(output.finish_reason, FinishReason::Stop {});
         assert_eq!(output.message.contents[0].as_text(), Some("Sunny."));
         assert!(output.message.tool_calls.is_none_or(|c| c.is_empty()));
+    }
+
+    /// A tool call the model is cut off from finishing — a safety refusal mid-arguments, so the
+    /// streamed JSON never closes — ends the run as a refusal, not a parse error, and leaves no
+    /// half-written call behind.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_tool_call_cut_short_by_a_refusal_is_a_refusal() {
+        let events = [
+            event(serde_json::json!({"type": "message_start",
+                "message": {"usage": {"input_tokens": 3, "output_tokens": 1}}})),
+            event(
+                serde_json::json!({"type": "content_block_start", "index": 0,
+                "content_block": {"type": "tool_use", "id": "toolu_1",
+                    "name": "mcp__ailoy__get_weather", "input": {}}}),
+            ),
+            // The arguments start to stream, then the model is cut off: the JSON never closes.
+            event(
+                serde_json::json!({"type": "content_block_delta", "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": "{\"city\": \"Seo"}}),
+            ),
+            event(serde_json::json!({"type": "content_block_stop", "index": 0})),
+            event(serde_json::json!({"type": "message_delta",
+                "delta": {"stop_reason": "refusal"}, "usage": {"output_tokens": 5}})),
+            serde_json::json!({"type": "result", "subtype": "success", "is_error": false,
+                "stop_reason": "refusal", "usage": {"input_tokens": 3, "output_tokens": 5}}),
+        ];
+        let output = try_replay(&events, &[weather()])
+            .await
+            .expect("a cut-off tool call must not error");
+        assert!(
+            matches!(output.finish_reason, FinishReason::Refusal { .. }),
+            "got {:?}",
+            output.finish_reason
+        );
+        assert!(output.message.tool_calls.is_none_or(|c| c.is_empty()));
+    }
+
+    /// A tool call a refusal cuts off mid-arguments (no `content_block_stop`) must not leak into the
+    /// next message: its half-written arguments would otherwise be taken by that message's next
+    /// `content_block_stop` — a thinking block's here — and surface as a truncated tool call that
+    /// fails to parse. Only the next message's own, complete call should remain.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refused_tool_call_does_not_leak_into_the_next_message() {
+        let events = [
+            event(serde_json::json!({"type": "message_start",
+                "message": {"usage": {"input_tokens": 3, "output_tokens": 1}}})),
+            event(
+                serde_json::json!({"type": "content_block_start", "index": 0,
+                "content_block": {"type": "tool_use", "id": "toolu_1",
+                    "name": "mcp__ailoy__get_weather", "input": {}}}),
+            ),
+            event(
+                serde_json::json!({"type": "content_block_delta", "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": "{\"city\": \"Seo"}}),
+            ),
+            // The refusal ends the block with no content_block_stop, leaving it half-written.
+            event(
+                serde_json::json!({"type": "message_delta", "delta": {"stop_reason": "refusal"}}),
+            ),
+            // A fresh message: a thinking block, then a complete tool call.
+            event(serde_json::json!({"type": "message_start",
+                "message": {"usage": {"input_tokens": 3, "output_tokens": 1}}})),
+            event(
+                serde_json::json!({"type": "content_block_start", "index": 0,
+                "content_block": {"type": "thinking", "thinking": ""}}),
+            ),
+            event(serde_json::json!({"type": "content_block_stop", "index": 0})),
+            event(
+                serde_json::json!({"type": "content_block_start", "index": 1,
+                "content_block": {"type": "tool_use", "id": "toolu_2",
+                    "name": "mcp__ailoy__get_weather", "input": {}}}),
+            ),
+            event(
+                serde_json::json!({"type": "content_block_delta", "index": 1,
+                "delta": {"type": "input_json_delta", "partial_json": "{\"city\": \"Busan\"}"}}),
+            ),
+            event(serde_json::json!({"type": "content_block_stop", "index": 1})),
+            event(serde_json::json!({"type": "message_delta",
+                "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 5}})),
+        ];
+        let output = replay(&events, &[weather()]).await;
+        assert_eq!(output.finish_reason, FinishReason::ToolCall {});
+        let calls: Vec<_> = output
+            .message
+            .tool_calls
+            .iter()
+            .flatten()
+            .filter_map(Part::as_function)
+            .map(|(_, name, args)| (name.to_owned(), args.clone()))
+            .collect();
+        assert_eq!(
+            calls,
+            [("get_weather".into(), crate::to_value!({"city": "Busan"}))]
+        );
     }
 
     /// A run of two requests reports the second's usage, not the sum in `result`. The input
@@ -1186,5 +1385,48 @@ mod tests {
         let model =
             ClaudeCliModel::new().with_program(dir.path().join("missing").to_str().unwrap());
         assert!(!model.logged_in());
+    }
+
+    /// The blocks that carry a `cache_control` breakpoint, with their index.
+    fn cache_points(blocks: &[serde_json::Value]) -> Vec<(usize, &serde_json::Value)> {
+        blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| b.get("cache_control").map(|c| (i, c)))
+            .collect()
+    }
+
+    #[test]
+    fn a_cache_breakpoint_sits_on_the_transcript_tail() {
+        let messages = [
+            Message::new(Role::User).with_contents([Part::text("map the site")]),
+            Message::new(Role::Assistant).with_tool_calls([Part::function(
+                "c1",
+                "shell",
+                serde_json::json!({"cmd": "curl https://example.test"}),
+            )]),
+            Message::new(Role::Tool)
+                .with_id("c1")
+                .with_contents([Part::text("<html>…</html>")]),
+            Message::new(Role::User).with_contents([Part::text("now test the login")]),
+        ];
+        let blocks = render_prompt(&messages.iter().collect::<Vec<_>>()).unwrap();
+        let points = cache_points(&blocks);
+        // Exactly one breakpoint, on the last block, so the next call reads this transcript back.
+        assert_eq!(points.len(), 1, "one cache breakpoint");
+        assert_eq!(points[0].0, blocks.len() - 1, "on the last block");
+        assert_eq!(
+            *points[0].1,
+            serde_json::json!({"type": "ephemeral", "ttl": "1h"})
+        );
+    }
+
+    #[test]
+    fn a_single_turn_gets_one_breakpoint_on_its_last_block() {
+        let messages = [Message::new(Role::User).with_contents([Part::text("hello")])];
+        let blocks = render_prompt(&messages.iter().collect::<Vec<_>>()).unwrap();
+        let points = cache_points(&blocks);
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].0, blocks.len() - 1);
     }
 }

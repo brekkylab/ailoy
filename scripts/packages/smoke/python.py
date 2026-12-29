@@ -132,7 +132,7 @@ async def main():
         volume = await client.create_volume()
         await volume.write_file("from-host.txt", "by volume")
         sandbox = await client.create_sandbox(
-            "alpine:latest", volumes=[virtx.SandboxVolume(volume=volume, path="/host")]
+            "alpine:latest", volumes=[virtx.VolumeMount("/host", volume)]
         )
         agent = await ailoy.AgentBuilder("fake/model").sandbox(sandbox).build()
         cmd = "uname -m; cat /host/from-host.txt; echo written > /host/from-vm.txt"

@@ -25,7 +25,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "virtx", specifier = ">=0.3.0,<0.4" }]
+requires-dist = [{ name = "virtx", specifier = ">=0.4.0,<0.5" }]
 
 [package.metadata.requires-dev]
 dev = [
@@ -45,11 +45,11 @@ wheels = [
 
 [[package]]
 name = "virtx"
-version = "0.3.0"
+version = "0.4.0"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/eb/21/c680324ccffedbf0fc1f7ef689e42e247f13c3350c212552e33f22d085b7/virtx-0.3.0-py3-none-macosx_11_0_arm64.whl", hash = "sha256:fc6def4d853433ec603d92ae8fb6a27c46b237ea720385f79a787bc7d3bccafa", size = 5112997, upload-time = "2026-12-04T14:45:05.732Z" },
-    { url = "https://files.pythonhosted.org/packages/01/b9/6f1b544e707ae04b3eeb08b3587b191039491bb5ebcd66fba7414bb82e2c/virtx-0.3.0-py3-none-manylinux_2_28_aarch64.whl", hash = "sha256:e239a53cbea8a4a988dfb1b85aaf6ca94feb79b6393171200b90f8d34a521213", size = 5669950, upload-time = "2026-12-04T14:45:07.45Z" },
-    { url = "https://files.pythonhosted.org/packages/b6/3b/7ba71c4c2a07fa80dbb66389b6cfed2d3e75ea73f1c288687a137f3b897a/virtx-0.3.0-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:3713b5ace170fc45309f1fa75909603f62679d5ff3f9eca29137373dd2839205", size = 5666801, upload-time = "2026-12-04T14:45:08.787Z" },
-    { url = "https://files.pythonhosted.org/packages/c3/8a/afa2812e2af92aae1ee05569a399eb3ce7c43d55896342e63a42abeccd47/virtx-0.3.0-py3-none-win_amd64.whl", hash = "sha256:4b3c36e373d55d93dce7e184abc5fa18153aef999387bf1f41887f0e85fb2537", size = 4881378, upload-time = "2026-12-04T14:45:10.134Z" },
+    { url = "https://files.pythonhosted.org/packages/09/18/bf01f4678892e6ccdd1b2564df79d80813b76a84f8507b9a104fae03c2f9/virtx-0.4.0-py3-none-macosx_11_0_arm64.whl", hash = "sha256:bc839519ddc03f9205edab0980d8cc6796966698bb0834fec50323c41f7b4ee3", size = 5173345, upload-time = "2026-12-28T11:27:51.027Z" },
+    { url = "https://files.pythonhosted.org/packages/4d/d6/04dfcaa687db24838c57f6bddf6199bcf14d83987574304aec92d0d9a393/virtx-0.4.0-py3-none-manylinux_2_28_aarch64.whl", hash = "sha256:92efb9397383d000f586fecc57f8f854a4f75b5bc23b61ff2f5645df55fe7f14", size = 5738738, upload-time = "2026-12-28T11:27:52.525Z" },
+    { url = "https://files.pythonhosted.org/packages/da/7d/7eeff85a05249e1588a85d4cc2f88b1274a8de8c0fc5f14ff876a7e4739a/virtx-0.4.0-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:875ea314eecb33f9cb3e6bb25f6c9484d150225fa97db84846a261fe3ad19d03", size = 5725926, upload-time = "2026-12-28T11:27:54.295Z" },
+    { url = "https://files.pythonhosted.org/packages/1a/4d/64db48dd4bd39abf35771741423e3fd7a2a577aaeaca806a312d8f050468/virtx-0.4.0-py3-none-win_amd64.whl", hash = "sha256:2380061c0bad26a600ff291907576e758bc0e2eecf873363345b646529323489", size = 4944088, upload-time = "2026-12-28T11:27:55.688Z" },
 ]

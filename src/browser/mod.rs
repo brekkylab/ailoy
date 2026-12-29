@@ -1166,7 +1166,7 @@ mod tests {
     }
 
     /// A headless Chrome on its own profile, which asks nobody: `AILOY_TEST_CHROME` names the
-    /// binary, macOS's Chrome by default.
+    /// binary, and without it the browser `Browser::isolated` would find is used.
     struct TestChrome {
         child: std::process::Child,
         dir: tempfile::TempDir,
@@ -1174,9 +1174,13 @@ mod tests {
 
     impl TestChrome {
         fn start() -> Self {
-            let binary = std::env::var("AILOY_TEST_CHROME").unwrap_or_else(|_| {
-                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".into()
-            });
+            let binary = std::env::var_os("AILOY_TEST_CHROME")
+                .map(std::path::PathBuf::from)
+                .or_else(isolated::installed)
+                .expect(
+                    "no Chromium-based browser is installed here (Chrome, Chromium, Edge or \
+                     Brave): set AILOY_TEST_CHROME to one",
+                );
             let dir = tempfile::tempdir().unwrap();
             // Downloads land in the profile, not the downloads folder of whoever runs this.
             let downloads = dir.path().join("downloads");

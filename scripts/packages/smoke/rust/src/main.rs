@@ -16,7 +16,7 @@ use ailoy::{
 };
 use futures::StreamExt as _;
 use serde_json::{Value, json};
-use virtx::{Client, Files as _, SandboxCreateArgs};
+use virtx::{Client, Files as _, SandboxCreateArgs, VolumeMount};
 
 fn want(name: &str) -> bool {
     std::env::var(name).as_deref() == Ok("1")
@@ -172,7 +172,7 @@ async fn main() -> anyhow::Result<()> {
         }
         let volume = client.create_volume(None::<String>).await?;
         volume.write_file("from-host.txt", "by volume", None).await?;
-        let args = SandboxCreateArgs::new("alpine:latest").volume(volume.name(), "/host");
+        let args = SandboxCreateArgs::new("alpine:latest").volume(VolumeMount::new("/host").volume(volume.name()));
         let sandbox = client.create_sandbox(&args).await?;
         let mut agent = AgentBuilder::new("fake/model").sandbox(sandbox.clone()).build().await?;
         let cmd = "uname -m; cat /host/from-host.txt; echo written > /host/from-vm.txt";
