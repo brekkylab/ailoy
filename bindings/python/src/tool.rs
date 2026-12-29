@@ -135,8 +135,11 @@ fn context_of(env: ToolEnv<'_>) -> Option<Py<PyAny>> {
         .map(|c| Python::attach(|py| c.0.clone_ref(py)))
 }
 
+/// The reason a call is refused with when a pre-hook fails.
+const FAILED: &str = "a hook failed";
+
 /// A Python callable asked before each tool call runs. One that raises, or returns something that
-/// is not a verdict, refuses the call.
+/// is not a verdict, refuses the call with [`FAILED`], since the error may hold a secret.
 pub struct PyPreHook(Arc<Py<PyAny>>);
 
 impl PyPreHook {
@@ -152,8 +155,9 @@ impl ToolPreHook for PyPreHook {
         let context = context_of(env);
         async move {
             match call_pre(cb, call, context).await {
-                Ok(Some(reason)) | Err(reason) => ToolVerdict::Deny(reason),
+                Ok(Some(reason)) => ToolVerdict::Deny(reason),
                 Ok(None) => ToolVerdict::Allow,
+                Err(_) => ToolVerdict::Deny(FAILED.to_owned()),
             }
         }
         .boxed()

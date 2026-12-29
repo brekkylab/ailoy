@@ -21,7 +21,9 @@ use ailoy::{
 use futures::{FutureExt as _, future::BoxFuture};
 use napi::{
     Env, JsValue, Status, ValueType,
-    bindgen_prelude::{FnArgs, FromNapiValue, Promise, Unknown},
+    bindgen_prelude::{
+        FnArgs, FromNapiValue, Function, JsObjectValue, Object, Promise, ToNapiValue, Unknown,
+    },
     sys,
     threadsafe_function::ThreadsafeFunction,
 };
@@ -89,23 +91,70 @@ pub fn reason(error: napi::Error) -> String {
         .to_string()
 }
 
-/// The run's context — what `run`/`runStream` were given — kept as JSON for a hook to read.
-pub struct Context(pub Value);
+/// The run's context, which `run` and `runStream` were given, as the text `JSON.stringify` makes of
+/// it. Each hook gets its own `JSON.parse` of that, or `null` when the run was given none.
+#[derive(Clone)]
+pub struct Context(Arc<str>);
 
-/// `env`'s context as a [`Context`] holds it, or `null` when the run was given none.
-fn context_of(env: ToolEnv<'_>) -> Value {
-    env.context::<Context>()
-        .map(|c| c.0.clone())
-        .unwrap_or(Value::Null)
+impl Context {
+    /// `value` as a [`Context`], or `INVALID_ARG` when JSON cannot hold it.
+    pub fn new(env: &Env, value: Unknown<'_>) -> error::Result<Self> {
+        let not_one = |reason: &str| error::invalid(format!("not a run context: {reason}"));
+        let text = json_method(env, "stringify", value).map_err(|e| not_one(&e.reason))?;
+        // `undefined`, for a function or a symbol.
+        if text.get_type().map_err(|e| not_one(&e.reason))? != ValueType::String {
+            return Err(not_one("JSON has no form for it"));
+        }
+        let text = unsafe { text.cast::<String>() }.map_err(|e| not_one(&e.reason))?;
+        Ok(Self(text.into()))
+    }
+
+    fn of(env: ToolEnv<'_>) -> Self {
+        let context = env.context::<Self>().cloned();
+        context.unwrap_or_else(|| Self("null".into()))
+    }
+}
+
+impl ToNapiValue for Context {
+    unsafe fn to_napi_value(env: sys::napi_env, val: Self) -> napi::Result<sys::napi_value> {
+        let env = Env::from_raw(env);
+        let text = env.create_string(&val.0)?.to_unknown();
+        Ok(json_method(&env, "parse", text)?.raw())
+    }
+}
+
+/// `JSON[method](value)`.
+fn json_method<'env>(
+    env: &'env Env,
+    method: &str,
+    value: Unknown<'env>,
+) -> napi::Result<Unknown<'env>> {
+    let json: Object = env.get_global()?.get_named_property("JSON")?;
+    let method: Function<Unknown, Unknown> = json.get_named_property(method)?;
+    method.call(value)
 }
 
 /// What `ToolVerdict.allow()` and `ToolVerdict.deny(reason)` make: `'allow'` or `{ deny: reason }`.
 /// Anything else a pre-hook returns fails to read as one, which refuses the call.
 #[derive(serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "lowercase", try_from = "Value")]
 pub enum Verdict {
     Allow,
     Deny(String),
+}
+
+impl TryFrom<Value> for Verdict {
+    type Error = &'static str;
+
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        let field = value.as_object().filter(|fields| fields.len() == 1);
+        let reason = field.and_then(|fields| fields.get("deny")?.as_str());
+        match (value.as_str(), reason) {
+            (Some("allow"), _) => Ok(Verdict::Allow),
+            (_, Some(reason)) => Ok(Verdict::Deny(reason.to_owned())),
+            _ => Err("not a ToolVerdict"),
+        }
+    }
 }
 
 /// A pre-hook's say over a tool call: allow it, or deny it with a reason the model gets as the
@@ -130,9 +179,9 @@ impl JsToolVerdict {
 
 /// Called with `(call, context)`; returns a `ToolVerdict`, or nothing to allow.
 pub type PreCallback = ThreadsafeFunction<
-    FnArgs<(Json<ToolCall>, Json<Value>)>,
+    FnArgs<(Json<ToolCall>, Context)>,
     Returned<Option<Verdict>>,
-    FnArgs<(Json<ToolCall>, Json<Value>)>,
+    FnArgs<(Json<ToolCall>, Context)>,
     Status,
     false,
     true,
@@ -140,16 +189,19 @@ pub type PreCallback = ThreadsafeFunction<
 
 /// Called with `(call, result, context)`; returns a replacement message, or nothing to keep it.
 pub type PostCallback = ThreadsafeFunction<
-    FnArgs<(Json<ToolCall>, Json<Message>, Json<Value>)>,
+    FnArgs<(Json<ToolCall>, Json<Message>, Context)>,
     Returned<Option<Message>>,
-    FnArgs<(Json<ToolCall>, Json<Message>, Json<Value>)>,
+    FnArgs<(Json<ToolCall>, Json<Message>, Context)>,
     Status,
     false,
     true,
 >;
 
+/// The reason a call is refused with when a pre-hook fails.
+const FAILED: &str = "a hook failed";
+
 /// A JavaScript function asked before each tool call runs. One that throws, or returns something
-/// that is not a verdict, refuses the call.
+/// that is not a verdict, refuses the call with [`FAILED`], since the error may hold a secret.
 pub struct JsPreHook(Arc<PreCallback>);
 
 impl JsPreHook {
@@ -162,11 +214,12 @@ impl ToolPreHook for JsPreHook {
     fn before(&self, call: &ToolCall, env: ToolEnv<'_>) -> BoxFuture<'static, ToolVerdict> {
         let cb = self.0.clone();
         let call = call.clone();
-        let context = context_of(env);
+        let context = Context::of(env);
         async move {
             match call_pre(&cb, call, context).await {
-                Ok(Some(Verdict::Deny(reason))) | Err(reason) => ToolVerdict::Deny(reason),
+                Ok(Some(Verdict::Deny(reason))) => ToolVerdict::Deny(reason),
                 Ok(Some(Verdict::Allow) | None) => ToolVerdict::Allow,
+                Err(_) => ToolVerdict::Deny(FAILED.to_owned()),
             }
         }
         .boxed()
@@ -192,7 +245,7 @@ impl ToolPostHook for JsPostHook {
     ) -> BoxFuture<'static, Message> {
         let cb = self.0.clone();
         let call = call.clone();
-        let context = context_of(env);
+        let context = Context::of(env);
         async move {
             match call_post(&cb, call.clone(), result.clone(), context).await {
                 Ok(Some(message)) => message,
@@ -207,9 +260,9 @@ impl ToolPostHook for JsPostHook {
 async fn call_pre(
     cb: &PreCallback,
     call: ToolCall,
-    context: Value,
+    context: Context,
 ) -> Result<Option<Verdict>, String> {
-    cb.call_async_catch((Json(call), Json(context)).into())
+    cb.call_async_catch((Json(call), context).into())
         .await
         .map_err(reason)?
         .settle()
@@ -220,9 +273,9 @@ async fn call_post(
     cb: &PostCallback,
     call: ToolCall,
     result: Message,
-    context: Value,
+    context: Context,
 ) -> Result<Option<Message>, String> {
-    cb.call_async_catch((Json(call), Json(result), Json(context)).into())
+    cb.call_async_catch((Json(call), Json(result), context).into())
         .await
         .map_err(reason)?
         .settle()

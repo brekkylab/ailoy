@@ -30,7 +30,7 @@ use crate::{
     console,
     convert::{Query, from_py, to_py},
     error::{self, AiloyError},
-    tool,
+    registry, tool,
 };
 
 /// A value let go of on the binding's runtime: what an agent or a turn's stream holds may let
@@ -115,6 +115,7 @@ impl PyAgentBuilder {
     /// Ask `hook` whether each tool call runs. Hooks are asked in the order added, and the first to
     /// return `ToolVerdict.deny(reason)`, or to raise, refuses the call.
     fn tool_pre_hook<'py>(slf: PyRef<'py, Self>, hook: Py<PyAny>) -> PyResult<PyRef<'py, Self>> {
+        registry::ensure_callable(slf.py(), &hook, "a hook")?;
         Self::update(slf, |b| {
             Ok(b.tool_pre_hook(Arc::new(tool::PyPreHook::new(hook))))
         })
@@ -123,6 +124,7 @@ impl PyAgentBuilder {
     /// Pass each tool call's result through `hook` before it reaches the history, in the order
     /// added. One that returns `None` keeps the result, and one that raises withholds it.
     fn tool_post_hook<'py>(slf: PyRef<'py, Self>, hook: Py<PyAny>) -> PyResult<PyRef<'py, Self>> {
+        registry::ensure_callable(slf.py(), &hook, "a hook")?;
         Self::update(slf, |b| {
             Ok(b.tool_post_hook(Arc::new(tool::PyPostHook::new(hook))))
         })

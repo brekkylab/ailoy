@@ -733,6 +733,9 @@ test('a pre-hook that denies, throws or returns anything else refuses the call',
     async () => {
       throw new Error('broken')
     },
+    () => ({ allow: undefined }),
+    async () => ({ allow: null }),
+    () => ({ deny: 'no', allow: true }),
     () => ({ reason: 'not a verdict' }),
     async () => ({ reason: 'not a verdict' }),
     () => ({}),
@@ -744,11 +747,12 @@ test('a pre-hook that denies, throws or returns anything else refuses the call',
     const { ran, text } = await gated(t, hook)
     assert.equal(ran, false, String(hook))
     assert.match(text, /the call to 'add' was refused: /)
+    assert.doesNotMatch(text, /broken/) // what a hook throws may hold a secret
   }
 })
 
 test('a post-hook that returns nothing keeps the result, and one that fails withholds it', async (t) => {
-  const withheld = "error: tool 'add' ran, but a hook failed on its result, which is withheld"
+  const withheld = "error: a hook failed on the result of 'add', which is withheld"
   const cases = [
     [() => {}, { type: 'value', value: 5 }],
     [async () => null, { type: 'value', value: 5 }],
@@ -782,15 +786,18 @@ test('a post-hook that returns nothing keeps the result, and one that fails with
   }
 })
 
-test('runStream hands a hook its context, and null without one', async (t) => {
+test('runStream hands each hook the call and the context, and null without one', async (t) => {
   const server = await fakeModel()
   t.after(() => server.close())
   serve('fake', server)
   const seen = []
   const agent = await new AgentBuilder('fake/model')
     .tool(registerTool(ADD, ({ a, b }) => a + b))
-    .toolPreHook((_call, context) => {
-      seen.push(context)
+    .toolPreHook((call, context) => {
+      seen.push(['pre', call.name, call.args, context])
+    })
+    .toolPostHook((call, _result, context) => {
+      seen.push(['post', call.name, call.args, context])
     })
     .build()
   try {
@@ -798,7 +805,45 @@ test('runStream hands a hook its context, and null without one', async (t) => {
       for await (const _ of agent.runStream('what is 2 + 3?', options)) {
       }
     }
-    assert.deepEqual(seen, [{ budget: 5 }, null, null])
+    const args = { a: 2, b: 3 }
+    const both = (context) => [
+      ['pre', 'add', args, context],
+      ['post', 'add', args, context],
+    ]
+    assert.deepEqual(seen, [...both({ budget: 5 }), ...both(null), ...both(null)])
+  } finally {
+    await agent.close()
+  }
+})
+
+test('a hook gets the context as JSON has it, and run rejects one JSON cannot hold', async (t) => {
+  const server = await fakeModel()
+  t.after(() => server.close())
+  serve('fake', server)
+  let seen
+  const agent = await new AgentBuilder('fake/model')
+    .tool(registerTool(ADD, ({ a, b }) => a + b))
+    .toolPreHook((_call, context) => {
+      seen = context
+    })
+    .build()
+  try {
+    const contexts = [
+      { org: 1767000000000, at: new Date(0), missing: undefined, f() {}, url: new URL('http://x/') },
+      [1, 'two', null],
+      'a string',
+      null,
+    ]
+    for (const context of contexts) {
+      for await (const _ of agent.run('what is 2 + 3?', { context })) {
+      }
+      assert.deepEqual(seen, JSON.parse(JSON.stringify(context)))
+    }
+    const cycle = {}
+    cycle.self = cycle
+    for (const context of [cycle, { n: 1n }, () => {}]) {
+      assert.throws(() => agent.run('what is 2 + 3?', { context }), { code: 'INVALID_ARG' })
+    }
   } finally {
     await agent.close()
   }

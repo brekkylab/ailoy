@@ -604,6 +604,7 @@ async def test_a_pre_hook_that_denies_raises_or_returns_anything_else_refuses_th
         ran, said = await gated(hook)
         assert not ran
         assert any("the call to 'weather' was refused: " in text for text in said)
+        assert not any("broken" in text for text in said)  # what a hook raises may hold a secret
 
 
 async def test_a_post_hook_that_returns_nothing_keeps_the_result_and_one_that_fails_withholds_it():
@@ -613,7 +614,7 @@ async def test_a_post_hook_that_returns_nothing_keeps_the_result_and_one_that_fa
     async def raises_later(call, result, context):
         raise RuntimeError("broken")
 
-    withheld = "error: tool 'weather' ran, but a hook failed on its result, which is withheld"
+    withheld = "error: a hook failed on the result of 'weather', which is withheld"
     for hook, expected in [
         (lambda call, result, context: None, {"type": "value", "value": "sunny"}),
         (raises, {"type": "text", "text": withheld}),
@@ -626,18 +627,30 @@ async def test_a_post_hook_that_returns_nothing_keeps_the_result_and_one_that_fa
         assert outputs[1]["message"]["contents"] == [expected]
 
 
-async def test_run_stream_hands_a_hook_the_very_context_object():
+async def test_run_stream_hands_each_hook_the_call_and_the_very_context_object():
     seen = []
 
-    async def note(call, context):
-        seen.append(context)
+    async def before(call, context):
+        seen.append(("pre", call["name"], call["args"], context))
+        return ToolVerdict.allow()
+
+    async def after(call, result, context):
+        seen.append(("post", call["name"], call["args"], context))
 
     desc = tool("weather", lambda city=None: "sunny")
     context = object()
     for given in [{"context": context}, {}]:
-        agent = await AgentBuilder(MODEL).tool(desc).tool_pre_hook(note).build()
+        builder = AgentBuilder(MODEL).tool(desc).tool_pre_hook(before).tool_post_hook(after)
+        agent = await builder.build()
         async for _ in agent.run_stream('weather {"city": "Paris"}', **given):
             pass
-    assert len(seen) == 2
-    assert seen[0] is context
-    assert seen[1] is None
+    args = {"city": "Paris"}
+    assert seen == [
+        (hook, "weather", args, given) for given in (context, None) for hook in ("pre", "post")
+    ]
+
+
+def test_a_hook_has_to_be_callable():
+    for add in [AgentBuilder(MODEL).tool_pre_hook, AgentBuilder(MODEL).tool_post_hook]:
+        with pytest.raises(ValueError, match="a hook has to be callable"):
+            add(42)

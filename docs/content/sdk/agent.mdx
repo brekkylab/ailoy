@@ -183,7 +183,7 @@ agent.history: Array<Message>   // getter
 fn history(&self) -> &[Message]
 ```
 
-The agent's whole state is the public field `agent.state`, an `AgentState` with `history`, `sandbox` and `last_input_tokens`. `context_manager()` and `set_context_manager(Option<ContextManager>)` read and change the context manager between turns.
+The agent's whole state is the public field `agent.state`, an `AgentState` with `history`, `sandbox` and `last_input_tokens`. The agent's [hooks](/docs/guides/tools/#hooks) are not part of it: they stay when you replace it. `context_manager()` and `set_context_manager(Option<ContextManager>)` read and change the context manager between turns.
 
 </TabItem>
 </Tabs>

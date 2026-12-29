@@ -427,7 +427,7 @@ impl JsAgent {
         }
     }
 
-    fn start(&self, query: Message, mode: Mode, context: Option<Value>) -> JsAgentRun {
+    fn start(&self, query: Message, mode: Mode, context: Option<tool::Context>) -> JsAgentRun {
         JsAgentRun::new(
             turn(self.agent.clone(), query, mode, context),
             self.runtime.clone(),
@@ -439,8 +439,8 @@ fn closed() -> napi::Error<String> {
     error::ailoy("this agent has been closed")
 }
 
-/// The `context` field of a run's options, as the JSON a hook reads, or `None` when absent.
-fn run_context(env: &Env, options: Option<Unknown<'_>>) -> Result<Option<Value>> {
+/// The `context` field of a run's options, or `None` when absent.
+fn run_context(env: &Env, options: Option<Unknown<'_>>) -> Result<Option<tool::Context>> {
     let Some(options) = object(options, "options")? else {
         return Ok(None);
     };
@@ -448,7 +448,7 @@ fn run_context(env: &Env, options: Option<Unknown<'_>>) -> Result<Option<Value>>
         .get::<Unknown>("context")
         .map_err(|e| invalid(e.reason))?
     {
-        Some(context) => Ok(Some(from_js(env, context, "a run context")?)),
+        Some(context) => Ok(Some(tool::Context::new(env, context)?)),
         None => Ok(None),
     }
 }
@@ -473,7 +473,7 @@ fn turn(
     agent: Held,
     query: Message,
     mode: Mode,
-    context: Option<Value>,
+    context: Option<tool::Context>,
 ) -> BoxStream<'static, Result<Item>> {
     async_stream::stream! {
         let mut guard = agent.lock_owned().await;
@@ -481,7 +481,7 @@ fn turn(
             yield Err(closed());
             return;
         };
-        let context = context.map(|c| Arc::new(tool::Context(c)) as Arc<dyn Any + Send + Sync>);
+        let context = context.map(|c| Arc::new(c) as Arc<dyn Any + Send + Sync>);
         match mode {
             Mode::Messages => {
                 let mut stream = match context {

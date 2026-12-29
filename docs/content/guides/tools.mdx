@@ -271,10 +271,12 @@ A hook lets your program watch each tool call the agent makes, refuse it, or rew
 
 A hook may be async (Python), return a promise (Node.js), or return a `BoxFuture` (Rust). In Rust you implement the `ToolPreHook` or `ToolPostHook` trait and add it as an `Arc<dyn …>`.
 
-A pre-hook that throws, or returns something that is not a verdict, refuses the call. A post-hook that throws, or returns something that is not a message, withholds the result: the model gets an error saying that a hook failed, without the result or the reason.
+A pre-hook that throws, or returns something that is not a verdict, refuses the call. A post-hook that throws, or returns something that is not a message, withholds the result. Either way the model is told only that a hook failed, not why, since the error may hold something it should not see.
+
+In Python and Node.js, a hook gets copies of the call and the result. Changing one in place has no effect, so return the new message instead. In Node.js, an integer past 4,294,967,295 in either is a `BigInt`: compare it with `1767000000000n`, and give `JSON.stringify` a function that turns it into text.
 
 :::note
-A hook that only records results withholds them too when it fails. Catch its errors in the hook, to log them and let the result through.
+Nothing logs what a failed hook threw, and a hook that only records results withholds them too when it fails. Catch its errors in the hook, to log them and let the result through.
 :::
 
 ### Gate tool calls
@@ -304,7 +306,7 @@ async for output in agent.run("When does order A-1001 arrive?", context={"allow"
 <TabItem label="Node.js" icon="seti:javascript">
 
 ```js
-import { ToolVerdict } from '@brekkylab/ailoy'
+const { ToolVerdict } = require('@brekkylab/ailoy')
 
 const gate = (call, context) =>
   (context?.allow ?? []).includes(call.name)
@@ -363,7 +365,7 @@ let mut stream = agent.run_with_ctx("When does order A-1001 arrive?", allow);
 A context is a value you pass with one turn, which every hook is handed. Use it to decide by what the turn is for, such as who asked, what is in scope or a budget, instead of building a new agent each time. A turn without one hands the hook `None` (Python, Rust) or `null` (Node.js).
 
 - **Python**: `run(query, context=...)`. The hook gets the same object.
-- **Node.js**: `run(query, { context })`. The hook gets a copy, made as JSON. A hook that needs a live object, such as a connection, closes over it instead.
+- **Node.js**: `run(query, { context })`. The hook gets a copy, as `JSON.parse(JSON.stringify(context))` makes it, and `run` throws when JSON cannot hold the context. A hook that needs a live object, such as a connection, closes over it instead.
 - **Rust**: `run_with_ctx(query, context)`, with the context in an `Arc`. The hook reads it with `env.context::<T>()`, and so does a tool built with [`ToolFunc::new`](/docs/sdk/tools/#write-the-function).
 
 A Python or Node.js tool function is not handed the context, only the arguments.
@@ -390,7 +392,8 @@ agent = await AgentBuilder("anthropic/claude-haiku-5-5").tool(desc).tool_post_ho
 
 ```js
 const redact = (call, result, context) => {
-  if (JSON.stringify(result.contents).includes('secret')) {
+  const text = JSON.stringify(result.contents, (_, v) => (typeof v === 'bigint' ? `${v}` : v))
+  if (text.includes('secret')) {
     return { ...result, contents: [{ type: 'text', text: '[redacted]' }] }
   }
 }

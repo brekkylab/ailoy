@@ -24,11 +24,12 @@ fn descs_to_py(py: Python<'_>, descs: &[ToolDesc]) -> PyResult<Py<PyAny>> {
     Ok(to_py(py, &descs)?.unbind())
 }
 
-fn ensure_callable(py: Python<'_>, func: &Py<PyAny>) -> PyResult<()> {
+/// `ValueError` saying that `what` has to be callable, unless `func` is.
+pub fn ensure_callable(py: Python<'_>, func: &Py<PyAny>, what: &str) -> PyResult<()> {
     if func.bind(py).is_callable() {
         Ok(())
     } else {
-        Err(PyValueError::new_err("a tool's func has to be callable"))
+        Err(PyValueError::new_err(format!("{what} has to be callable")))
     }
 }
 
@@ -36,7 +37,7 @@ fn ensure_callable(py: Python<'_>, func: &Py<PyAny>) -> PyResult<()> {
 /// [`crate::tool`] for how `func` is called.
 #[pyfunction]
 fn set_tool_provider(py: Python<'_>, name: String, func: Py<PyAny>) -> PyResult<()> {
-    ensure_callable(py, &func)?;
+    ensure_callable(py, &func, "a tool's func")?;
     set_tool_provider_rs(name, tool_func(func));
     Ok(())
 }
@@ -54,7 +55,7 @@ fn remove_tool_provider(name: String) -> bool {
 #[pyfunction]
 fn register_tool<'py>(desc: Bound<'py, PyAny>, func: Py<PyAny>) -> PyResult<Bound<'py, PyAny>> {
     let py = desc.py();
-    ensure_callable(py, &func)?;
+    ensure_callable(py, &func, "a tool's func")?;
     let parsed: ToolDesc = from_py(&desc, "a tool description")?;
     set_tool_provider_rs(parsed.name.clone(), tool_func(func));
     to_py(py, &parsed)
