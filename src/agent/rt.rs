@@ -47,6 +47,13 @@ pub struct Agent {
 
     tools: HashMap<String, ToolFunc>,
 
+    /// Asked, in order, whether each tool call runs; the first to deny stops it. These and the
+    /// post-hooks are the agent's own, so they hold when `state` is replaced.
+    tool_pre_hooks: Vec<Arc<dyn ToolPreHook>>,
+
+    /// Each tool result passes through these, in order, before it reaches the history.
+    tool_post_hooks: Vec<Arc<dyn ToolPostHook>>,
+
     pub state: AgentState,
 
     /// Cuts old tool results out of the history as a turn begins, once a call's input has
@@ -130,6 +137,8 @@ impl Agent {
             options: spec.model_options.unwrap_or_default(),
             tool_descs,
             tools,
+            tool_pre_hooks: std::mem::take(&mut state.tool_pre_hooks),
+            tool_post_hooks: std::mem::take(&mut state.tool_post_hooks),
             state,
             context_manager: None,
         })
@@ -390,8 +399,8 @@ impl Agent {
         context: Option<Arc<dyn Any + Send + Sync>>,
     ) -> BoxStream<'static, anyhow::Result<Message>> {
         let sandbox = self.state.sandbox.clone();
-        let pre_hooks = self.state.tool_pre_hooks.clone();
-        let post_hooks = self.state.tool_post_hooks.clone();
+        let pre_hooks = self.tool_pre_hooks.clone();
+        let post_hooks = self.tool_post_hooks.clone();
         calls
             .iter()
             .filter_map(Part::as_function)
@@ -877,40 +886,6 @@ mod tests {
             .count()
     }
 
-    /// Refuses `shot` and marks every result it lets through.
-    struct RefuseShot;
-
-    impl ToolPreHook for RefuseShot {
-        fn before(
-            &self,
-            call: &ToolCall,
-            _env: ToolEnv<'_>,
-        ) -> futures::future::BoxFuture<'static, ToolVerdict> {
-            let refused = call.name == "shot";
-            Box::pin(async move {
-                if refused {
-                    ToolVerdict::Deny("not on this task".into())
-                } else {
-                    ToolVerdict::Allow
-                }
-            })
-        }
-    }
-
-    impl ToolPostHook for RefuseShot {
-        fn after(
-            &self,
-            _call: &ToolCall,
-            mut result: Message,
-            _env: ToolEnv<'_>,
-        ) -> futures::future::BoxFuture<'static, Message> {
-            Box::pin(async move {
-                result.contents.insert(0, Part::text("[after]"));
-                result
-            })
-        }
-    }
-
     /// Each tool result of `history` by its call id, as its parts' debug form.
     fn results_by_id(history: &[Message]) -> HashMap<String, String> {
         history
@@ -920,27 +895,73 @@ mod tests {
             .collect()
     }
 
+    /// The built agent has the builder's hooks: the refused tool never starts and its refusal
+    /// skips the post-hook, while a call that failed still goes through it.
     #[tokio::test]
-    async fn test_a_hook_refuses_a_call_without_running_it_and_rewrites_the_others() {
-        let (_model, spec) = scripted(
-            "test-agent-hook",
-            [calls(&[("c1", "echo"), ("c2", "shot")]), answer("done")],
+    async fn test_a_refused_call_never_runs_and_a_failed_one_reaches_the_post_hook() {
+        let ran = Arc::new(StdMutex::new(0));
+        let count = ran.clone();
+        set_tool_provider(
+            "guarded",
+            tool_func!(|_args: Value| -> Value {
+                *count.lock().unwrap() += 1;
+                Value::Null
+            }),
         );
-        let state = AgentState::new()
-            .with_tool_pre_hook(Arc::new(RefuseShot))
-            .with_tool_post_hook(Arc::new(RefuseShot));
-        let mut agent = Agent::try_with_state(spec, state).await.unwrap();
-        agent
-            .run("go")
-            .for_each(|result| async {
-                result.unwrap();
-            })
-            .await;
+        let script = [
+            calls(&[("c1", "echo"), ("c2", "guarded"), ("c3", "missing")]),
+            answer("done"),
+        ];
+        let (_model, spec) = scripted("test-agent-hook", script);
+        let mut agent = crate::agent::AgentBuilder::new(spec.model)
+            .tools(spec.tools)
+            .tool(ToolDescBuilder::new("guarded").build())
+            .tool_pre_hook(Arc::new(Before(|call: &ToolCall| {
+                match call.name.as_str() {
+                    "guarded" => ToolVerdict::Deny("not on this task".into()),
+                    _ => ToolVerdict::Allow,
+                }
+            })))
+            .tool_post_hook(Arc::new(After(|mut result: Message| {
+                result.contents.push(Part::text("[after]"));
+                result
+            })))
+            .build()
+            .await
+            .unwrap();
+        agent.run("go").for_each(|_| async {}).await;
 
         let results = results_by_id(agent.history());
-        assert!(results["c1"].contains("[after]") && results["c1"].contains("echoed"));
+        assert_eq!(*ran.lock().unwrap(), 0);
+        assert!(results["c1"].contains("echoed") && results["c1"].contains("[after]"));
         assert!(results["c2"].contains("refused: not on this task"));
-        assert!(!results["c2"].contains("the page"));
+        assert!(!results["c2"].contains("[after]"));
+        assert!(results["c3"].contains("no tool named") && results["c3"].contains("[after]"));
+    }
+
+    #[tokio::test]
+    async fn test_the_hooks_outlive_a_replaced_state() {
+        let turn = |id| [calls(&[(id, "echo"), ("shot", "shot")]), answer("done")];
+        let script = turn("c1").into_iter().chain(turn("c2"));
+        let (_model, spec) = scripted("test-agent-hooks-new-state", script);
+        let state = AgentState::new()
+            .with_tool_pre_hook(Arc::new(Before(|call: &ToolCall| {
+                match call.name.as_str() {
+                    "shot" => ToolVerdict::Deny("no".into()),
+                    _ => ToolVerdict::Allow,
+                }
+            })))
+            .with_tool_post_hook(Arc::new(After(|m: Message| {
+                m.with_contents([Part::text("[after]")])
+            })));
+        let mut agent = Agent::try_with_state(spec, state).await.unwrap();
+        agent.run("go").for_each(|_| async {}).await;
+        agent.state = AgentState::new();
+        agent.run("go").for_each(|_| async {}).await;
+
+        let results = results_by_id(agent.history());
+        assert!(results["c2"].contains("[after]"));
+        assert!(results["shot"].contains("refused: no"));
     }
 
     /// A pre-hook from a closure over the call.
@@ -1083,7 +1104,7 @@ mod tests {
             AgentState::new().with_tool_post_hook(Arc::new(After(|_| -> Message { panic!() })));
         let results = hooked_results("test-agent-post-hook-panic", state).await;
 
-        let withheld = "error: tool 'shot' ran, but a hook failed on its result, which is withheld";
+        let withheld = "error: a hook failed on the result of 'shot', which is withheld";
         assert_eq!(text_of(&results["c2"]), withheld);
         assert_eq!(images_in(&[results["c2"].clone()]), 0);
     }
