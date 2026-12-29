@@ -54,6 +54,33 @@ struct Shot {
     width: f64,
 }
 
+/// A mouse button or a key held down on a page, let go when dropped, so that a turn stopped in
+/// between leaves neither down.
+struct Held {
+    cdp: Arc<Cdp>,
+    session: String,
+    method: &'static str,
+    release: Option<Value>,
+}
+
+impl Held {
+    async fn release(mut self) -> Result<(), CallError> {
+        let release = self.release.take().unwrap_or_default();
+        self.cdp
+            .call(self.method, release, Some(&self.session))
+            .await?;
+        Ok(())
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.take() {
+            self.cdp.send(self.method, release, Some(&self.session));
+        }
+    }
+}
+
 pub(super) struct Tabs {
     cdp: Arc<Cdp>,
     tabs: Vec<Tab>,
@@ -490,6 +517,16 @@ impl Tabs {
         Ok(answer["result"]["value"].clone())
     }
 
+    /// What to let go of with `method` and `release`, made before the press it answers is sent.
+    fn holding(&self, method: &'static str, release: Value) -> Held {
+        Held {
+            cdp: self.cdp.clone(),
+            session: self.session().to_owned(),
+            method,
+            release: Some(release),
+        }
+    }
+
     /// A click as a person makes one: move, 50 ms, press, `hold`, release. A press or
     /// release the page sits on is given up on, not failed.
     async fn mouse_click(&self, (x, y): (f64, f64), hold: Duration) -> Result<(), CallError> {
@@ -501,6 +538,7 @@ impl Tabs {
         tokio::time::sleep(Duration::from_millis(50)).await;
         let button =
             |kind: &str| json!({ "type": kind, "x": x, "y": y, "button": "left", "clickCount": 1 });
+        let held = self.holding("Input.dispatchMouseEvent", button("mouseReleased"));
         if let Ok(pressed) = tokio::time::timeout(
             Duration::from_secs(3),
             self.page("Input.dispatchMouseEvent", button("mousePressed")),
@@ -510,12 +548,7 @@ impl Tabs {
             pressed?;
             tokio::time::sleep(hold).await;
         }
-        if let Ok(released) = tokio::time::timeout(
-            Duration::from_secs(5),
-            self.page("Input.dispatchMouseEvent", button("mouseReleased")),
-        )
-        .await
-        {
+        if let Ok(released) = tokio::time::timeout(Duration::from_secs(5), held.release()).await {
             released?;
         }
         Ok(())
@@ -534,17 +567,28 @@ impl Tabs {
     }
 
     async fn mouse_press(&self, (x, y): (f64, f64), count: i64) -> Result<(), CallError> {
-        for kind in ["mousePressed", "mouseReleased"] {
-            self.page(
-                "Input.dispatchMouseEvent",
-                json!({ "type": kind, "x": x, "y": y, "button": "left", "clickCount": count }),
-            )
+        let button = |kind: &str| json!({ "type": kind, "x": x, "y": y, "button": "left", "clickCount": count });
+        let held = self.holding("Input.dispatchMouseEvent", button("mouseReleased"));
+        self.page("Input.dispatchMouseEvent", button("mousePressed"))
             .await?;
-        }
-        Ok(())
+        held.release().await
     }
 
     async fn key_event(&self, kind: &str, key: &str, modifiers: i64) -> Result<(), CallError> {
+        let params = Self::key_params(kind, key, modifiers);
+        self.page("Input.dispatchKeyEvent", params).await?;
+        Ok(())
+    }
+
+    /// Presses `key` and keeps it down until what this returns is released.
+    async fn key_down(&self, key: &str, modifiers: i64) -> Result<Held, CallError> {
+        let release = Self::key_params("keyUp", key, modifiers);
+        let held = self.holding("Input.dispatchKeyEvent", release);
+        self.key_event("keyDown", key, modifiers).await?;
+        Ok(held)
+    }
+
+    fn key_params(kind: &str, key: &str, modifiers: i64) -> Value {
         let (code, key_code) = key_code(key);
         let mut params = json!({ "type": kind, "key": key, "code": code });
         if modifiers != 0 {
@@ -553,8 +597,7 @@ impl Tabs {
         if let Some(key_code) = key_code {
             params["windowsVirtualKeyCode"] = json!(key_code);
         }
-        self.page("Input.dispatchKeyEvent", params).await?;
-        Ok(())
+        params
     }
 
     /// One character as a person types it: keyDown, char, keyUp, with Shift where the US layout
@@ -1582,13 +1625,13 @@ impl Tabs {
                 .iter()
                 .filter_map(|m| modifier_bit(m))
                 .fold(0, |a, b| a | b);
+            let mut held = Vec::new();
             for m in &modifiers {
-                self.key_event("keyDown", m, 0).await?;
+                held.push(self.key_down(m, 0).await?);
             }
-            self.key_event("keyDown", &main, bits).await?;
-            self.key_event("keyUp", &main, bits).await?;
-            for m in modifiers.iter().rev() {
-                self.key_event("keyUp", m, 0).await?;
+            held.push(self.key_down(&main, bits).await?);
+            while let Some(key) = held.pop() {
+                key.release().await?;
             }
         } else {
             let keys = alias(keys.trim()).unwrap_or(keys);

@@ -20,8 +20,8 @@ use crate::{
     message::{Delta as _, FinishReason, Message, MessageDeltaOutput, MessageOutput, Part, Role},
     model::{InferLangModel, LangModelOptions, RequestRefused, create_lang_model},
     tool::{
-        ToolCall, ToolDesc, ToolEnv, ToolFunc, ToolPostHook, ToolPreHook, ToolVerdict, create_tool,
-        r#impl::get_web_search_tool_factory, tool_error,
+        CancellationToken, ToolCall, ToolDesc, ToolEnv, ToolFunc, ToolPostHook, ToolPreHook,
+        ToolVerdict, create_tool, r#impl::get_web_search_tool_factory, tool_error,
     },
 };
 
@@ -461,7 +461,11 @@ fn close_dangling_calls(history: &mut Vec<Message>) {
                 .iter()
                 .any(|m| m.id.as_deref() == Some(*id))
         })
-        .map(|id| tool_error(id.to_owned(), "the call was interrupted before it returned"))
+        .map(|id| {
+            let reason =
+                "the call was interrupted before it returned, and what it had done by then stays done";
+            tool_error(id.to_owned(), reason)
+        })
         .collect();
     let end = at + 1 + answered;
     history.splice(end..end, results);
@@ -579,7 +583,9 @@ async fn call_tool(
     post_hooks: Vec<Arc<dyn ToolPostHook>>,
 ) -> Message {
     let call = ToolCall::new(id.clone(), name.clone(), args.clone());
-    let env = ToolEnv::new(sandbox.as_ref(), context.as_deref());
+    let cancellation = CancellationToken::new();
+    let stopped = cancellation.clone().drop_guard();
+    let env = ToolEnv::new(sandbox.as_ref(), context.as_deref()).with_cancellation(&cancellation);
     let mut message = match refusal(&pre_hooks, &call, env).await {
         Some(reason) => tool_error(
             id.clone(),
@@ -593,6 +599,7 @@ async fn call_tool(
     // Whatever a post-hook made of it, the message is the result of this call.
     message.role = Role::Tool;
     message.id = Some(id);
+    stopped.disarm();
     cap_tool_result(fit_images_off_runtime(message).await)
 }
 
@@ -1215,6 +1222,65 @@ mod tests {
                 "pre: context one, sandbox true",
                 "post: context one, sandbox true"
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_stopping_a_turn_drops_its_tools_and_cancels_their_env() {
+        let (tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+        let quick = Arc::new(StdMutex::new(None));
+        let kept = quick.clone();
+        set_tool_provider(
+            "waits",
+            ToolProvider::from(ToolFunc::new(move |args, id, env: ToolEnv<'_>| {
+                let (tx, kept) = (tx.clone(), kept.clone());
+                let cancellation = env.cancellation();
+                stream::once(async move {
+                    if args.pointer("/quick").is_some() {
+                        *kept.lock().unwrap() = Some(cancellation);
+                    } else {
+                        let dropped = Arc::new(());
+                        tx.send((Arc::downgrade(&dropped), cancellation)).unwrap();
+                        std::future::pending::<()>().await;
+                        drop(dropped);
+                    }
+                    tool_output(Message::new(Role::Tool).with_id(id))
+                })
+                .boxed()
+            })),
+        );
+        let quickly = MessageOutput {
+            message: Message::new(Role::Assistant).with_tool_calls([Part::function(
+                "c1",
+                "waits",
+                to_value!({ "quick": true }),
+            )]),
+            ..calls(&[]).unwrap()
+        };
+        let script = [Ok(quickly), calls(&[("c2", "waits")]), answer("done")];
+        let (_model, spec) = scripted("test-agent-stopped", script);
+        let spec = spec.tool(ToolDescBuilder::new("waits").build());
+        let mut agent = Agent::try_new(spec).await.unwrap();
+
+        let mut turn = agent.run("go").boxed();
+        let (dropped, cancellation) = loop {
+            tokio::select! {
+                _ = turn.next() => {}
+                call = started.recv() => break call.unwrap(),
+            }
+        };
+        assert!(dropped.upgrade().is_some() && !cancellation.is_cancelled());
+        drop(turn);
+        assert!(dropped.upgrade().is_none() && cancellation.is_cancelled());
+        let finished = quick.lock().unwrap().take().unwrap();
+        assert!(!finished.is_cancelled(), "a call that was over is not told");
+
+        agent.run("go on").count().await;
+        let mut results = agent.history().iter().filter(|m| m.role == Role::Tool);
+        let told = text_of(results.next_back().unwrap());
+        assert!(
+            told.starts_with("error: the call was interrupted"),
+            "{told}"
         );
     }
 

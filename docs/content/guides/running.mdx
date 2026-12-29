@@ -78,8 +78,21 @@ while let Some(output) = stream.next().await {
 
 Nothing runs until you iterate the turn. Each step of your loop moves the turn forward.
 
-- To stop a turn, break out of the loop. In Python you can also call `aclose()` on the run. In Rust, drop the stream.
-- When the next turn starts, any tool call left without a result gets a result saying it didn't run. This keeps the conversation in a form the model's API accepts.
+- To stop a turn, break out of the loop. In Rust, drop the stream.
+- To stop it from elsewhere, such as a Stop button, while the loop waits for the next output, call `aclose()` (Python) or `return()` (Node.js) on the run. The loop then ends as it does at the end of a turn. In Python, cancelling the task that runs the loop stops the turn too.
+- When the next turn starts, any tool call left without a result gets a result saying it was interrupted. This keeps the conversation in a form the model's API accepts.
+
+Stopping a turn also stops what it was waiting for:
+
+| Waiting for | What happens |
+| --- | --- |
+| The model | The request is dropped. |
+| A command in the sandbox | The command is killed. Other jobs in the sandbox keep running. |
+| An MCP tool | The server is told the call is cancelled. |
+| A Python `async` function | It gets `asyncio.CancelledError` where it awaits. |
+| A Python function that isn't `async`, or a Node.js function | It runs until it returns, unless it checks the signal it is given. See [Stop your function with the turn](/docs/guides/tools/#stop-your-function-with-the-turn). |
+
+What a tool had already done, such as a file it wrote or a message it sent, stays done.
 
 ## Continue a conversation
 

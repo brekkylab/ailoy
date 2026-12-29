@@ -35,16 +35,13 @@ use pyo3::{
     exceptions::{PyStopAsyncIteration, PyValueError},
     prelude::*,
 };
-use pyo3_async_runtimes::{
-    into_future_with_locals,
-    tokio::{future_into_py, get_current_locals},
-};
+use pyo3_async_runtimes::tokio::{future_into_py, get_current_locals};
 
 use crate::{
     agent::{OnRuntime, PyAgentRun, item},
     convert::{from_py, to_py},
     error,
-    tool::{call_py, event_loop},
+    tool::{awaited, call_py, event_loop},
 };
 
 /// A model built from its desc, as an `Agent` builds one, run on a conversation directly.
@@ -188,7 +185,7 @@ impl InferLangModel for PyModel {
             loop {
                 let next = Python::attach(|py| {
                     let awaitable = iterator.bind(py).call_method0("__anext__")?;
-                    into_future_with_locals(&event_loop(locals.as_ref())?, awaitable)
+                    awaited(&awaitable, &event_loop(locals.as_ref())?)
                 })?;
                 let delta = match next.await {
                     Ok(delta) => delta,

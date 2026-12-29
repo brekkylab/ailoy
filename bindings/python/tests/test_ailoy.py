@@ -707,3 +707,134 @@ def test_a_hook_has_to_be_callable():
     for add in [AgentBuilder(MODEL).tool_pre_hook, AgentBuilder(MODEL).tool_post_hook]:
         with pytest.raises(ValueError, match="a hook has to be callable"):
             add(42)
+
+
+# ---- stopping a turn ---------------------------------------------------------------------
+
+
+class Waits:
+    """An async callable that never returns, and knows when it is called and cancelled."""
+
+    def __init__(self):
+        self.called, self.cancelled = asyncio.Event(), asyncio.Event()
+
+    async def __call__(self, *args, **kwargs):
+        self.called.set()
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            self.cancelled.set()
+            raise
+
+
+async def drain(run):
+    return [output async for output in run]
+
+
+async def soon(awaitable):
+    return await asyncio.wait_for(awaitable, 5)
+
+
+async def test_aclose_ends_a_step_under_way_and_cancels_its_tool():
+    waits = Waits()
+    agent = await AgentBuilder(MODEL).tool(tool("waits", waits)).build()
+    run = agent.run('waits {"city": "a"}')
+    outputs = asyncio.create_task(drain(run))
+    await soon(waits.called.wait())
+    await soon(run.aclose())
+    await soon(waits.cancelled.wait())
+    # The loop over the turn ends as at its end, and the agent is free.
+    assert len(await soon(outputs)) == 1
+    assert [m["role"] for m in agent.history] == ["user", "assistant"]
+    assert await soon(drain(run)) == []
+
+
+async def test_cancelling_the_task_that_iterates_a_turn_ends_the_turn():
+    waits = Waits()
+    agent = await AgentBuilder(MODEL).tool(tool("waits", waits)).build()
+    run = agent.run('waits {"city": "a"}')
+    outputs = asyncio.create_task(drain(run))
+    await soon(waits.called.wait())
+    outputs.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await outputs
+    await soon(waits.cancelled.wait())
+    # Without `aclose()`, the next turn runs, and tells the model of the call.
+    assert await soon(drain(agent.run("go on")))
+    result = next(m for m in agent.history if m["role"] == "tool")
+    assert "interrupted before it returned" in result["contents"][0]["text"]
+
+
+@pytest.mark.parametrize("hook", ["tool_pre_hook", "tool_post_hook"])
+async def test_stopping_a_turn_cancels_its_hook(hook):
+    waits = Waits()
+    builder = AgentBuilder(MODEL).tool(tool("quick", lambda city: city))
+    agent = await getattr(builder, hook)(waits).build()
+    run = agent.run('quick {"city": "a"}')
+    outputs = asyncio.create_task(drain(run))
+    await soon(waits.called.wait())
+    await soon(run.aclose())
+    await soon(waits.cancelled.wait())
+    await outputs
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_stopping_a_turn_cancels_a_model_of_the_programs_own(streamed):
+    waits = Waits()
+
+    class Model:
+        async def infer(self, messages, tools, options):
+            await waits()
+
+        async def infer_stream(self, messages, tools, options):
+            yield {"delta": {"role": "assistant", "contents": [], "tool_calls": []}}
+            await waits()
+
+    ailoy.set_lang_model_provider("waiting", lambda org, name: Model())
+    try:
+        agent = await AgentBuilder("waiting/m").build()
+        run = agent.run_stream("go") if streamed else agent.run("go")
+        outputs = asyncio.create_task(drain(run))
+        await soon(waits.called.wait())
+        await soon(run.aclose())
+        await soon(waits.cancelled.wait())
+        await outputs
+    finally:
+        ailoy.remove_lang_model_provider("waiting")
+
+
+async def test_a_synchronous_tool_is_told_when_its_turn_is_stopped():
+    events, called, told = [], threading.Event(), threading.Event()
+
+    def slow(city, cancelled):
+        events.append(cancelled)
+        if city == "a":
+            return "done"
+        called.set()
+        if cancelled.wait(5):
+            told.set()
+
+    agent = await AgentBuilder(MODEL).tool(tool("slow", slow)).build()
+    await drain(agent.run('slow {"city": "a"}'))
+    agent = await AgentBuilder(MODEL).tool(tool("slow", slow)).build()
+    run = agent.run('slow {"city": "b"}')
+    outputs = asyncio.create_task(drain(run))
+    assert await asyncio.to_thread(called.wait, 5)
+    await soon(run.aclose())
+    assert await asyncio.to_thread(told.wait, 5)
+    await outputs
+    assert not events[0].is_set()
+
+
+async def test_a_cancelled_argument_of_the_models_own_is_the_models():
+    got = []
+    desc = ailoy.register_tool(
+        {
+            "name": "orders",
+            "parameters": {"type": "object", "properties": {"cancelled": {"type": "boolean"}}},
+        },
+        lambda cancelled: got.append(cancelled),
+    )
+    agent = await AgentBuilder(MODEL).tool(desc).build()
+    await drain(agent.run('orders {"cancelled": true}'))
+    assert got == [True]

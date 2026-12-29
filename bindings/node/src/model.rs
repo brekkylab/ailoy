@@ -9,10 +9,12 @@
 //! for a desc naming only the org), it returns a model. That is a `LangModel`, used as is, or
 //! any object with
 //!
-//! - `infer(messages, tools, options)`, returning a `MessageOutput` or a promise of one, and
-//!   optionally
-//! - `inferStream(messages, tools, options)`, returning an async iterable of
+//! - `infer(messages, tools, options, { signal })`, returning a `MessageOutput` or a promise of
+//!   one, and optionally
+//! - `inferStream(messages, tools, options, { signal })`, returning an async iterable of
 //!   `MessageDeltaOutput`s. Without it, streaming gives `infer`'s output as one delta.
+//!
+//! `signal` is an `AbortSignal` aborted when the caller stops waiting for the output.
 //!
 //! The methods are called with `this` as the model. The factory is called whenever an agent or
 //! `LangModel.create` builds a model of the org, from the runtime's thread, which waits for the
@@ -44,6 +46,7 @@ use serde::Deserialize;
 use tokio::runtime::Handle;
 
 use crate::{
+    abort::{CallOptions, call_options},
     agent::{Item, JsAgentRun, OnRuntime},
     convert::{Json, from_js, string},
     error::{self, Result, invalid, promise, thrown},
@@ -149,6 +152,7 @@ type InferArgs = FnArgs<(
     Json<Vec<Message>>,
     Json<Vec<ToolDesc>>,
     Json<LangModelOptions>,
+    CallOptions,
 )>;
 
 /// A JavaScript function callable from the runtime's threads; weak, so a model does not keep
@@ -181,12 +185,14 @@ fn infer_args_of(
     messages: &[Message],
     tools: &[ToolDesc],
     options: &LangModelOptions,
+    call: CallOptions,
 ) -> InferArgs {
     FnArgs {
         data: (
             Json(messages.to_vec()),
             Json(tools.to_vec()),
             Json(options.clone()),
+            call,
         ),
     }
 }
@@ -199,13 +205,13 @@ impl InferLangModel for JsModel {
         options: &LangModelOptions,
     ) -> BoxFuture<'static, anyhow::Result<MessageOutput>> {
         let infer = self.infer.clone();
-        let args = infer_args_of(messages, tools, options);
+        let (call, abort) = call_options();
+        let args = infer_args_of(messages, tools, options, call);
         Box::pin(async move {
-            let returned = infer
-                .call_async_catch(args)
-                .await
-                .map_err(|e| anyhow::anyhow!(reason(e)))?;
-            returned.settle().await.map_err(anyhow::Error::msg)
+            let called = infer.call_async_catch(args);
+            let output = async { called.await.map_err(reason)?.settle().await }.await;
+            abort.done();
+            output.map_err(anyhow::Error::msg)
         })
     }
 
@@ -218,7 +224,8 @@ impl InferLangModel for JsModel {
         let Some(infer_stream) = self.infer_stream.clone() else {
             return ailoy::model::stream_infer_output(self.infer(messages, tools, options));
         };
-        let args = infer_args_of(messages, tools, options);
+        let (call, abort) = call_options();
+        let args = infer_args_of(messages, tools, options, call);
         async_stream::try_stream! {
             let Iterator(next) = infer_stream
                 .call_async_catch(args)
@@ -239,6 +246,7 @@ impl InferLangModel for JsModel {
                     .value
                     .ok_or_else(|| anyhow::anyhow!("a stream yielded no delta"))?;
             }
+            abort.done();
         }
         .boxed()
     }

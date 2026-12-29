@@ -3,7 +3,8 @@
 //!
 //! A tool func's arguments, a dict whose keys the tool's parameters schema names, are passed as
 //! keyword arguments; non-object arguments as the one positional argument. A parameter named
-//! `context` is passed the run's context. The callable returns the result or an awaitable of it,
+//! `context` is passed the run's context, and one named `cancelled` a `threading.Event` set when the
+//! turn is stopped before the callable returned. The callable returns the result or an awaitable of it,
 //! and the result must be what a message can hold: `None`, a bool, a number, a string, or a list or
 //! dict of those. A Python tool is not handed the sandbox; one that runs commands holds its own
 //! `virtx.Sandbox`.
@@ -30,12 +31,16 @@ use pyo3_async_runtimes::{TaskLocals, into_future_with_locals, tokio::get_curren
 
 use crate::convert::{from_py, to_py};
 
-/// `func` as a tool. If it has a parameter named `context`, that is the run's context, unless
-/// `context` is an argument the model gives.
-pub fn tool_func(py: Python<'_>, func: Py<PyAny>, models_context: bool) -> ToolFunc {
-    let takes = match models_context {
-        true => None,
-        false => context_param(func.bind(py)),
+/// `func` as a tool. A parameter named `context` or `cancelled` is given as [`crate::tool`] says,
+/// unless `schema`, the parameters the model gives, has one of that name.
+pub fn tool_func(py: Python<'_>, func: Py<PyAny>, schema: Option<&Value>) -> ToolFunc {
+    let param = |name: &str| match schema.and_then(|s| s.pointer(&format!("/properties/{name}"))) {
+        Some(_) => None,
+        None => param(func.bind(py), name),
+    };
+    let takes = Takes {
+        context: param("context"),
+        cancelled: param("cancelled").is_some(),
     };
     let func = Arc::new(func);
     tool_func!(
@@ -46,21 +51,27 @@ pub fn tool_func(py: Python<'_>, func: Py<PyAny>, models_context: bool) -> ToolF
     )
 }
 
-/// A tool's `context` parameter.
+/// The parameters a tool has beside those the model gives.
 #[derive(Clone, Copy)]
-struct ContextParam {
+struct Takes {
+    context: Option<Param>,
+    cancelled: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Param {
     has_default: bool,
 }
 
-/// `func`'s `context` parameter, or `None` if it has none by keyword or its signature is unknown,
-/// as for some built-in functions.
-fn context_param(func: &Bound<'_, PyAny>) -> Option<ContextParam> {
-    let find = || -> PyResult<Option<ContextParam>> {
+/// `func`'s parameter `name`, or `None` if it has none by keyword or its signature is unknown, as
+/// for some built-in functions.
+fn param(func: &Bound<'_, PyAny>, name: &str) -> Option<Param> {
+    let find = || -> PyResult<Option<Param>> {
         let inspect = func.py().import("inspect")?;
         let params = inspect
             .call_method1("signature", (func,))?
             .getattr("parameters")?;
-        let param = params.call_method1("get", ("context",))?;
+        let param = params.call_method1("get", (name,))?;
         if param.is_none() {
             return Ok(None);
         }
@@ -69,24 +80,51 @@ fn context_param(func: &Bound<'_, PyAny>) -> Option<ContextParam> {
             return Ok(None);
         }
         let has_default = !param.getattr("default")?.is(&param.getattr("empty")?);
-        Ok(Some(ContextParam { has_default }))
+        Ok(Some(Param { has_default }))
     };
     find().ok().flatten()
+}
+
+/// A `threading.Event`, set when dropped before the call it was given to is over.
+struct Cancelled(Option<Py<PyAny>>);
+
+impl Cancelled {
+    fn done(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Cancelled {
+    fn drop(&mut self) {
+        if let Some(event) = self.0.take() {
+            Python::try_attach(|py| event.call_method0(py, "set").ok());
+        }
+    }
 }
 
 async fn call(
     func: Arc<Py<PyAny>>,
     args: Value,
-    takes: Option<ContextParam>,
+    takes: Takes,
     context: Option<Py<PyAny>>,
 ) -> PyResult<Value> {
+    let event = match takes.cancelled {
+        true => Some(Python::attach(|py| -> PyResult<_> {
+            Ok(py.import("threading")?.getattr("Event")?.call0()?.unbind())
+        })?),
+        false => None,
+    };
+    let cancelled = Cancelled(Python::attach(|py| event.as_ref().map(|e| e.clone_ref(py))));
     let returned = call_py(move |py| {
         let args = to_py(py, &args)?;
         let (positional, kwargs) = match args.cast_into::<PyDict>() {
             Ok(kwargs) => (PyTuple::empty(py), kwargs),
             Err(args) => (PyTuple::new(py, [args.into_inner()])?, PyDict::new(py)),
         };
-        if let Some(param) = takes {
+        if let Some(event) = event {
+            kwargs.set_item("cancelled", event)?;
+        }
+        if let Some(param) = takes.context {
             match context {
                 Some(context) => kwargs.set_item("context", context)?,
                 // A `context` the model made up never stands in for the run's.
@@ -98,7 +136,9 @@ async fn call(
         }
         func.call(py, positional, Some(&kwargs))
     })
-    .await?;
+    .await;
+    cancelled.done();
+    let returned = returned?;
     Python::attach(|py| from_py(returned.bind(py), "a tool result a message can hold"))
 }
 
@@ -109,6 +149,8 @@ async fn call(
 /// `pyo3-async-runtimes` puts in the task locals of the enclosing `__anext__`; they are taken
 /// before the blocking pool, whose threads are outside the task. A turn driven from outside an
 /// event loop has none, which only matters for a callable returning an awaitable.
+///
+/// Dropping this cancels the awaitable. A synchronous callable already running runs to its end.
 pub async fn call_py(
     f: impl FnOnce(Python<'_>) -> PyResult<Py<PyAny>> + Send + 'static,
 ) -> PyResult<Py<PyAny>> {
@@ -125,14 +167,47 @@ pub async fn call_py(
         if !returned.hasattr("__await__")? {
             return Ok(None);
         }
-        Ok(Some(into_future_with_locals(
-            &event_loop(locals.as_ref())?,
-            returned.clone(),
-        )?))
+        Ok(Some(awaited(returned, &event_loop(locals.as_ref())?)?))
     })?;
     match awaited {
         Some(fut) => fut.await,
         None => Ok(returned),
+    }
+}
+
+/// What `awaitable` gives, awaited as a task of `locals`' event loop, which dropping this cancels.
+pub fn awaited(
+    awaitable: &Bound<'_, PyAny>,
+    locals: &TaskLocals,
+) -> PyResult<impl Future<Output = PyResult<Py<PyAny>>> + Send + use<>> {
+    let py = awaitable.py();
+    let awaited = py
+        .import("ailoy._awaited")?
+        .getattr("Awaited")?
+        .call1((awaitable,))?;
+    let result = into_future_with_locals(locals, awaited.call_method0("run")?)?;
+    let unfinished = Unfinished(Some((awaited.unbind(), locals.event_loop(py).unbind())));
+    Ok(async move {
+        let result = result.await;
+        unfinished.done();
+        result
+    })
+}
+
+/// An `Awaited` and its event loop, stopped when dropped before it is done.
+struct Unfinished(Option<(Py<PyAny>, Py<PyAny>)>);
+
+impl Unfinished {
+    fn done(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if let Some((awaited, event_loop)) = self.0.take() {
+            Python::try_attach(|py| awaited.call_method1(py, "stop", (event_loop,)).ok());
+        }
     }
 }
 

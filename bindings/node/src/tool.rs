@@ -2,13 +2,13 @@
 //! [`ToolPreHook`] and [`ToolPostHook`].
 //!
 //! A tool func is called with the model's arguments as one object, whose fields the tool's
-//! parameters schema names, and then the run's context if it was given one. It returns the result
-//! or a promise of it. The result must be what a message can hold: `null`, a boolean, a number, a
+//! parameters schema names, then the run's context, `undefined` if it was given none, and then
+//! [`CallOptions`]. It returns the result or a promise of it. The result must be what a message can hold: `null`, a boolean, a number, a
 //! string, or an array or object of those. A JavaScript tool is not handed the sandbox; one that
 //! runs commands holds its own `Sandbox`.
 //!
-//! A hook is called with the tool call and the run's context, and a post-hook also with the
-//! result; see the hook types below for what each returns. Each is bridged the same way a tool
+//! A hook is called with the tool call, the run's context and [`CallOptions`], and a post-hook also
+//! with the result; see the hook types below for what each returns. Each is bridged the same way a tool
 //! func is.
 
 use std::sync::Arc;
@@ -32,23 +32,29 @@ use napi::{
 use napi_derive::napi;
 use serde::de::DeserializeOwned;
 
-use crate::{convert::Json, error};
+use crate::{
+    abort::{CallOptions, call_options},
+    convert::Json,
+    error,
+};
 
 /// Called with [`ToolArgs`] (not error-first). Threadsafe because a JavaScript function runs
 /// only on the JavaScript thread, which a turn leaves free as promises iterate it; weak so a
 /// registered tool does not keep the process alive.
 pub type Callback = ThreadsafeFunction<ToolArgs, Returned<Value>, ToolArgs, Status, false, true>;
 
-/// `(args, context)`, or `(args)` when the run was given no context, so that a default the tool
-/// has for its second parameter stands.
-pub struct ToolArgs(Value, Option<Context>);
+/// `(args, context, options)`, with an `undefined` context when the run was given none, so that a
+/// default the tool has for its second parameter stands.
+pub struct ToolArgs(Value, Option<Context>, CallOptions);
 
 impl JsValuesTupleIntoVec for ToolArgs {
     fn into_vec(self, env: sys::napi_env) -> napi::Result<Vec<sys::napi_value>> {
         let mut args = Json(self.0).into_vec(env)?;
-        if let Some(context) = self.1 {
-            args.extend(context.into_vec(env)?);
-        }
+        args.push(match self.1 {
+            Some(context) => unsafe { Context::to_napi_value(env, context)? },
+            None => unsafe { <()>::to_napi_value(env, ())? },
+        });
+        args.push(unsafe { CallOptions::to_napi_value(env, self.2)? });
         Ok(args)
     }
 }
@@ -86,7 +92,10 @@ pub fn tool_func(func: Callback) -> ToolFunc {
     tool_func!(
         async |args: Value, env: ToolEnv| -> Result<Value, String>
             with [func = func.clone(), context = env.context::<Context>().cloned()] {
-            call(&func, ToolArgs(args, context)).await
+            let (options, abort) = call_options();
+            let result = call(&func, ToolArgs(args, context, options)).await;
+            abort.done();
+            result
         }
     )
 }
@@ -196,21 +205,21 @@ impl JsToolVerdict {
     }
 }
 
-/// Called with `(call, context)`; returns a `ToolVerdict`, or nothing to allow.
+/// Called with `(call, context, options)`; returns a `ToolVerdict`, or nothing to allow.
 pub type PreCallback = ThreadsafeFunction<
-    FnArgs<(Json<ToolCall>, Context)>,
+    FnArgs<(Json<ToolCall>, Context, CallOptions)>,
     Returned<Option<Verdict>>,
-    FnArgs<(Json<ToolCall>, Context)>,
+    FnArgs<(Json<ToolCall>, Context, CallOptions)>,
     Status,
     false,
     true,
 >;
 
-/// Called with `(call, result, context)`; returns a replacement message, or nothing to keep it.
+/// Called with `(call, result, context, options)`; returns a replacement message, or nothing to keep it.
 pub type PostCallback = ThreadsafeFunction<
-    FnArgs<(Json<ToolCall>, Json<Message>, Context)>,
+    FnArgs<(Json<ToolCall>, Json<Message>, Context, CallOptions)>,
     Returned<Option<Message>>,
-    FnArgs<(Json<ToolCall>, Json<Message>, Context)>,
+    FnArgs<(Json<ToolCall>, Json<Message>, Context, CallOptions)>,
     Status,
     false,
     true,
@@ -281,11 +290,11 @@ async fn call_pre(
     call: ToolCall,
     context: Context,
 ) -> Result<Option<Verdict>, String> {
-    cb.call_async_catch((Json(call), context).into())
-        .await
-        .map_err(reason)?
-        .settle()
-        .await
+    let (options, abort) = call_options();
+    let called = cb.call_async_catch((Json(call), context, options).into());
+    let verdict = async { called.await.map_err(reason)?.settle().await }.await;
+    abort.done();
+    verdict
 }
 
 async fn call_post(
@@ -294,11 +303,11 @@ async fn call_post(
     result: Message,
     context: Context,
 ) -> Result<Option<Message>, String> {
-    cb.call_async_catch((Json(call), Json(result), context).into())
-        .await
-        .map_err(reason)?
-        .settle()
-        .await
+    let (options, abort) = call_options();
+    let called = cb.call_async_catch((Json(call), Json(result), context, options).into());
+    let message = async { called.await.map_err(reason)?.settle().await }.await;
+    abort.done();
+    message
 }
 
 /// The JavaScript function `func` as a threadsafe callback, or the error that it is not a function.
