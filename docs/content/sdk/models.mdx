@@ -455,7 +455,6 @@ LangModelFactory = Callable[[str, str | None], LangModel | CustomLangModel]
 interface CustomLangModel {
   infer(messages: Message[], tools: ToolDesc[], options: LangModelOptions): MessageOutput | Promise<MessageOutput>
   inferStream?(messages: Message[], tools: ToolDesc[], options: LangModelOptions): AsyncIterable<MessageDeltaOutput>
-  bindsThinkingToHistory?: boolean
 }
 
 // The factory:
@@ -482,10 +481,6 @@ pub trait InferLangModel: Send + Sync {
     ) -> BoxStream<'static, anyhow::Result<MessageDeltaOutput>> {
         stream_infer_output(self.infer(messages, tools, options))
     }
-
-    fn binds_thinking_to_history(&self) -> bool {
-        false
-    }
 }
 
 // Register it:
@@ -495,11 +490,10 @@ LangModelProvider::custom(|org: &str, name: Option<&str>| -> anyhow::Result<Arc<
 </TabItem>
 </Tabs>
 
-| Member | Required | Description |
+| Method | Required | Description |
 | --- | --- | --- |
 | `infer(messages, tools, options)` | Yes | Returns the model's whole reply as a [`MessageOutput`](/docs/sdk/types/#messageoutput). In Python and Node.js it may return an awaitable or a promise of one. |
 | `infer_stream(messages, tools, options)` (`inferStream`) | No | Yields the reply in pieces as [`MessageDeltaOutput`](/docs/sdk/types/#messagedeltaoutput)s. Without it, streaming returns `infer`'s reply as one piece. A Python model that has it matches `StreamingCustomLangModel`. |
-| `binds_thinking_to_history` (`bindsThinkingToHistory`) | No | Whether the model can refuse its signed `thinking` once a message before it has changed. Set it to true if your code calls Claude. The [context manager](/docs/guides/context-manager/) then removes the `signature` from thinking that follows a message it changed. An attribute in Python and Node.js, read once when the factory returns the model; a method in Rust. Defaults to false. |
 
 | Argument | Type | Description |
 | --- | --- | --- |

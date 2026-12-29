@@ -9,6 +9,7 @@ use futures::{
 
 use super::{
     AgentSpec, AgentState, ContextManager,
+    context::unsign,
     image::fit_images_off_runtime,
     memory::{memory_tool, render_memory},
     skill::render_skills,
@@ -155,30 +156,22 @@ impl Agent {
             && cm.max_input_tokens > 0
             && self.state.last_input_tokens.unwrap_or(0) > cm.max_input_tokens
         {
-            let changed = cm.truncate_history(&mut self.state.history);
-            self.unsign_after(changed);
+            cm.truncate_history(&mut self.state.history);
         }
     }
 
     /// Cap the images of the history before a model call, in the middle of a turn too.
+    ///
+    /// The thinking after a replaced image is unsigned only where the model binds it to the
+    /// history: Gemini refuses a call of the turn in progress that has lost its signature.
     fn cap_images(&mut self) {
         // No context manager acts as one with every setting left out.
         let default = ContextManager::default();
         let cm = self.context_manager.as_ref().unwrap_or(&default);
-        let changed = cm.cap_images(&mut self.state.history);
-        self.unsign_after(changed);
-    }
-
-    /// Take the signatures off the history from `changed`, the first message changed, on, where
-    /// the model [binds them to it](InferLangModel::binds_thinking_to_history). Only there:
-    /// Gemini refuses a call of the turn in progress that has lost its signature.
-    fn unsign_after(&mut self, changed: Option<usize>) {
-        if let Some(first) = changed
+        if let Some(first) = cm.cap_images(&mut self.state.history)
             && self.model.binds_thinking_to_history()
         {
-            for message in &mut self.state.history[first..] {
-                message.signature = None;
-            }
+            unsign(&mut self.state.history[first..]);
         }
     }
 
@@ -688,21 +681,6 @@ mod tests {
         fn binds_thinking_to_history(&self) -> bool {
             self.binds_thinking.load(Ordering::Relaxed)
         }
-    }
-
-    /// `output` with signed thinking.
-    fn signed(mut output: MessageOutput) -> MessageOutput {
-        output.message = output.message.with_signatured_thinking("hm", "sig");
-        output
-    }
-
-    /// Whether each assistant message of `messages` has its signature.
-    fn signatures(messages: &[Message]) -> Vec<bool> {
-        messages
-            .iter()
-            .filter(|m| m.role == Role::Assistant)
-            .map(|m| m.signature.is_some())
-            .collect()
     }
 
     fn answer(text: &str) -> anyhow::Result<MessageOutput> {
@@ -1361,6 +1339,10 @@ mod tests {
     async fn test_context_manager_replaces_old_images_before_a_model_call() {
         for (streamed, binds) in [(false, false), (true, false), (false, true), (true, true)] {
             let row = format!("streamed: {streamed}, binds: {binds}");
+            let signed = |mut output: MessageOutput| {
+                output.message = output.message.with_signatured_thinking("hm", "sig");
+                output
+            };
             let (model, spec) = scripted(
                 &format!("test-agent-images-{streamed}-{binds}"),
                 [
@@ -1399,36 +1381,12 @@ mod tests {
             assert!(results[2].contents[1].is_image(), "{row}");
 
             // Thinking after the first replaced one is unsigned only where the model binds it.
-            assert_eq!(signatures(&seen[3]), [true, !binds, !binds], "{row}");
-        }
-    }
-
-    #[tokio::test]
-    async fn test_truncation_unsigns_the_thinking_a_model_binds_to_the_history() {
-        for binds in [false, true] {
-            let (model, spec) = scripted(
-                &format!("test-agent-truncation-signatures-{binds}"),
-                [
-                    calls(&[("c1", "echo")]).map(signed),
-                    with_input(answer("one").map(signed), 200),
-                    answer("two"),
-                ],
-            );
-            model.binds_thinking.store(binds, Ordering::Relaxed);
-            let mut agent = Agent::try_new(spec).await.unwrap();
-            agent.set_context_manager(Some(ContextManager {
-                max_input_tokens: 100,
-                preserve_recent_turns: 1,
-                ..Default::default()
-            }));
-            agent.run(user("first")).for_each(|_| async {}).await;
-            agent.run(user("second")).for_each(|_| async {}).await;
-
-            let seen = model.seen.lock().unwrap();
-            // The call before the replaced result keeps its signature either way.
-            assert_eq!(signatures(&seen[2]), [true, !binds], "binds: {binds}");
-            let thinking = |m: &Message| m.thinking.as_deref() == Some("hm");
-            assert_eq!(seen[2].iter().filter(|m| thinking(m)).count(), 2);
+            let signatures: Vec<_> = seen[3]
+                .iter()
+                .filter(|m| m.role == Role::Assistant)
+                .map(|m| m.signature.is_some())
+                .collect();
+            assert_eq!(signatures, [true, !binds, !binds], "{row}");
         }
     }
 

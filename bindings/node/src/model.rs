@@ -13,8 +13,6 @@
 //!   optionally
 //! - `inferStream(messages, tools, options)`, returning an async iterable of
 //!   `MessageDeltaOutput`s. Without it, streaming gives `infer`'s output as one delta.
-//! - `bindsThinkingToHistory`, whether it can refuse its signed thinking once a message before
-//!   it has changed, as Claude can; `false` without it. Read as the factory returns.
 //!
 //! The methods are called with `this` as the model. The factory is called whenever an agent or
 //! `LangModel.create` builds a model of the org, from the runtime's thread, which waits for the
@@ -177,7 +175,6 @@ where
 struct JsModel {
     infer: Arc<Tsfn<InferArgs, Returned<MessageOutput>>>,
     infer_stream: Option<Arc<Tsfn<InferArgs, Iterator>>>,
-    binds_thinking_to_history: bool,
 }
 
 fn infer_args_of(
@@ -244,10 +241,6 @@ impl InferLangModel for JsModel {
             }
         }
         .boxed()
-    }
-
-    fn binds_thinking_to_history(&self) -> bool {
-        self.binds_thinking_to_history
     }
 }
 
@@ -318,7 +311,6 @@ impl FromNapiValue for Made {
         Ok(Made(Arc::new(JsModel {
             infer: Arc::new(bound(infer, model)?),
             infer_stream,
-            binds_thinking_to_history: model.get("bindsThinkingToHistory")?.unwrap_or(false),
         })))
     }
 }

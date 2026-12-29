@@ -170,11 +170,6 @@ export interface CustomLangModel {
     tools: Array<ToolDesc>,
     options: LangModelOptions,
   ): AsyncIterable<MessageDeltaOutput>
-  /**
-   * Whether the model can refuse its signed thinking once a message before it has changed, as
-   * Claude can. `false` when left out.
-   */
-  bindsThinkingToHistory?: boolean
 }
 
 export type WebSearchEngine =
