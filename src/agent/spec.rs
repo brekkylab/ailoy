@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use super::Memory;
 use crate::{
     datatype::Value,
-    model::{LangModelOptions, ServiceTier, ThinkingEffort},
+    model::{LangModelOptions, OpenAiOptions, ThinkingEffort},
     tool::{
         ToolDesc, WebSearchEngineKind,
         r#impl::{
@@ -181,19 +181,20 @@ impl AgentSpec {
         self
     }
 
-    /// Which tier of OpenAI's API serves the model's calls.
-    pub fn service_tier(mut self, tier: ServiceTier) -> Self {
-        self.model_options
-            .get_or_insert_with(LangModelOptions::default)
-            .service_tier = Some(tier);
-        self
-    }
-
     /// JSON schema the model's answers must match.
     pub fn output_schema(mut self, schema: Value) -> Self {
         self.model_options
             .get_or_insert_with(LangModelOptions::default)
             .output_schema = Some(schema);
+        self
+    }
+
+    /// Settings only OpenAI's API takes. The agent fails to build if its model does not run on
+    /// that API; a model of your own is given them as they are.
+    pub fn openai_options(mut self, options: OpenAiOptions) -> Self {
+        self.model_options
+            .get_or_insert_with(LangModelOptions::default)
+            .openai = Some(options);
         self
     }
 }

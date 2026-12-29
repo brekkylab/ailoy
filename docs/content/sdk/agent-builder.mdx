@@ -66,8 +66,8 @@ In Python and Node.js, the builder is changed in place, and `build()` empties it
 | [`memory`](#memory) | Lets the agent keep notes on the user. |
 | [`context_manager`](#context_manager) | Keeps the history under the model's limits. |
 | [`thinking_effort`](#thinking_effort) | Sets how much the model reasons. |
-| [`service_tier`](#service_tier) | Sets which tier of OpenAI's API serves the calls. |
 | [`output_schema`](#output_schema) | Makes answers match a JSON schema. |
+| [`openai_options`](#openai_options) | Sets what only OpenAI's API takes. |
 | [`history`](#history) | Starts from a saved conversation. |
 | [`build`](#build) | Creates the agent. |
 
@@ -655,38 +655,6 @@ use ailoy::model::ThinkingEffort;
 
 If not set, the model uses its own default.
 
-## service_tier
-
-Sets which tier of OpenAI's API serves the model's calls. Node.js: `serviceTier`.
-
-<Tabs syncKey="lang">
-<TabItem label="Python" icon="seti:python">
-
-```python
-.service_tier(tier: Literal["default", "fast"]) -> AgentBuilder
-```
-
-</TabItem>
-<TabItem label="Node.js" icon="seti:javascript">
-
-```js
-.serviceTier(tier: 'default' | 'fast'): AgentBuilder
-```
-
-</TabItem>
-<TabItem label="Rust" icon="seti:rust">
-
-```rust
-use ailoy::model::ServiceTier;
-
-.service_tier(tier: ServiceTier) -> AgentBuilder   // ServiceTier::Default | Fast
-```
-
-</TabItem>
-</Tabs>
-
-If not set, the calls use your OpenAI project's setting. Other backends ignore it. See [Model options](/docs/guides/model-providers/#model-options).
-
 ## output_schema
 
 Sets a JSON schema that the model's answers must match. Node.js: `outputSchema`.
@@ -754,6 +722,43 @@ let agent = AgentBuilder::new("anthropic/claude-haiku-5-5")
 
 </TabItem>
 </Tabs>
+
+## openai_options
+
+Settings only OpenAI's own API takes. Node.js: `openaiOptions`.
+
+<Tabs syncKey="lang">
+<TabItem label="Python" icon="seti:python">
+
+```python
+.openai_options(*, service_tier: Literal["default", "fast"] | None = None) -> AgentBuilder
+```
+
+</TabItem>
+<TabItem label="Node.js" icon="seti:javascript">
+
+```js
+.openaiOptions(options: { service_tier?: 'default' | 'fast' }): AgentBuilder
+```
+
+</TabItem>
+<TabItem label="Rust" icon="seti:rust">
+
+```rust
+use ailoy::model::{OpenAiOptions, ServiceTier};
+
+.openai_options(options: OpenAiOptions) -> AgentBuilder
+// OpenAiOptions { service_tier: Some(ServiceTier::Fast) }
+```
+
+</TabItem>
+</Tabs>
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `service_tier` | [`ServiceTier`](/docs/sdk/types/#servicetier) | Which tier serves the calls. If not set, your OpenAI project's setting. |
+
+[`build`](#build) fails unless the model is of the `openai` org on the `api` backend, or a custom model. See [Options for OpenAI's API](/docs/guides/model-providers/#options-for-openais-api).
 
 ## history
 

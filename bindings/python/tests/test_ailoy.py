@@ -155,9 +155,14 @@ def test_thinking_effort_is_checked():
 
 
 def test_service_tier_is_checked():
-    AgentBuilder(MODEL).service_tier("fast")
-    with pytest.raises(ValueError):
-        AgentBuilder(MODEL).service_tier("warp")
+    AgentBuilder(MODEL).openai_options(service_tier="fast")
+    with pytest.raises(ValueError, match="service tier"):
+        AgentBuilder(MODEL).openai_options(service_tier="warp")
+
+
+async def test_openai_options_are_refused_off_openais_api():
+    with pytest.raises(AiloyError, match="openai options"):
+        await AgentBuilder(MODEL).openai_options(service_tier="fast").build()
 
 
 async def test_building_spends_the_builder():

@@ -127,10 +127,16 @@ ThinkingEffort = Literal["low", "medium", "high"]
 ServiceTier = Literal["default", "fast"]
 
 
+class OpenAiOptions(TypedDict):
+    """Settings only OpenAI's API takes."""
+
+    service_tier: NotRequired[ServiceTier]
+
+
 class LangModelOptions(TypedDict):
     thinking_effort: NotRequired[ThinkingEffort]
-    service_tier: NotRequired[ServiceTier]
     output_schema: NotRequired[Value]
+    openai: NotRequired[OpenAiOptions]
 
 
 class Memory(TypedDict):
@@ -185,6 +191,7 @@ __all__ = [
     "MessageDeltaOutput",
     "MessageOutput",
     "Part",
+    "OpenAiOptions",
     "PartDelta",
     "PartFunction",
     "Role",

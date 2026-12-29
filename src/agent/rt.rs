@@ -18,7 +18,9 @@ use crate::{
     browser,
     datatype::Value,
     message::{Delta as _, FinishReason, Message, MessageDeltaOutput, MessageOutput, Part, Role},
-    model::{InferLangModel, LangModelOptions, RequestRefused, create_lang_model},
+    model::{
+        InferLangModel, LangModelOptions, RequestRefused, check_vendor_options, create_lang_model,
+    },
     tool::{ToolDesc, ToolFunc, create_tool, r#impl::get_web_search_tool_factory, tool_error},
 };
 
@@ -65,10 +67,13 @@ impl Agent {
     /// the skills of the sandbox's abins and [`AgentSpec::memory`] is put first.
     ///
     /// Errors if the folders on the way to the memory cannot be made, its file cannot be read,
-    /// or `spec.tools` has a `memory` tool beside it. Async because skills are read through the
-    /// sandbox.
+    /// or `spec.tools` has a `memory` tool beside it; or if the model does not run on the API
+    /// `spec.model_options` has settings for. Async because skills are read through the sandbox.
     pub async fn try_with_state(spec: AgentSpec, mut state: AgentState) -> anyhow::Result<Self> {
         let model = create_lang_model(&spec.model).await?;
+        if let Some(options) = &spec.model_options {
+            check_vendor_options(&spec.model, options)?;
+        }
 
         if spec.memory.is_some() && spec.tools.iter().any(|d| d.name == "memory") {
             anyhow::bail!("the spec has a `memory` tool of its own beside a memory");

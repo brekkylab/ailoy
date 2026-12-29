@@ -3,7 +3,7 @@ use crate::{
     browser::{Browser, BrowserSession},
     datatype::Value,
     message::Message,
-    model::{ServiceTier, ThinkingEffort},
+    model::{OpenAiOptions, ThinkingEffort},
     tool::{ToolDesc, WebSearchEngineKind},
 };
 
@@ -134,15 +134,15 @@ impl AgentBuilder {
         self
     }
 
-    /// Which tier of OpenAI's API serves the model's calls. See [`AgentSpec::service_tier`].
-    pub fn service_tier(mut self, tier: ServiceTier) -> Self {
-        self.spec = self.spec.service_tier(tier);
-        self
-    }
-
     /// JSON schema the model's answers must match. See [`AgentSpec::output_schema`].
     pub fn output_schema(mut self, schema: Value) -> Self {
         self.spec = self.spec.output_schema(schema);
+        self
+    }
+
+    /// Settings only OpenAI's API takes. See [`AgentSpec::openai_options`].
+    pub fn openai_options(mut self, options: OpenAiOptions) -> Self {
+        self.spec = self.spec.openai_options(options);
         self
     }
 

@@ -59,11 +59,23 @@ test('an unknown thinking effort is refused', () => {
 })
 
 test('an unknown service tier is refused', () => {
-  new AgentBuilder('m').serviceTier('fast')
-  assert.throws(() => new AgentBuilder('m').serviceTier('warp'), {
+  new AgentBuilder('m').openaiOptions({ service_tier: 'fast' })
+  assert.throws(() => new AgentBuilder('m').openaiOptions({ service_tier: 'warp' }), {
     code: 'INVALID_ARG',
-    message: /service tier/,
+    message: /openai options/,
   })
+  assert.throws(() => new AgentBuilder('m').openaiOptions({ serviceTier: 'fast' }), {
+    code: 'INVALID_ARG',
+    message: /serviceTier/,
+  })
+})
+
+test("openai options are refused off OpenAI's API", async (t) => {
+  const org = 'openai-options'
+  setLangModelProvider(org, { backend: 'self-hosted', base_url: 'http://127.0.0.1:9/v1' })
+  t.after(() => removeLangModelProvider(org))
+  const builder = new AgentBuilder(`${org}/m`).openaiOptions({ service_tier: 'fast' })
+  await assert.rejects(builder.build(), { code: 'AILOY_ERROR', message: /openai options/ })
 })
 
 test('an unregistered tool is refused', async (t) => {

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     datatype::Value,
     message::{Message, MessageDeltaOutput, MessageOutput},
+    model::OpenAiOptions,
     tool::ToolDesc,
 };
 
@@ -19,14 +20,6 @@ pub enum ThinkingEffort {
     Low,
     Medium,
     High,
-}
-
-/// How the model's API schedules a call, at the price it sets for each.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum ServiceTier {
-    Default,
-    Fast,
 }
 
 /// A request the model's API refused as sent: a 4xx saying the request itself is wrong,
@@ -56,21 +49,22 @@ pub(crate) fn api_error(status: u16, message: String) -> anyhow::Error {
     }
 }
 
-/// Settings for an [`InferLangModel`], whichever way it runs the model.
+/// Settings every [`InferLangModel`] can apply, whichever way it runs the model, beside those
+/// of one vendor's API.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 pub struct LangModelOptions {
     /// How much the model thinks; `None` keeps the model's or backend's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_effort: Option<ThinkingEffort>,
 
-    /// Which tier serves the call; `None` keeps the account's. Only OpenAI's API takes it, and
-    /// the other backends ignore it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub service_tier: Option<ServiceTier>,
-
     /// JSON schema the output must match.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<Value>,
+
+    /// Settings for OpenAI's API. An agent whose model runs any other way fails to build with
+    /// them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openai: Option<OpenAiOptions>,
 }
 
 /// A language model that can be run on a conversation.

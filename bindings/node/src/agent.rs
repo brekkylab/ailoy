@@ -21,7 +21,7 @@ use ailoy::{
     browser::{Browser, UserBrowser},
     datatype::Value,
     message::{Message, MessageDeltaOutput, MessageOutput},
-    model::{ServiceTier, ThinkingEffort},
+    model::{OpenAiOptions, ThinkingEffort},
     tool::{ToolDesc, WebSearchEngineKind},
 };
 use futures::{StreamExt as _, stream::BoxStream};
@@ -348,18 +348,6 @@ impl JsAgentBuilder {
         self.update(this, |b| Ok(b.thinking_effort(effort)))
     }
 
-    /// Which tier of OpenAI's API serves the model's calls.
-    #[napi]
-    pub fn service_tier<'env>(
-        &mut self,
-        env: &Env,
-        this: This<'env>,
-        #[napi(ts_arg_type = "'default' | 'fast'")] tier: Unknown<'_>,
-    ) -> Result<This<'env>> {
-        let tier: ServiceTier = from_js(env, tier, "a service tier")?;
-        self.update(this, |b| Ok(b.service_tier(tier)))
-    }
-
     /// Constrain replies to the JSON schema `schema`.
     #[napi]
     pub fn output_schema<'env>(
@@ -370,6 +358,18 @@ impl JsAgentBuilder {
     ) -> Result<This<'env>> {
         let schema: Value = from_js(env, schema, "a JSON schema")?;
         self.update(this, |b| Ok(b.output_schema(schema)))
+    }
+
+    /// Settings only OpenAI's API takes. `build` fails if the model does not run on that API.
+    #[napi]
+    pub fn openai_options<'env>(
+        &mut self,
+        env: &Env,
+        this: This<'env>,
+        #[napi(ts_arg_type = "OpenAiOptions")] options: Unknown<'_>,
+    ) -> Result<This<'env>> {
+        let options: OpenAiOptions = from_js(env, options, "openai options")?;
+        self.update(this, |b| Ok(b.openai_options(options)))
     }
 
     /// Make the agent, settling with it — a promise, as `AgentBuilder::build` is a future: it
