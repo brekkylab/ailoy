@@ -3,13 +3,13 @@
 //!
 //! A tool func is called with the model's arguments as one object, whose fields the tool's
 //! parameters schema names, then the run's context, `undefined` if it was given none, and then
-//! [`CallOptions`]. It returns the result or a promise of it. The result must be what a message can hold: `null`, a boolean, a number, a
-//! string, or an array or object of those. A JavaScript tool is not handed the sandbox; one that
-//! runs commands holds its own `Sandbox`.
+//! [`CallOptions`]. It returns the result or a promise of it. The result must be what a message can
+//! hold: `null`, a boolean, a number, a string, or an array or object of those. A JavaScript tool is
+//! not handed the sandbox; one that runs commands holds its own `Sandbox`.
 //!
 //! A hook is called with the tool call, the run's context and [`CallOptions`], and a post-hook also
-//! with the result; see the hook types below for what each returns. Each is bridged the same way a tool
-//! func is.
+//! with the result; see the hook types below for what each returns. Each is bridged the same way a
+//! tool func is.
 
 use std::sync::Arc;
 
@@ -215,7 +215,8 @@ pub type PreCallback = ThreadsafeFunction<
     true,
 >;
 
-/// Called with `(call, result, context, options)`; returns a replacement message, or nothing to keep it.
+/// Called with `(call, result, context, options)`; returns a replacement message, or nothing to keep
+/// it.
 pub type PostCallback = ThreadsafeFunction<
     FnArgs<(Json<ToolCall>, Json<Message>, Context, CallOptions)>,
     Returned<Option<Message>>,

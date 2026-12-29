@@ -670,17 +670,18 @@ impl JsAgentRun {
                 () = closed.cancelled() => None,
                 item = stream.next() => item,
             };
-            match item {
-                Some(item) => Ok(Json(Step {
-                    value: Some(item?),
-                    done: false,
-                })),
-                None => {
-                    // Let go of the agent now rather than when this object is collected.
-                    guard.value.take();
-                    Ok(Json(DONE))
-                }
+            if !matches!(item, Some(Ok(_))) {
+                // Let go of the agent now rather than when this object is collected: `for await`
+                // does not call `return()` after an error.
+                guard.value.take();
             }
+            Ok(Json(match item.transpose()? {
+                Some(item) => Step {
+                    value: Some(item),
+                    done: false,
+                },
+                None => DONE,
+            }))
         })
     }
 

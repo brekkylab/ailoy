@@ -3,11 +3,11 @@
 //!
 //! A tool func's arguments, a dict whose keys the tool's parameters schema names, are passed as
 //! keyword arguments; non-object arguments as the one positional argument. A parameter named
-//! `context` is passed the run's context, and one named `cancelled` a `threading.Event` set when the
-//! turn is stopped before the callable returned. The callable returns the result or an awaitable of it,
-//! and the result must be what a message can hold: `None`, a bool, a number, a string, or a list or
-//! dict of those. A Python tool is not handed the sandbox; one that runs commands holds its own
-//! `virtx.Sandbox`.
+//! `context` is passed the run's context, and one named `cancelled` a `threading.Event` set when
+//! the turn is stopped before the callable returned. The callable returns the result or an awaitable
+//! of it, and the result must be what a message can hold: `None`, a bool, a number, a string, or a
+//! list or dict of those. A Python tool is not handed the sandbox; one that runs commands holds its
+//! own `virtx.Sandbox`.
 //!
 //! A hook is called with the tool call and the run's context, and a post-hook also with the
 //! result; see the hook types below for what each returns. Each is bridged the same way a tool
@@ -156,11 +156,10 @@ pub async fn call_py(
 ) -> PyResult<Py<PyAny>> {
     let locals: Option<TaskLocals> = Python::attach(|py| get_current_locals(py).ok());
 
-    let returned = tokio::task::spawn_blocking(move || Python::attach(f))
+    let returned = tokio::task::spawn_blocking(move || Python::attach(f).map(Returned::new))
         .await
-        .map_err(|e| {
-            crate::error::AiloyError::new_err(format!("the call did not finish: {e}"))
-        })??;
+        .map_err(|e| crate::error::AiloyError::new_err(format!("the call did not finish: {e}")))??
+        .take();
 
     let awaited = Python::attach(|py| -> PyResult<_> {
         let returned = returned.bind(py);
@@ -172,6 +171,39 @@ pub async fn call_py(
     match awaited {
         Some(fut) => fut.await,
         None => Ok(returned),
+    }
+}
+
+/// What a callable returned, closed when dropped before it is taken if it is a coroutine: Python
+/// warns of one never awaited.
+struct Returned(Option<Py<PyAny>>);
+
+impl Returned {
+    fn new(returned: Py<PyAny>) -> Self {
+        Returned(Some(returned))
+    }
+
+    fn take(mut self) -> Py<PyAny> {
+        self.0.take().expect("it is taken once")
+    }
+}
+
+impl Drop for Returned {
+    fn drop(&mut self) {
+        let Some(returned) = self.0.take() else {
+            return;
+        };
+        Python::try_attach(|py| -> PyResult<()> {
+            let returned = returned.bind(py);
+            let inspect = py.import("inspect")?;
+            if inspect
+                .call_method1("iscoroutine", (returned,))?
+                .is_truthy()?
+            {
+                returned.call_method0("close")?;
+            }
+            Ok(())
+        });
     }
 }
 

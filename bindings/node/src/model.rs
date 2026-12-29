@@ -227,18 +227,23 @@ impl InferLangModel for JsModel {
         let (call, abort) = call_options();
         let args = infer_args_of(messages, tools, options, call);
         async_stream::try_stream! {
+            // A model that failed is done.
+            let failed = |reason: String| {
+                abort.done();
+                anyhow::Error::msg(reason)
+            };
             let Iterator(next) = infer_stream
                 .call_async_catch(args)
                 .await
-                .map_err(|e| anyhow::anyhow!(reason(e)))?;
+                .map_err(|e| failed(reason(e)))?;
             loop {
                 let step = next
                     .call_async_catch(())
                     .await
-                    .map_err(|e| anyhow::anyhow!(reason(e)))?
+                    .map_err(|e| failed(reason(e)))?
                     .settle()
                     .await
-                    .map_err(anyhow::Error::msg)?;
+                    .map_err(failed)?;
                 if step.done {
                     break;
                 }

@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import json
 import os
 import threading
@@ -838,3 +839,53 @@ async def test_a_cancelled_argument_of_the_models_own_is_the_models():
     agent = await AgentBuilder(MODEL).tool(desc).build()
     await drain(agent.run('orders {"cancelled": true}'))
     assert got == [True]
+
+
+async def test_a_coroutine_returned_after_the_turn_was_stopped_is_closed():
+    called, go, made = threading.Event(), threading.Event(), []
+
+    async def answer():
+        return "late"
+
+    def late(city):
+        called.set()
+        go.wait(5)
+        made.append(answer())
+        return made[0]
+
+    agent = await AgentBuilder(MODEL).tool(tool("late", late)).build()
+    run = agent.run('late {"city": "a"}')
+    outputs = asyncio.create_task(drain(run))
+    assert await asyncio.to_thread(called.wait, 5)
+    await soon(run.aclose())
+    await outputs
+    go.set()
+    for _ in range(100):
+        if made and inspect.getcoroutinestate(made[0]) == inspect.CORO_CLOSED:
+            break
+        await asyncio.sleep(0.02)
+    assert inspect.getcoroutinestate(made[0]) == inspect.CORO_CLOSED
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_a_turn_that_failed_lets_go_of_the_agent(streamed):
+    class Flaky(Echo):
+        failed = False
+
+        def infer(self, messages, tools, options):
+            if not Flaky.failed:
+                Flaky.failed = True
+                raise RuntimeError("rate limit")
+            return super().infer(messages, tools, options)
+
+    ailoy.set_lang_model_provider("flaky", lambda org, name: Flaky(name))
+    try:
+        agent = await AgentBuilder("flaky/m").build()
+        start = agent.run_stream if streamed else agent.run
+        failed = start("go")  # Kept, so that only the error lets go of the agent.
+        with pytest.raises(Exception, match="rate limit"):
+            await drain(failed)
+        assert await soon(drain(start("go")))
+        assert await soon(drain(failed)) == []
+    finally:
+        ailoy.remove_lang_model_provider("flaky")

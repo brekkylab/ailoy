@@ -509,8 +509,9 @@ impl PyAgentRun {
                 () = closed.cancelled() => None,
                 item = stream.next() => item,
             };
-            // At its end the turn lets go of the agent now rather than when this object is collected.
-            step.over = item.is_some();
+            // At its end or an error the turn lets go of the agent now, not when this object is
+            // collected.
+            step.over = matches!(item, Some(Ok(_)));
             item.unwrap_or_else(|| Err(PyStopAsyncIteration::new_err(())))
         })
     }

@@ -980,3 +980,35 @@ test('the signal of a call that was over is not aborted', async (t) => {
   assert.equal(got.context, 'none')
   assert.equal(got.signal.aborted, false)
 })
+
+test('a turn that failed lets go of the agent, and aborts no signal', { timeout: 20000 }, async (t) => {
+  t.after(() => removeLangModelProvider('flaky'))
+  const answer = { role: 'assistant', contents: [{ type: 'text', text: 'ok' }] }
+  const stop = { type: 'stop' }
+  for (const start of ['run', 'runStream']) {
+    const signals = []
+    const attempt = ({ signal }) => {
+      signals.push(signal)
+      if (signals.length === 1) throw new Error('rate limit')
+    }
+    const model = {
+      async infer(messages, tools, options, call) {
+        attempt(call)
+        return { message: answer, finish_reason: stop }
+      },
+      async *inferStream(messages, tools, options, call) {
+        yield { delta: { role: 'assistant', contents: [], tool_calls: [] } }
+        attempt(call)
+        yield { delta: { ...answer, tool_calls: [] }, finish_reason: stop }
+      },
+    }
+    setLangModelProvider('flaky', () => model)
+    const agent = await new AgentBuilder('flaky/m').build()
+    const failed = agent[start]('go')
+    await assert.rejects(drain(failed), /rate limit/)
+    assert.ok((await drain(agent[start]('go'))).length > 0)
+    assert.equal((await failed.next()).done, true)
+    await new Promise((r) => setTimeout(r, 50))
+    assert.deepEqual(signals.map((signal) => signal.aborted), [false, false])
+  }
+})

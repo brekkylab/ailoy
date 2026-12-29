@@ -33,7 +33,7 @@ pub fn call_options() -> (CallOptions, Abort) {
 }
 
 impl Abort {
-    pub fn done(self) {
+    pub fn done(&self) {
         *self.0.lock().unwrap() = State::Over { aborted: false };
     }
 }
