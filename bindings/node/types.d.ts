@@ -115,8 +115,11 @@ export interface ToolDesc {
 
 export type ThinkingEffort = 'low' | 'medium' | 'high'
 
+export type ServiceTier = 'default' | 'fast'
+
 export interface LangModelOptions {
   thinking_effort?: ThinkingEffort
+  service_tier?: ServiceTier
   output_schema?: Value
 }
 

@@ -194,11 +194,12 @@ Any other endpoint that serves the OpenAI-compatible Chat Completions API, such 
 
 ## Model options
 
-These two options work on every backend:
+`thinking_effort` and `output_schema` work on every backend. `service_tier` is for OpenAI's API, and other backends ignore it.
 
 | Option | Builder method | Description |
 | --- | --- | --- |
 | `thinking_effort` | `thinking_effort` (`thinkingEffort`) | How much the model reasons before answering: `low`, `medium` or `high`. If unset, the model's default. |
+| `service_tier` | `service_tier` (`serviceTier`) | Which tier serves the calls: `default`, or `fast`, which answers sooner at a higher price per token. OpenAI can still serve a `fast` call at the default speed and price. If unset, your OpenAI project's setting. |
 | `output_schema` | `output_schema` (`outputSchema`) | A JSON schema the model's answers must match. |
 
 <Tabs syncKey="lang">

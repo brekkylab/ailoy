@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use super::Memory;
 use crate::{
     datatype::Value,
-    model::{LangModelOptions, ThinkingEffort},
+    model::{LangModelOptions, ServiceTier, ThinkingEffort},
     tool::{
         ToolDesc, WebSearchEngineKind,
         r#impl::{
@@ -178,6 +178,14 @@ impl AgentSpec {
         self.model_options
             .get_or_insert_with(LangModelOptions::default)
             .thinking_effort = Some(effort);
+        self
+    }
+
+    /// Which tier of OpenAI's API serves the model's calls.
+    pub fn service_tier(mut self, tier: ServiceTier) -> Self {
+        self.model_options
+            .get_or_insert_with(LangModelOptions::default)
+            .service_tier = Some(tier);
         self
     }
 

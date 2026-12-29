@@ -15,7 +15,7 @@ use ailoy::{
     browser::{Browser, UserBrowser},
     datatype::Value,
     message::Message,
-    model::ThinkingEffort,
+    model::{ServiceTier, ThinkingEffort},
     tool::{ToolDesc, WebSearchEngineKind},
 };
 use futures::{StreamExt as _, stream::BoxStream};
@@ -240,6 +240,15 @@ impl PyAgentBuilder {
     ) -> PyResult<PyRef<'py, Self>> {
         let effort: ThinkingEffort = from_py(&effort, "a thinking effort")?;
         Self::update(slf, |b| Ok(b.thinking_effort(effort)))
+    }
+
+    /// Which tier of OpenAI's API serves the model's calls: `"default"` or `"fast"`.
+    fn service_tier<'py>(
+        slf: PyRef<'py, Self>,
+        tier: Bound<'py, PyAny>,
+    ) -> PyResult<PyRef<'py, Self>> {
+        let tier: ServiceTier = from_py(&tier, "a service tier")?;
+        Self::update(slf, |b| Ok(b.service_tier(tier)))
     }
 
     /// Constrain replies to the JSON schema `schema`.

@@ -21,6 +21,14 @@ pub enum ThinkingEffort {
     High,
 }
 
+/// How the model's API schedules a call, at the price it sets for each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ServiceTier {
+    Default,
+    Fast,
+}
+
 /// A request the model's API refused as sent: a 4xx saying the request itself is wrong,
 /// not that the server is busy or the caller unknown. Sending it again as is gains nothing;
 /// what is in it has to change.
@@ -48,12 +56,17 @@ pub(crate) fn api_error(status: u16, message: String) -> anyhow::Error {
     }
 }
 
-/// Settings every [`InferLangModel`] can apply, whichever way it runs the model.
+/// Settings for an [`InferLangModel`], whichever way it runs the model.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 pub struct LangModelOptions {
     /// How much the model thinks; `None` keeps the model's or backend's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_effort: Option<ThinkingEffort>,
+
+    /// Which tier serves the call; `None` keeps the account's. Only OpenAI's API takes it, and
+    /// the other backends ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<ServiceTier>,
 
     /// JSON schema the output must match.
     #[serde(default, skip_serializing_if = "Option::is_none")]

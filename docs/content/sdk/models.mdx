@@ -309,7 +309,7 @@ fn infer(&self, messages: &[Message], tools: &[ToolDesc], options: &LangModelOpt
 | --- | --- | --- |
 | `messages` | list of [`Message`](/docs/sdk/types/#message) | The conversation to send. |
 | `tools` | list of [`ToolDesc`](/docs/sdk/types/#tooldesc) | Tools to describe to the model. Ailoy doesn't run them: tool calls come back in the reply. |
-| `options` | [`LangModelOptions`](/docs/sdk/types/#langmodeloptions) | `thinking_effort` and `output_schema`. |
+| `options` | [`LangModelOptions`](/docs/sdk/types/#langmodeloptions) | `thinking_effort`, `service_tier` and `output_schema`. |
 
 Note that in Python `tools` and `options` are keyword-only, while in Node.js they are positional.
 

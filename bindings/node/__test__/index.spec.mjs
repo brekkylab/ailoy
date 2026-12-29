@@ -58,6 +58,14 @@ test('an unknown thinking effort is refused', () => {
   })
 })
 
+test('an unknown service tier is refused', () => {
+  new AgentBuilder('m').serviceTier('fast')
+  assert.throws(() => new AgentBuilder('m').serviceTier('warp'), {
+    code: 'INVALID_ARG',
+    message: /service tier/,
+  })
+})
+
 test('an unregistered tool is refused', async (t) => {
   setLangModelProvider('tooled-missing', (org, name) => new Echo(name))
   t.after(() => removeLangModelProvider('tooled-missing'))

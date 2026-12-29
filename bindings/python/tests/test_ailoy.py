@@ -154,6 +154,12 @@ def test_thinking_effort_is_checked():
         AgentBuilder(MODEL).thinking_effort("extreme")
 
 
+def test_service_tier_is_checked():
+    AgentBuilder(MODEL).service_tier("fast")
+    with pytest.raises(ValueError):
+        AgentBuilder(MODEL).service_tier("warp")
+
+
 async def test_building_spends_the_builder():
     builder = AgentBuilder(MODEL)
     await builder.build()

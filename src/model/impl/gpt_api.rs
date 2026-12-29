@@ -19,7 +19,7 @@ use crate::{
         Delta as _, FinishReason, Message, MessageDelta, MessageDeltaOutput, MessageOutput, Part,
         PartDelta, PartDeltaFunction, PartFunction, PartImage, Role, TokenUsage,
     },
-    model::{InferLangModel, LangModelOptions, ThinkingEffort, api_error},
+    model::{InferLangModel, LangModelOptions, ServiceTier, ThinkingEffort, api_error},
     to_value,
     tool::ToolDesc,
 };
@@ -126,6 +126,14 @@ impl GptApiModel {
         // Unstored reasoning can be replayed only in its encrypted form, which comes back
         // only when asked for. A model that does not reason takes the ask all the same.
         obj.insert("include".into(), to_value!(["reasoning.encrypted_content"]));
+
+        if let Some(tier) = options.service_tier {
+            let tier = match tier {
+                ServiceTier::Default => "default",
+                ServiceTier::Fast => "fast",
+            };
+            obj.insert("service_tier".into(), tier.into());
+        }
 
         if let Some(schema) = &options.output_schema {
             obj.insert(
@@ -1042,6 +1050,23 @@ mod tests {
         assert!(reasoning_items(None).is_empty());
         assert!(reasoning_items(Some("opaque-anthropic-signature")).is_empty());
         assert!(reasoning_items(Some(r#"{"type":"reasoning"}"#)).is_empty());
+    }
+
+    #[test]
+    fn the_service_tier_is_sent_only_when_set() {
+        let gpt = GptApiModel::new("gpt-6.1-terra", "k");
+        let messages = [Message::new(Role::User).with_contents([Part::text("hi")])];
+        let tier = |service_tier| {
+            let options = LangModelOptions {
+                service_tier,
+                ..Default::default()
+            };
+            let body = gpt.body(&messages, &[], &options);
+            body.get("service_tier").cloned()
+        };
+        assert_eq!(tier(None), None);
+        assert_eq!(tier(Some(ServiceTier::Default)), Some("default".into()));
+        assert_eq!(tier(Some(ServiceTier::Fast)), Some("fast".into()));
     }
 
     #[test]

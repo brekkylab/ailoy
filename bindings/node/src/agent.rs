@@ -21,7 +21,7 @@ use ailoy::{
     browser::{Browser, UserBrowser},
     datatype::Value,
     message::{Message, MessageDeltaOutput, MessageOutput},
-    model::ThinkingEffort,
+    model::{ServiceTier, ThinkingEffort},
     tool::{ToolDesc, WebSearchEngineKind},
 };
 use futures::{StreamExt as _, stream::BoxStream};
@@ -346,6 +346,18 @@ impl JsAgentBuilder {
     ) -> Result<This<'env>> {
         let effort: ThinkingEffort = from_js(env, effort, "a thinking effort")?;
         self.update(this, |b| Ok(b.thinking_effort(effort)))
+    }
+
+    /// Which tier of OpenAI's API serves the model's calls.
+    #[napi]
+    pub fn service_tier<'env>(
+        &mut self,
+        env: &Env,
+        this: This<'env>,
+        #[napi(ts_arg_type = "'default' | 'fast'")] tier: Unknown<'_>,
+    ) -> Result<This<'env>> {
+        let tier: ServiceTier = from_js(env, tier, "a service tier")?;
+        self.update(this, |b| Ok(b.service_tier(tier)))
     }
 
     /// Constrain replies to the JSON schema `schema`.

@@ -124,10 +124,12 @@ class ToolDesc(TypedDict):
 
 
 ThinkingEffort = Literal["low", "medium", "high"]
+ServiceTier = Literal["default", "fast"]
 
 
 class LangModelOptions(TypedDict):
     thinking_effort: NotRequired[ThinkingEffort]
+    service_tier: NotRequired[ServiceTier]
     output_schema: NotRequired[Value]
 
 
@@ -186,6 +188,7 @@ __all__ = [
     "PartDelta",
     "PartFunction",
     "Role",
+    "ServiceTier",
     "TextPart",
     "ThinkingEffort",
     "TokenUsage",

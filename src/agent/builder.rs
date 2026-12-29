@@ -3,7 +3,7 @@ use crate::{
     browser::{Browser, BrowserSession},
     datatype::Value,
     message::Message,
-    model::ThinkingEffort,
+    model::{ServiceTier, ThinkingEffort},
     tool::{ToolDesc, WebSearchEngineKind},
 };
 
@@ -131,6 +131,12 @@ impl AgentBuilder {
     /// How much the model thinks before it answers. See [`AgentSpec::thinking_effort`].
     pub fn thinking_effort(mut self, effort: ThinkingEffort) -> Self {
         self.spec = self.spec.thinking_effort(effort);
+        self
+    }
+
+    /// Which tier of OpenAI's API serves the model's calls. See [`AgentSpec::service_tier`].
+    pub fn service_tier(mut self, tier: ServiceTier) -> Self {
+        self.spec = self.spec.service_tier(tier);
         self
     }
 
