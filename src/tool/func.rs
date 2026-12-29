@@ -30,6 +30,10 @@ pub struct ToolEnv<'a> {
 impl<'a> ToolEnv<'a> {
     /// The env of a call made outside an agent's run, as in a test of a tool or a hook.
     ///
+    /// A context held in an `Arc`, as [`run_with_ctx`](crate::agent::Agent::run_with_ctx) takes it,
+    /// is lent as `Some(&*context)`. `Some(&context)` lends the `Arc` itself, which
+    /// [`context::<T>()`](Self::context) does not find as a `T`.
+    ///
     /// ```
     /// # futures::executor::block_on(async {
     /// use ailoy::{datatype::Value, tool::ToolEnv, tool_func};

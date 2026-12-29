@@ -1162,6 +1162,62 @@ mod tests {
         );
     }
 
+    /// Records the context and the sandbox each hook was lent.
+    #[derive(Clone, Default)]
+    struct Lent(Arc<StdMutex<Vec<String>>>);
+
+    impl Lent {
+        fn record(&self, hook: &str, env: ToolEnv<'_>) {
+            let context = env.context::<String>().map_or("none", String::as_str);
+            let sandbox = env.sandbox().is_some();
+            let lent = format!("{hook}: context {context}, sandbox {sandbox}");
+            self.0.lock().unwrap().push(lent);
+        }
+    }
+
+    impl ToolPreHook for Lent {
+        fn before(&self, _: &ToolCall, env: ToolEnv<'_>) -> BoxFuture<'static, ToolVerdict> {
+            self.record("pre", env);
+            Box::pin(std::future::ready(ToolVerdict::Allow))
+        }
+    }
+
+    impl ToolPostHook for Lent {
+        fn after(
+            &self,
+            _: &ToolCall,
+            result: Message,
+            env: ToolEnv<'_>,
+        ) -> BoxFuture<'static, Message> {
+            self.record("post", env);
+            Box::pin(std::future::ready(result))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_both_hooks_are_lent_the_context_and_the_sandbox() {
+        let sandbox = crate::test_sandbox().await;
+        let script = [calls(&[("c1", "missing")]), answer("done")];
+        let (_model, spec) = scripted("test-agent-lent-hooks", script);
+        let lent = Lent::default();
+        let state = AgentState::new()
+            .with_sandbox(sandbox.clone())
+            .with_tool_pre_hook(Arc::new(lent.clone()))
+            .with_tool_post_hook(Arc::new(lent.clone()));
+        let mut agent = Agent::try_with_state(spec, state).await.unwrap();
+
+        let context = Arc::new("one".to_owned());
+        agent.run_with_ctx("go", context).count().await;
+
+        assert_eq!(
+            *lent.0.lock().unwrap(),
+            [
+                "pre: context one, sandbox true",
+                "post: context one, sandbox true"
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn test_a_string_query_is_a_user_message() {
         let (model, spec) = scripted("test-agent-string-turns", [answer("one"), answer("two")]);
