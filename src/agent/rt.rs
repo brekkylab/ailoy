@@ -9,6 +9,7 @@ use futures::{
 
 use super::{
     AgentSpec, AgentState, ContextManager,
+    context::unsign,
     image::fit_images_off_runtime,
     memory::{memory_tool, render_memory},
     skill::render_skills,
@@ -49,6 +50,10 @@ pub struct Agent {
     /// Cuts old tool results out of the history as a turn begins, once a call's input has
     /// grown past its limit.
     context_manager: Option<ContextManager>,
+
+    /// Whether the model is Claude, which can refuse signed thinking once anything before it
+    /// has changed.
+    claude: bool,
 }
 
 impl Agent {
@@ -123,6 +128,7 @@ impl Agent {
         }
 
         Ok(Self {
+            claude: split_desc(&spec.model).0 == "anthropic",
             model,
             options: spec.model_options.unwrap_or_default(),
             tool_descs,
@@ -156,6 +162,21 @@ impl Agent {
             && self.state.last_input_tokens.unwrap_or(0) > cm.max_input_tokens
         {
             cm.truncate_history(&mut self.state.history);
+        }
+    }
+
+    /// Cap the images of the history before a model call, in the middle of a turn too.
+    ///
+    /// Only Claude's thinking is unsigned after a replaced image. Gemini refuses a call of the
+    /// turn in progress that has lost its signature, and OpenAI takes its reasoning as it was.
+    fn cap_images(&mut self) {
+        // No context manager acts as one with every setting left out.
+        let default = ContextManager::default();
+        let cm = self.context_manager.as_ref().unwrap_or(&default);
+        if let Some(first) = cm.cap_images(&mut self.state.history)
+            && self.claude
+        {
+            unsign(&mut self.state.history[first..]);
         }
     }
 
@@ -197,6 +218,7 @@ impl Agent {
             // replaced, while that stands: a second refusal puts them back and ends the turn.
             let mut refused: Option<Vec<Message>> = None;
             loop {
+                self.cap_images();
                 let output = match self
                     .model
                     .infer(&self.state.history, &self.tool_descs, &self.options)
@@ -257,6 +279,7 @@ impl Agent {
             let mut committed = false;
             let mut refused: Option<Vec<Message>> = None;
             loop {
+                self.cap_images();
                 let mut deltas =
                     self.model
                         .infer_stream(&self.state.history, &self.tool_descs, &self.options);
@@ -322,10 +345,6 @@ impl Agent {
     /// and truncate the history if it has grown past the context manager's limit.
     async fn begin_turn(&mut self, mut query: Message) {
         close_dangling_calls(&mut self.state.history);
-        // No context manager acts as one with every setting left out.
-        let default = ContextManager::default();
-        let cm = self.context_manager.as_ref().unwrap_or(&default);
-        cm.cap_images(&mut self.state.history);
         if let Some(note) = self.state.browser.as_ref().and_then(|b| b.catch_up()) {
             query.contents.insert(0, Part::text(note));
         }
@@ -1311,38 +1330,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_context_manager_replaces_old_images_at_the_start_of_a_turn() {
-        let name = "test-agent-images";
-        let (model, spec) = scripted(
-            name,
-            [
-                calls(&[("c1", "shot")]),
-                calls(&[("c2", "shot")]),
-                calls(&[("c3", "shot")]),
-                answer("one"),
-                answer("two"),
-            ],
-        );
-        let mut agent = Agent::try_new(spec).await.unwrap();
-        agent.set_context_manager(Some(ContextManager {
-            max_images: 2,
-            preserve_recent_images: 1,
-            ..Default::default()
-        }));
+    async fn test_context_manager_replaces_old_images_before_a_model_call() {
+        for (streamed, claude) in [(false, false), (true, false), (false, true), (true, true)] {
+            let row = format!("streamed: {streamed}, claude: {claude}");
+            let signed = |mut output: MessageOutput| {
+                output.message = output.message.with_signatured_thinking("hm", "sig");
+                output
+            };
+            let (model, spec) = scripted(
+                &format!("test-agent-images-{streamed}-{claude}"),
+                [
+                    calls(&[("c1", "shot")]).map(signed),
+                    calls(&[("c2", "shot")]).map(signed),
+                    calls(&[("c3", "shot")]).map(signed),
+                    answer("one"),
+                    answer("two"),
+                ],
+            );
+            let mut agent = Agent::try_new(spec).await.unwrap();
+            agent.claude = claude;
+            agent.set_context_manager(Some(ContextManager {
+                max_images: 2,
+                preserve_recent_images: 1,
+                ..Default::default()
+            }));
 
-        agent.run(user("first")).for_each(|_| async {}).await;
-        // Within a turn every screenshot stays, over the cap or not.
-        assert_eq!(images_in(&model.seen.lock().unwrap()[3]), 3);
-        assert_eq!(images_in(agent.history()), 3);
+            for query in ["first", "second"] {
+                if streamed {
+                    agent.run_stream(user(query)).for_each(|_| async {}).await;
+                } else {
+                    agent.run(user(query)).for_each(|_| async {}).await;
+                }
+            }
 
-        agent.run(user("second")).for_each(|_| async {}).await;
-        // The turn starts by replacing the oldest, down to those preserved.
-        let seen = model.seen.lock().unwrap();
-        assert_eq!(images_in(&seen[4]), 1);
-        let results: Vec<_> = seen[4].iter().filter(|m| m.role == Role::Tool).collect();
-        assert_eq!(text_of(results[0]), format!("the page{IMAGE_PLACEHOLDER}"));
-        assert_eq!(text_of(results[1]), format!("the page{IMAGE_PLACEHOLDER}"));
-        assert!(results[2].contents[1].is_image());
+            // The third screenshot passes the cap, in the middle of the turn: the oldest go,
+            // down to those preserved.
+            let seen = model.seen.lock().unwrap();
+            let images: Vec<_> = seen.iter().map(|request| images_in(request)).collect();
+            assert_eq!(images, [0, 1, 2, 1, 1], "{row}");
+            let results: Vec<_> = seen[3].iter().filter(|m| m.role == Role::Tool).collect();
+            let replaced = format!("the page{IMAGE_PLACEHOLDER}");
+            assert_eq!(text_of(results[0]), replaced, "{row}");
+            assert_eq!(text_of(results[1]), replaced, "{row}");
+            assert!(results[2].contents[1].is_image(), "{row}");
+
+            // Claude's thinking after the first replaced one is unsigned, another model's not.
+            let signatures: Vec<_> = seen[3]
+                .iter()
+                .filter(|m| m.role == Role::Assistant)
+                .map(|m| m.signature.is_some())
+                .collect();
+            assert_eq!(signatures, [true, !claude, !claude], "{row}");
+        }
     }
 
     #[tokio::test]
@@ -1399,8 +1438,9 @@ mod tests {
 
         let seen = model.seen.lock().unwrap();
         let request = seen.last().unwrap();
-        // Both screenshots go; the person's four stay.
-        assert_eq!(images_in(request), 4);
+        // The screenshot past the cap goes; the person's four stay.
+        assert_eq!(images_in(request), 5);
+        assert_eq!(images_in(&request[request.len() - 1..]), 2);
         assert!(
             request.last().unwrap().contents[1..]
                 .iter()
