@@ -247,6 +247,8 @@ async fn main() -> anyhow::Result<()> {
 
 Your function must return JSON-compatible data: null, a boolean, a number, a string, or a list or object of those.
 
+It can also take the [context](#the-run-context) of the turn, such as which customer is asking, without the model seeing or choosing it.
+
 If a Python or Node.js function raises an exception (or its promise rejects), or a Rust closure returns `Err`, the run continues. The model receives the error as the result, as a text part, for example `error: KeyError: 'no order B-9'`, and can try something else.
 
 Tool calls the model makes in one step run at the same time, so your function may be called again before an earlier call has returned.
@@ -362,13 +364,75 @@ let mut stream = agent.run_with_ctx("When does order A-1001 arrive?", allow);
 
 ### The run context
 
-A context is a value you pass with one turn, which every hook is handed. Use it to decide by what the turn is for, such as who asked, what is in scope or a budget, instead of building a new agent each time. A turn without one hands the hook `None` (Python, Rust) or `null` (Node.js).
+A context is a value you pass with one turn, for its hooks and tool functions to read. Use it to act by what the turn is for, such as who asked, what is in scope or a budget, instead of building a new agent each time. The model does not see it. Every hook is handed the context. A turn without one hands the hook `None` (Python, Rust) or `null` (Node.js).
 
-- **Python**: `run(query, context=...)`. The hook gets the same object.
-- **Node.js**: `run(query, { context })`. The hook gets a copy, as `JSON.parse(JSON.stringify(context))` makes it, and `run` throws when JSON cannot hold the context. A hook that needs a live object, such as a connection, closes over it instead.
+- **Python**: `run(query, context=...)`. Hooks and tools get the same object.
+- **Node.js**: `run(query, { context })`. Each hook and tool gets a copy, as `JSON.parse(JSON.stringify(context))` makes it, and `run` throws when JSON cannot hold the context. One that needs a live object, such as a connection, closes over it instead.
 - **Rust**: `run_with_ctx(query, context)`, with the context in an `Arc`. The hook reads it with `env.context::<T>()`, and so does a tool built with [`ToolFunc::new`](/docs/sdk/tools/#write-the-function).
 
-A Python or Node.js tool function is not handed the context, only the arguments.
+A tool function gets the context as follows. This `my_orders` tool looks up the orders of whoever the turn is for, so the model cannot ask for another customer's:
+
+<Tabs syncKey="lang">
+<TabItem label="Python" icon="seti:python">
+
+Give the function a parameter named `context`. It gets the object you passed to `run`. When the turn has none, it gets the parameter's default, or `None` if there is no default. Leave `context` out of the tool's JSON schema: an argument of that name there is the model's to fill in.
+
+```python
+def my_orders(status, context):
+    return db.orders(customer=context["customer"], status=status)
+
+desc = register_tool(
+    {
+        "name": "my_orders",
+        "description": "List the customer's orders.",
+        "parameters": {
+            "type": "object",
+            "properties": {"status": {"type": "string"}},
+            "required": ["status"],
+        },
+    },
+    my_orders,
+)
+agent = await AgentBuilder(model).tool(desc).build()
+
+async for output in agent.run("What is on its way?", context={"customer": "c-42"}):
+    print(output)
+```
+
+</TabItem>
+<TabItem label="Node.js" icon="seti:javascript">
+
+The function gets the context as its second argument, or no second argument when the turn has none.
+
+```js
+const myOrders = ({ status }, context) => db.orders({ customer: context.customer, status })
+
+const desc = registerTool(
+  {
+    name: 'my_orders',
+    description: "List the customer's orders.",
+    parameters: {
+      type: 'object',
+      properties: { status: { type: 'string' } },
+      required: ['status'],
+    },
+  },
+  myOrders,
+)
+const agent = await new AgentBuilder(model).tool(desc).build()
+
+for await (const output of agent.run('What is on its way?', { context: { customer: 'c-42' } })) {
+  console.log(output)
+}
+```
+
+</TabItem>
+<TabItem label="Rust" icon="seti:rust">
+
+Build the tool with [`ToolFunc::new`](/docs/sdk/tools/#write-the-function), whose closure reads the context with `env.context::<T>()`.
+
+</TabItem>
+</Tabs>
 
 ### Rewrite a result
 

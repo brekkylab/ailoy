@@ -2,10 +2,11 @@
 //! [`ToolPreHook`] and [`ToolPostHook`].
 //!
 //! A tool func's arguments, a dict whose keys the tool's parameters schema names, are passed as
-//! keyword arguments; non-object arguments as the one positional argument. The callable returns
-//! the result or an awaitable of it, and the result must be what a message can hold: `None`, a
-//! bool, a number, a string, or a list or dict of those. A Python tool is not handed the sandbox;
-//! one that runs commands holds its own `virtx.Sandbox`.
+//! keyword arguments; non-object arguments as the one positional argument. A parameter named
+//! `context` is passed the run's context. The callable returns the result or an awaitable of it,
+//! and the result must be what a message can hold: `None`, a bool, a number, a string, or a list or
+//! dict of those. A Python tool is not handed the sandbox; one that runs
+//! commands holds its own `virtx.Sandbox`.
 //!
 //! A hook is called with the tool call and the run's context, and a post-hook also with the
 //! result; see the hook types below for what each returns. Each is bridged the same way a tool
@@ -20,25 +21,82 @@ use ailoy::{
     tool_func,
 };
 use futures::{FutureExt as _, future::BoxFuture};
-use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
+use pyo3::{
+    exceptions::PyValueError,
+    prelude::*,
+    types::{PyDict, PyTuple},
+};
 use pyo3_async_runtimes::{TaskLocals, into_future_with_locals, tokio::get_current_locals};
 
 use crate::convert::{from_py, to_py};
 
-pub fn tool_func(func: Py<PyAny>) -> ToolFunc {
+/// `func` as a tool. If it has a parameter named `context`, that is the run's context, unless
+/// `context` is an argument the model gives.
+pub fn tool_func(py: Python<'_>, func: Py<PyAny>, models_context: bool) -> ToolFunc {
+    let takes = match models_context {
+        true => None,
+        false => context_param(func.bind(py)),
+    };
     let func = Arc::new(func);
-    tool_func!(async |args: Value| -> Result<Value, String> with [func = func.clone()] {
-        call(func, args).await.map_err(|error| error.to_string())
-    })
+    tool_func!(
+        async |args: Value, env: ToolEnv| -> Result<Value, String>
+            with [func = func.clone(), context = context_of(env)] {
+            call(func, args, takes, context).await.map_err(|error| error.to_string())
+        }
+    )
 }
 
-async fn call(func: Arc<Py<PyAny>>, args: Value) -> PyResult<Value> {
+/// A tool's `context` parameter.
+#[derive(Clone, Copy)]
+struct ContextParam {
+    has_default: bool,
+}
+
+/// `func`'s `context` parameter, or `None` if it has none by keyword or its signature is unknown,
+/// as for some built-in functions.
+fn context_param(func: &Bound<'_, PyAny>) -> Option<ContextParam> {
+    let find = || -> PyResult<Option<ContextParam>> {
+        let inspect = func.py().import("inspect")?;
+        let params = inspect
+            .call_method1("signature", (func,))?
+            .getattr("parameters")?;
+        let param = params.call_method1("get", ("context",))?;
+        if param.is_none() {
+            return Ok(None);
+        }
+        let kind: String = param.getattr("kind")?.getattr("name")?.extract()?;
+        if kind != "POSITIONAL_OR_KEYWORD" && kind != "KEYWORD_ONLY" {
+            return Ok(None);
+        }
+        let has_default = !param.getattr("default")?.is(&param.getattr("empty")?);
+        Ok(Some(ContextParam { has_default }))
+    };
+    find().ok().flatten()
+}
+
+async fn call(
+    func: Arc<Py<PyAny>>,
+    args: Value,
+    takes: Option<ContextParam>,
+    context: Option<Py<PyAny>>,
+) -> PyResult<Value> {
     let returned = call_py(move |py| {
         let args = to_py(py, &args)?;
-        match args.cast::<PyDict>() {
-            Ok(kwargs) => func.call(py, (), Some(kwargs)),
-            Err(_) => func.call1(py, (args,)),
+        let (positional, kwargs) = match args.cast_into::<PyDict>() {
+            Ok(kwargs) => (PyTuple::empty(py), kwargs),
+            Err(args) => (PyTuple::new(py, [args.into_inner()])?, PyDict::new(py)),
+        };
+        if let Some(param) = takes {
+            match context {
+                Some(context) => kwargs.set_item("context", context)?,
+                // A `context` the model made up never stands in for the run's.
+                None if param.has_default => {
+                    kwargs.call_method1("pop", ("context", py.None()))?;
+                }
+                None => kwargs.set_item("context", py.None())?,
+            }
         }
+        func.call(py, positional, Some(&kwargs))
     })
     .await?;
     Python::attach(|py| from_py(returned.bind(py), "a tool result a message can hold"))
@@ -126,10 +184,11 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
-/// The run's context — what `run`/`run_stream` were given — handed to a hook as the same object.
+/// The run's context — what `run`/`run_stream` were given — handed to hooks and tools as the same
+/// object.
 pub struct Context(pub Py<PyAny>);
 
-/// `env`'s context as a [`Context`] holds it, cloned for the hook, or `None` when the run had none.
+/// `env`'s context as a [`Context`] holds it, or `None` when the run had none.
 fn context_of(env: ToolEnv<'_>) -> Option<Py<PyAny>> {
     env.context::<Context>()
         .map(|c| Python::attach(|py| c.0.clone_ref(py)))

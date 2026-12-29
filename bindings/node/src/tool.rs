@@ -2,9 +2,10 @@
 //! [`ToolPreHook`] and [`ToolPostHook`].
 //!
 //! A tool func is called with the model's arguments as one object, whose fields the tool's
-//! parameters schema names, and returns the result or a promise of it. The result must be what
-//! a message can hold: `null`, a boolean, a number, a string, or an array or object of those. A
-//! JavaScript tool is not handed the sandbox; one that runs commands holds its own `Sandbox`.
+//! parameters schema names, and then the run's context if it was given one. It returns the result
+//! or a promise of it. The result must be what a message can hold: `null`, a boolean, a number, a
+//! string, or an array or object of those. A JavaScript tool is not handed the sandbox; one that
+//! runs commands holds its own `Sandbox`.
 //!
 //! A hook is called with the tool call and the run's context, and a post-hook also with the
 //! result; see the hook types below for what each returns. Each is bridged the same way a tool
@@ -22,7 +23,8 @@ use futures::{FutureExt as _, future::BoxFuture};
 use napi::{
     Env, JsValue, Status, ValueType,
     bindgen_prelude::{
-        FnArgs, FromNapiValue, Function, JsObjectValue, Object, Promise, ToNapiValue, Unknown,
+        FnArgs, FromNapiValue, Function, JsObjectValue, JsValuesTupleIntoVec, Object, Promise,
+        ToNapiValue, Unknown,
     },
     sys,
     threadsafe_function::ThreadsafeFunction,
@@ -32,11 +34,24 @@ use serde::de::DeserializeOwned;
 
 use crate::{convert::Json, error};
 
-/// Called with the arguments (not error-first). Threadsafe because a JavaScript function runs
+/// Called with [`ToolArgs`] (not error-first). Threadsafe because a JavaScript function runs
 /// only on the JavaScript thread, which a turn leaves free as promises iterate it; weak so a
 /// registered tool does not keep the process alive.
-pub type Callback =
-    ThreadsafeFunction<Json<Value>, Returned<Value>, Json<Value>, Status, false, true>;
+pub type Callback = ThreadsafeFunction<ToolArgs, Returned<Value>, ToolArgs, Status, false, true>;
+
+/// `(args, context)`, or `(args)` when the run was given no context, so that a default the tool
+/// has for its second parameter stands.
+pub struct ToolArgs(Value, Option<Context>);
+
+impl JsValuesTupleIntoVec for ToolArgs {
+    fn into_vec(self, env: sys::napi_env) -> napi::Result<Vec<sys::napi_value>> {
+        let mut args = Json(self.0).into_vec(env)?;
+        if let Some(context) = self.1 {
+            args.extend(context.into_vec(env)?);
+        }
+        Ok(args)
+    }
+}
 
 /// What calling a JavaScript function returned: the result, or a promise of it.
 pub enum Returned<T: DeserializeOwned + Send + 'static> {
@@ -68,13 +83,16 @@ impl<T: DeserializeOwned + Send + 'static> FromNapiValue for Returned<T> {
 
 pub fn tool_func(func: Callback) -> ToolFunc {
     let func = Arc::new(func);
-    tool_func!(async |args: Value| -> Result<Value, String> with [func = func.clone()] {
-        call(&func, args).await
-    })
+    tool_func!(
+        async |args: Value, env: ToolEnv| -> Result<Value, String>
+            with [func = func.clone(), context = env.context::<Context>().cloned()] {
+            call(&func, ToolArgs(args, context)).await
+        }
+    )
 }
 
-async fn call(func: &Callback, args: Value) -> Result<Value, String> {
-    func.call_async_catch(Json(args))
+async fn call(func: &Callback, args: ToolArgs) -> Result<Value, String> {
+    func.call_async_catch(args)
         .await
         .map_err(reason)?
         .settle()
@@ -92,7 +110,8 @@ pub fn reason(error: napi::Error) -> String {
 }
 
 /// The run's context, which `run` and `runStream` were given, as the text `JSON.stringify` makes of
-/// it. Each hook gets its own `JSON.parse` of that, or `null` when the run was given none.
+/// it. Each hook and tool gets its own `JSON.parse` of that; a hook gets `null` when the run was
+/// given none.
 #[derive(Clone)]
 pub struct Context(Arc<str>);
 

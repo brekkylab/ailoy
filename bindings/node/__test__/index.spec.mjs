@@ -816,6 +816,31 @@ test('runStream hands each hook the call and the context, and null without one',
   }
 })
 
+test('a tool gets a copy of the context after its arguments, and only those without one', async (t) => {
+  const server = await fakeModel()
+  t.after(() => server.close())
+  serve('fake', server)
+  const seen = []
+  const add = (...given) => {
+    seen.push(given)
+    if (given[1]) given[1].budget = 0
+    return 5
+  }
+  const agent = await new AgentBuilder('fake/model').tool(registerTool(ADD, add)).build()
+  const context = { budget: 5 }
+  try {
+    for (const options of [{ context }, { context: undefined }, undefined]) {
+      for await (const _ of agent.run('what is 2 + 3?', options)) {
+      }
+    }
+    const args = { a: 2, b: 3 }
+    assert.deepEqual(seen, [[args, { budget: 0 }], [args], [args]])
+    assert.deepEqual(context, { budget: 5 })
+  } finally {
+    await agent.close()
+  }
+})
+
 test('a hook gets the context as JSON has it, and run rejects one JSON cannot hold', async (t) => {
   const server = await fakeModel()
   t.after(() => server.close())

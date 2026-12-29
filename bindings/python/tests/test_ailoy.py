@@ -650,6 +650,59 @@ async def test_run_stream_hands_each_hook_the_call_and_the_very_context_object()
     ]
 
 
+async def ran_with(func, query, **given):
+    """What ``func``, the tool ``weather`` with a ``city``, recorded in a turn on ``query``."""
+    params = {"type": "object", "properties": {"city": {"type": "string"}}}
+    desc = ailoy.register_tool({"name": "weather", "parameters": params}, func)
+    agent = await AgentBuilder(MODEL).tool(desc).build()
+    async for _ in agent.run(query, **given):
+        pass
+
+
+async def test_a_tool_with_a_context_parameter_gets_the_very_object_of_the_run():
+    seen, context = [], object()
+
+    async def later(city, context):
+        seen.append((city, context))
+
+    def by_default(city, *, context="mine"):
+        seen.append((city, context))
+
+    def whole(args, context):
+        seen.append((args, context))
+
+    def plain(**args):
+        seen.append(args)
+
+    paris = 'weather {"city": "Paris"}'
+    made_up = 'weather {"city": "Paris", "context": "made up"}'
+    for func, query, given, got in [
+        (later, paris, {"context": context}, ("Paris", context)),
+        (later, paris, {}, ("Paris", None)),
+        (later, made_up, {"context": context}, ("Paris", context)),
+        (later, made_up, {}, ("Paris", None)),
+        (by_default, paris, {"context": context}, ("Paris", context)),
+        (by_default, made_up, {}, ("Paris", "mine")),
+        (whole, "weather [1]", {"context": context}, ([1], context)),
+        (plain, paris, {"context": context}, {"city": "Paris"}),
+    ]:
+        seen.clear()
+        await ran_with(func, query, **given)
+        assert seen == [got], (func.__name__, query, given)
+
+
+async def test_a_context_the_model_is_asked_for_stays_the_models():
+    seen = []
+    params = {"type": "object", "properties": {"context": {"type": "string"}}}
+    desc = ailoy.register_tool(
+        {"name": "weather", "parameters": params}, lambda context: seen.append(context)
+    )
+    agent = await AgentBuilder(MODEL).tool(desc).build()
+    async for _ in agent.run('weather {"context": "indoors"}', context=object()):
+        pass
+    assert seen == ["indoors"]
+
+
 def test_a_hook_has_to_be_callable():
     for add in [AgentBuilder(MODEL).tool_pre_hook, AgentBuilder(MODEL).tool_post_hook]:
         with pytest.raises(ValueError, match="a hook has to be callable"):

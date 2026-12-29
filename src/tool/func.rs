@@ -260,6 +260,7 @@ pub mod __private {
 /// tool_func!(async |args: Value, sandbox: &Sandbox| -> Value { … })
 /// tool_func!(async |args: Value, id: String| -> Message { … })
 /// tool_func!(async |args: Value, id: String, sandbox: &Sandbox| -> Message { … })
+/// tool_func!(async |args: Value, env: ToolEnv| -> Result<Value, E> with [name = expr, ...] { … })
 /// ```
 ///
 /// Stream — closure body produces a `Stream`/`BoxStream`:
@@ -299,6 +300,17 @@ macro_rules! tool_func {
     (async |$args:ident : Value| -> Result<Value, $err:ty>
         with [$($cap:ident = $expr:expr),* $(,)?] $body:block) => {
         $crate::tool::ToolFunc::new_pure(move |$args, id| {
+            $(let $cap = $expr;)*
+            let fut = async move $body;
+            $crate::tool::__private::message_fut_to_stream(::std::boxed::Box::pin(async move {
+                let result: ::core::result::Result<$crate::datatype::Value, $err> = fut.await;
+                $crate::tool::__private::result_message(id, result)
+            }))
+        })
+    };
+    (async |$args:ident : Value, $env:ident : ToolEnv| -> Result<Value, $err:ty>
+        with [$($cap:ident = $expr:expr),* $(,)?] $body:block) => {
+        $crate::tool::ToolFunc::new(move |$args, id, $env: $crate::tool::ToolEnv<'_>| {
             $(let $cap = $expr;)*
             let fut = async move $body;
             $crate::tool::__private::message_fut_to_stream(::std::boxed::Box::pin(async move {
