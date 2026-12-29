@@ -79,6 +79,14 @@ pub trait InferLangModel: Send + Sync {
     ) -> BoxStream<'static, anyhow::Result<MessageDeltaOutput>> {
         stream_infer_output(self.infer(messages, tools, options))
     }
+
+    /// Whether the model can refuse its signed thinking once a message before it has changed,
+    /// as Claude can. An agent that changes its history then takes the
+    /// [`signature`](Message::signature) off the thinking after the change; other models are
+    /// sent theirs as it was.
+    fn binds_thinking_to_history(&self) -> bool {
+        false
+    }
 }
 
 /// [`InferLangModel::infer_stream`]'s default: `output` as a stream of one item, the whole reply

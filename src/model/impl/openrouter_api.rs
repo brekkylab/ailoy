@@ -200,6 +200,10 @@ impl InferLangModel for OpenRouterApiModel {
             }
         })
     }
+
+    fn binds_thinking_to_history(&self) -> bool {
+        self.model.starts_with("anthropic/")
+    }
 }
 
 /// One client for every call, so connections are reused. The read timeout bounds each

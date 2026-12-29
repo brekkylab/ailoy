@@ -112,11 +112,31 @@ fn next_event(buf: &mut Vec<u8>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ThinkingReplay, cli_program, has_earlier_thinking, next_event, send_either};
+    use super::{
+        BedrockApiModel, ClaudeApiModel, GeminiApiModel, OpenRouterApiModel, ThinkingReplay,
+        cli_program, has_earlier_thinking, next_event, send_either,
+    };
     use crate::{
         message::{Message, Part, Role},
-        model::api_error,
+        model::{InferLangModel, api_error},
     };
+
+    #[test]
+    fn claude_binds_its_thinking_to_the_history_through_every_backend() {
+        let bedrock = |id: &str| BedrockApiModel::new(id, "key", "us-east-1");
+        let openrouter = |id: &str| OpenRouterApiModel::new(id, "key");
+        let models: [(&dyn InferLangModel, bool); 6] = [
+            (&ClaudeApiModel::new("claude-opus-5-6", "key"), true),
+            (&bedrock("global.anthropic.claude-opus-5-6"), true),
+            (&openrouter("anthropic/claude-opus-5.6"), true),
+            (&bedrock("openai.gpt-oss-120b-1:0"), false),
+            (&openrouter("google/gemini-3.8-flash"), false),
+            (&GeminiApiModel::new("gemini-3.8-flash", "key"), false),
+        ];
+        for (i, (model, binds)) in models.into_iter().enumerate() {
+            assert_eq!(model.binds_thinking_to_history(), binds, "model {i}");
+        }
+    }
 
     #[test]
     fn thinking_is_included_only_where_signed() {

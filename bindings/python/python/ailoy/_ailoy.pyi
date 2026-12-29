@@ -141,7 +141,9 @@ class LangModel:
 
 class CustomLangModel(Protocol):
     """A model of your own, as a factory given to ``set_lang_model_provider`` returns it.
-    ``infer_stream`` is optional: without it, streaming gives ``infer``'s output as one delta."""
+    ``infer_stream`` is optional: without it, streaming gives ``infer``'s output as one delta.
+    So is ``binds_thinking_to_history``: set it to ``True`` when the model can refuse its signed
+    thinking once a message before it has changed, as Claude can."""
 
     def infer(
         self, messages: list[Message], tools: list[ToolDesc], options: LangModelOptions

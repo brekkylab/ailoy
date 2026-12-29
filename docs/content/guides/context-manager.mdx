@@ -71,7 +71,7 @@ At the start of each turn, after your message is added to the history, the agent
 - A turn is a user message and everything after it, up to the next user message. The last `preserve_recent_turns` turns, including the one just started, are left as they are. `1` and `0` both keep only the current turn.
 - In older turns, the content of each tool result becomes `[context truncated]`. The result keeps the id of the call it answers, because some APIs, such as Anthropic's, reject a tool call without a result.
 - The system message, your messages, and the text and tool calls of the model's messages are never changed. No message is removed.
-- The model's `thinking` stays in the history, but from the first replaced result on it loses its `signature`, because Claude can reject signed thinking once anything before it has changed. A provider that signs its reasoning (Claude, OpenAI, Gemini, OpenRouter) is then no longer sent that part of it.
+- The model's `thinking` stays in the history. With Claude, it loses its `signature` from the first replaced result on, because Claude can reject signed thinking once anything before it has changed. Claude is then no longer sent that part of its reasoning. Other models keep their signatures. If you serve Claude through a [custom model](/docs/sdk/models/#custom-model), set `binds_thinking_to_history` on it.
 
 The placeholders replace the results in the agent's history, so `agent.history` shows them too.
 
@@ -88,7 +88,7 @@ Before each call to the model, if tool results hold more than `max_images` image
 - Only images in tool results count: screenshots, images read with `imgread`, images an MCP tool returns. Images you attach to your own messages are never replaced.
 - The cap counts images across all turns, including the current one.
 - Images the model hasn't seen yet are never replaced, even when one reply's calls return more than `preserve_recent_images`.
-- With Claude, `thinking` loses its `signature` from the first replaced image on, as with the token limit, so Claude is no longer sent that part of its reasoning. Other models keep theirs.
+- With Claude, `thinking` loses its `signature` from the first replaced image on, as with the token limit.
 
 ## Large images are resized
 

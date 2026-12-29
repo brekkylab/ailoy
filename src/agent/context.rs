@@ -41,12 +41,12 @@ impl ContextManager {
     /// has its contents replaced by `"[context truncated]"` but keeps its `id`: Anthropic
     /// returns HTTP 400 for a tool-use id with no matching tool result.
     ///
-    /// The thinking after the first result replaced is [`unsign`]ed.
-    ///
     /// Whole turns are never dropped; that would need a post-truncation token estimate.
-    pub(super) fn truncate_history(&self, history: &mut [Message]) {
+    ///
+    /// Returns the index of the first message changed.
+    pub(super) fn truncate_history(&self, history: &mut [Message]) -> Option<usize> {
         if history.is_empty() {
-            return;
+            return None;
         }
 
         // ── Locate preserve boundary ───────────────────────────────────────────────
@@ -89,9 +89,7 @@ impl ContextManager {
                 };
             }
         }
-        if let Some(first) = first_replaced {
-            unsign(&mut history[first..]);
-        }
+        first_replaced
     }
 
     /// Over [`max_images`](Self::max_images) images in the tool results of `history`, replace
@@ -127,14 +125,6 @@ impl ContextManager {
             first_replaced.get_or_insert(i);
         }
         first_replaced
-    }
-}
-
-/// Take the signatures off `messages`, which follow one that was changed: Claude can refuse
-/// signed thinking once anything before it has changed, and is sent only what is signed.
-pub(super) fn unsign(messages: &mut [Message]) {
-    for message in messages {
-        message.signature = None;
     }
 }
 
@@ -390,28 +380,14 @@ mod tests {
         );
     }
 
-    /// Whether each assistant message of `history` has its signature.
-    fn signed(history: &[Message]) -> Vec<bool> {
-        history
-            .iter()
-            .filter(|m| m.role == Role::Assistant)
-            .map(|m| m.signature.is_some())
-            .collect()
-    }
-
-    /// `message`, led by thinking that is signed.
-    fn thought(message: Message) -> Message {
-        message.with_signatured_thinking("hm", "sig")
-    }
-
     #[test]
-    fn test_thinking_after_the_first_result_replaced_loses_its_signature() {
+    fn test_truncation_tells_the_first_message_it_changed() {
         let turn = |id: &str| {
             [
                 user("u"),
-                thought(tool_call_asst(id, "f")),
+                tool_call_asst(id, "f"),
                 tool_result(id),
-                thought(asst("a")),
+                asst("a"),
             ]
         };
         let cm = ContextManager {
@@ -423,30 +399,19 @@ mod tests {
         history.extend(turn("c1"));
         history.extend(turn("c2"));
         history.push(user("u"));
-        cm.truncate_history(&mut history);
-        // The call before the first result keeps its signature.
-        assert_eq!(signed(&history), [true, false, false, false]);
-        assert!(
-            history
-                .iter()
-                .filter(|m| m.role == Role::Assistant)
-                .all(|m| m.thinking.as_deref() == Some("hm"))
-        );
-
-        // Truncated again with nothing new to replace, what was signed since stays signed.
-        history[4] = thought(asst("a"));
-        cm.truncate_history(&mut history);
-        assert_eq!(signed(&history), [true, true, false, false]);
+        assert_eq!(cm.truncate_history(&mut history), Some(3));
+        // One replaced before is not changed again: nothing, and then only what is new.
+        assert_eq!(cm.truncate_history(&mut history), None);
+        history.push(user("u"));
+        assert_eq!(cm.truncate_history(&mut history), Some(7));
     }
 
     #[test]
     fn test_the_cap_tells_the_first_message_it_changed() {
-        let mut history = vec![sys(), user("u1"), thought(asst("a1")), shot("c1")];
-        history.extend([thought(asst("a2")), shot("c2"), thought(asst("a3"))]);
+        let mut history = vec![sys(), user("u1"), asst("a1"), shot("c1")];
+        history.extend([asst("a2"), shot("c2"), asst("a3")]);
         assert_eq!(with_images(2, 1).cap_images(&mut history), None);
         assert_eq!(with_images(1, 1).cap_images(&mut history), Some(3));
-        // What becomes of the thinking after it is for the agent to say.
-        assert_eq!(signed(&history), [true, true, true]);
     }
 
     #[test]

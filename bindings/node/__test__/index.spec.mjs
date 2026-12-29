@@ -515,6 +515,38 @@ test('a custom provider may stream and be async', async (t) => {
   assert.equal(deltas.length, 4)
 })
 
+test('a custom model says whether its thinking is bound to the history', async (t) => {
+  t.after(() => removeLangModelProvider('signing'))
+  t.after(() => removeToolProvider('noop'))
+  const noop = registerTool({ name: 'noop', parameters: { type: 'object' } }, () => 'done')
+
+  for (const binds of [undefined, false, true]) {
+    const seen = []
+    setLangModelProvider('signing', () => ({
+      bindsThinkingToHistory: binds,
+      infer(messages) {
+        seen.push(messages)
+        const message = { role: 'assistant', contents: [], thinking: 'hm', signature: 'sig' }
+        const calls = seen.length === 1
+        if (calls) {
+          const call = { name: 'noop', arguments: {} }
+          message.tool_calls = [{ type: 'function', id: 'c1', function: call }]
+        }
+        const usage = { input_tokens: 200, output_tokens: 1 }
+        return { message, finish_reason: { type: calls ? 'tool_call' : 'stop' }, usage }
+      },
+    }))
+    const agent = await new AgentBuilder('signing/x')
+      .tool(noop)
+      .contextManager({ maxInputTokens: 100, preserveRecentTurns: 1 })
+      .build()
+    for (const query of ['one', 'two']) for await (const _ of agent.run(query));
+    // The second turn replaced the first's tool result, which the second reply came after.
+    const signed = seen[2].filter((m) => m.role === 'assistant').map((m) => 'signature' in m)
+    assert.deepEqual(signed, [true, !binds], `bindsThinkingToHistory: ${binds}`)
+  }
+})
+
 test('a custom provider may hand back a built-in model', async (t) => {
   const server = await fakeModel()
   t.after(() => server.close())

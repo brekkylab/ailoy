@@ -460,6 +460,38 @@ async def test_a_custom_provider_may_stream_and_be_async():
     ailoy.remove_lang_model_provider("mine-async")
 
 
+@pytest.mark.parametrize("binds", [None, False, True])
+async def test_a_custom_model_says_whether_its_thinking_is_bound_to_the_history(binds):
+    seen = []
+
+    class Signing:
+        def infer(self, messages, tools, options):
+            seen.append(messages)
+            message = {"role": "assistant", "contents": [], "thinking": "hm", "signature": "sig"}
+            reason = "stop"
+            if len(seen) == 1:
+                call = {"id": "c1", "function": {"name": "noop", "arguments": {}}}
+                message["tool_calls"] = [{"type": "function", **call}]
+                reason = "tool_call"
+            usage = {"input_tokens": 200, "output_tokens": 1}
+            return {"message": message, "finish_reason": {"type": reason}, "usage": usage}
+
+    if binds is not None:
+        Signing.binds_thinking_to_history = binds
+    ailoy.set_lang_model_provider("signing", lambda org, name: Signing())
+    try:
+        builder = AgentBuilder("signing/x").tool(tool("noop", lambda args: "done"))
+        agent = await builder.context_manager(max_input_tokens=100, preserve_recent_turns=1).build()
+        await run(agent, "one")
+        await run(agent, "two")
+    finally:
+        ailoy.remove_lang_model_provider("signing")
+        ailoy.remove_tool_provider("noop")
+    # The second turn replaced the first's tool result, which the second reply came after.
+    signed = ["signature" in m for m in seen[2] if m["role"] == "assistant"]
+    assert signed == [True, not binds]
+
+
 async def test_a_custom_provider_may_hand_back_a_built_in_model():
     built = await ailoy.LangModel.create(MODEL)
     ailoy.set_lang_model_provider("alias", lambda org, name: built)

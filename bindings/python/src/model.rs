@@ -13,6 +13,8 @@
 //!   one, and optionally
 //! - `infer_stream(messages, tools, options)`, returning an async iterable of
 //!   `MessageDeltaOutput` dicts. Without it, streaming gives `infer`'s output as one delta.
+//! - `binds_thinking_to_history`, whether it can refuse its signed thinking once a message
+//!   before it has changed, as Claude can; `False` without it. Read as the factory returns.
 //!
 //! Each takes the messages, tool descriptions and options in their dict forms. The factory is
 //! called synchronously, whenever an agent or `LangModel.create` builds a model of the org;
@@ -127,7 +129,10 @@ impl PyLangModel {
 }
 
 /// A model of Python's own, as a factory returned it.
-struct PyModel(Arc<Py<PyAny>>);
+struct PyModel {
+    model: Arc<Py<PyAny>>,
+    binds_thinking_to_history: bool,
+}
 
 /// The positional arguments of the model's methods, in their dict forms.
 fn args<'py>(
@@ -150,7 +155,7 @@ impl InferLangModel for PyModel {
         tools: &[ToolDesc],
         options: &LangModelOptions,
     ) -> BoxFuture<'static, anyhow::Result<MessageOutput>> {
-        let model = self.0.clone();
+        let model = self.model.clone();
         let (messages, tools, options) = (messages.to_vec(), tools.to_vec(), options.clone());
         Box::pin(async move {
             let returned = call_py(move |py| {
@@ -170,12 +175,12 @@ impl InferLangModel for PyModel {
         tools: &[ToolDesc],
         options: &LangModelOptions,
     ) -> BoxStream<'static, anyhow::Result<MessageDeltaOutput>> {
-        let streams = Python::attach(|py| self.0.bind(py).hasattr("infer_stream"));
+        let streams = Python::attach(|py| self.model.bind(py).hasattr("infer_stream"));
         if !matches!(streams, Ok(true)) {
             return ailoy::model::stream_infer_output(self.infer(messages, tools, options));
         }
 
-        let model = self.0.clone();
+        let model = self.model.clone();
         let (messages, tools, options) = (messages.to_vec(), tools.to_vec(), options.clone());
         async_stream::try_stream! {
             let locals = Python::attach(|py| get_current_locals(py).ok());
@@ -204,6 +209,10 @@ impl InferLangModel for PyModel {
         }
         .boxed()
     }
+
+    fn binds_thinking_to_history(&self) -> bool {
+        self.binds_thinking_to_history
+    }
 }
 
 /// The models of `org` from what `factory` returns for it.
@@ -214,7 +223,14 @@ fn custom(factory: Py<PyAny>) -> LangModelProvider {
             if let Ok(model) = model.bind(py).cast::<PyLangModel>() {
                 return Ok(model.get().model());
             }
-            Ok(Arc::new(PyModel(Arc::new(model))))
+            let binds = match model.bind(py).getattr_opt("binds_thinking_to_history")? {
+                Some(binds) => binds.is_truthy()?,
+                None => false,
+            };
+            Ok(Arc::new(PyModel {
+                model: Arc::new(model),
+                binds_thinking_to_history: binds,
+            }))
         })
         .map_err(Into::into)
     })
