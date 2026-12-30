@@ -535,20 +535,23 @@ fn content_part(part: &Part) -> anyhow::Result<Value> {
     })
 }
 
-/// An image as `inlineData`. The API takes no image URLs, so only `data:` URIs pass.
+/// An image as `inlineData`. The API takes no image URLs, so only `data:` URIs pass. Any other is
+/// an [`api_error`], as if the API had refused it, so that an agent takes it out of a tool result
+/// instead of failing every later call.
 pub(super) fn inline_image(image: &PartImage) -> anyhow::Result<Value> {
     let (mime_type, data) = match image {
         PartImage::Embedded { mime_type, data } => (mime_type.clone(), data.base64()),
         PartImage::Url { url } => {
+            let refused = |reason: &str| api_error(400, format!("{reason}: {url}"));
             let rest = url
                 .strip_prefix("data:")
-                .with_context(|| format!("Gemini takes no image URLs, only data URIs: {url}"))?;
+                .ok_or_else(|| refused("Gemini takes no image URLs, only data URIs"))?;
             let (meta, data) = rest
                 .split_once(',')
-                .with_context(|| format!("malformed data URI: {url}"))?;
+                .ok_or_else(|| refused("malformed image data URI"))?;
             let mime_type = meta
                 .strip_suffix(";base64")
-                .with_context(|| format!("only base64 data URIs are supported: {url}"))?;
+                .ok_or_else(|| refused("only base64 image data URIs are supported"))?;
             (mime_type.to_owned(), data.to_owned())
         }
     };
@@ -1038,7 +1041,11 @@ mod tests {
             url: "data:image/png;base64".into(),
         })
         .unwrap_err();
-        assert!(no_comma_err.to_string().contains("malformed data URI"));
+        assert!(
+            no_comma_err
+                .to_string()
+                .contains("malformed image data URI")
+        );
 
         let non_base64_err = inline_image(&PartImage::Url {
             url: "data:image/svg+xml,<svg/>".into(),
@@ -1047,7 +1054,7 @@ mod tests {
         assert!(
             non_base64_err
                 .to_string()
-                .contains("only base64 data URIs are supported")
+                .contains("only base64 image data URIs are supported")
         );
     }
 }

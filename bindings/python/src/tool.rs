@@ -4,9 +4,9 @@
 //! A tool func's arguments, a dict whose keys the tool's parameters schema names, are passed as
 //! keyword arguments; non-object arguments as the one positional argument. A parameter named
 //! `context` is passed the run's context. The callable returns the result or an awaitable of it,
-//! and the result must be what a message can hold: `None`, a bool, a number, a string, or a list or
-//! dict of those. A Python tool is not handed the sandbox; one that runs commands holds its own
-//! `virtx.Sandbox`.
+//! and the result must be a tool message, whose parts the model gets as they are, or what a message
+//! can hold: `None`, a bool, a number, a string, or a list or dict of those. A Python tool is not
+//! handed the sandbox; one that runs commands holds its own `virtx.Sandbox`.
 //!
 //! A hook is called with the tool call and the run's context, and a post-hook also with the
 //! result; see the hook types below for what each returns. Each is bridged the same way a tool
@@ -16,11 +16,10 @@ use std::sync::Arc;
 
 use ailoy::{
     datatype::Value,
-    message::Message,
+    message::{FinishReason, Message, MessageOutput, Part, Role},
     tool::{ToolCall, ToolEnv, ToolFunc, ToolPostHook, ToolPreHook, ToolVerdict},
-    tool_func,
 };
-use futures::{FutureExt as _, future::BoxFuture};
+use futures::{FutureExt as _, StreamExt as _, future::BoxFuture, stream};
 use pyo3::{
     exceptions::PyValueError,
     prelude::*,
@@ -38,12 +37,21 @@ pub fn tool_func(py: Python<'_>, func: Py<PyAny>, models_context: bool) -> ToolF
         false => context_param(func.bind(py)),
     };
     let func = Arc::new(func);
-    tool_func!(
-        async |args: Value, env: ToolEnv| -> Result<Value, String>
-            with [func = func.clone(), context = context_of(env)] {
-            call(func, args, takes, context).await.map_err(|error| error.to_string())
-        }
-    )
+    ToolFunc::new(move |args, id, env| {
+        let func = func.clone();
+        let context = context_of(env);
+        stream::once(async move {
+            let contents = call(func, args, takes, context)
+                .await
+                .unwrap_or_else(|error| vec![Part::text(format!("error: {error}"))]);
+            MessageOutput {
+                message: Message::new(Role::Tool).with_contents(contents).with_id(id),
+                finish_reason: FinishReason::Stop {},
+                usage: None,
+            }
+        })
+        .boxed()
+    })
 }
 
 /// A tool's `context` parameter.
@@ -74,12 +82,13 @@ fn context_param(func: &Bound<'_, PyAny>) -> Option<ContextParam> {
     find().ok().flatten()
 }
 
+/// The parts `func` returns: a tool message's own, or anything else as one value.
 async fn call(
     func: Arc<Py<PyAny>>,
     args: Value,
     takes: Option<ContextParam>,
     context: Option<Py<PyAny>>,
-) -> PyResult<Value> {
+) -> PyResult<Vec<Part>> {
     let returned = call_py(move |py| {
         let args = to_py(py, &args)?;
         let (positional, kwargs) = match args.cast_into::<PyDict>() {
@@ -99,7 +108,25 @@ async fn call(
         func.call(py, positional, Some(&kwargs))
     })
     .await?;
-    Python::attach(|py| from_py(returned.bind(py), "a tool result a message can hold"))
+    Python::attach(|py| {
+        let returned = returned.bind(py);
+        if let Some(contents) = message_contents(returned)? {
+            return from_py(&contents, "a tool message");
+        }
+        let value: Value = from_py(returned, "a tool result a message can hold")?;
+        Ok(vec![Part::value(value)])
+    })
+}
+
+/// The `contents` of a dict with the role `"tool"`; `None` for anything else.
+fn message_contents<'py>(returned: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let Ok(dict) = returned.cast::<PyDict>() else {
+        return Ok(None);
+    };
+    match dict.get_item("role")? {
+        Some(role) if role.eq("tool")? => dict.get_item("contents"),
+        _ => Ok(None),
+    }
 }
 
 /// Call into Python with `f` and await what it returns if that is awaitable.

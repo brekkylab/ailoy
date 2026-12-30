@@ -245,13 +245,63 @@ async fn main() -> anyhow::Result<()> {
 | Node.js | One object | The function can return a promise |
 | Rust | A `Value`, in a closure passed to `tool_func!` | Put `async` before the closure to use `.await` in its body |
 
-Your function must return JSON-compatible data: null, a boolean, a number, a string, or a list or object of those.
+Your function must return JSON-compatible data: null, a boolean, a number, a string, or a list or object of those. To show the model an image, return a [tool message](#show-the-model-an-image).
 
 It can also take the [context](#the-run-context) of the turn, such as which customer is asking, without the model seeing or choosing it.
 
 If a Python or Node.js function raises an exception (or its promise rejects), or a Rust closure returns `Err`, the run continues. The model receives the error as the result, as a text part, for example `error: KeyError: 'no order B-9'`, and can try something else.
 
 Tool calls the model makes in one step run at the same time, so your function may be called again before an earlier call has returned.
+
+### Show the model an image
+
+A function can return a whole tool message, whose parts the model gets as they are. This is how a tool of yours shows the model a screenshot or a chart:
+
+<Tabs syncKey="lang">
+<TabItem label="Python" icon="seti:python">
+
+```python
+def screenshot():
+    return {
+        "role": "tool",
+        "contents": [
+            {"type": "text", "text": "The page after signing in."},
+            {"type": "image", "image": {"type": "embedded", "mime_type": "image/png", "data": png_bytes}},
+        ],
+    }
+```
+
+</TabItem>
+<TabItem label="Node.js" icon="seti:javascript">
+
+```js
+const screenshot = () => ({
+  role: 'tool',
+  contents: [
+    { type: 'text', text: 'The page after signing in.' },
+    { type: 'image', image: { type: 'embedded', mime_type: 'image/png', data: pngBuffer } },
+  ],
+})
+```
+
+</TabItem>
+<TabItem label="Rust" icon="seti:rust">
+
+```rust
+tool_func!(|_args: Value, id: String| -> Message {
+    Message::new(Role::Tool)
+        .with_contents([
+            Part::text("The page after signing in."),
+            Part::image_embedded("image/png", png_bytes.clone()).unwrap(),
+        ])
+        .with_id(id)
+})
+```
+
+</TabItem>
+</Tabs>
+
+In Python and Node.js, Ailoy sets the message's `id` for you. An object with the role `"tool"` and `contents` is always read as a message, and the model gets an error if its contents are not [parts](/docs/guides/message-format/). Embed the image as above: Gemini and Bedrock take no image URLs, and the model is told that such an image was refused. Models that take tool results only as text see a label instead of the image, as with [`imgread`](#shell-and-file-tools).
 
 ### Run commands in the sandbox from your function
 

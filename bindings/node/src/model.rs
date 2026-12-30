@@ -173,7 +173,7 @@ where
 
 /// A model of JavaScript's own, as a factory returned it.
 struct JsModel {
-    infer: Arc<Tsfn<InferArgs, Returned<MessageOutput>>>,
+    infer: Arc<Tsfn<InferArgs, Returned<Json<MessageOutput>>>>,
     infer_stream: Option<Arc<Tsfn<InferArgs, Iterator>>>,
 }
 
@@ -205,7 +205,8 @@ impl InferLangModel for JsModel {
                 .call_async_catch(args)
                 .await
                 .map_err(|e| anyhow::anyhow!(reason(e)))?;
-            returned.settle().await.map_err(anyhow::Error::msg)
+            let Json(output) = returned.settle().await.map_err(anyhow::Error::msg)?;
+            Ok(output)
         })
     }
 
@@ -225,7 +226,7 @@ impl InferLangModel for JsModel {
                 .await
                 .map_err(|e| anyhow::anyhow!(reason(e)))?;
             loop {
-                let step = next
+                let Json(step) = next
                     .call_async_catch(())
                     .await
                     .map_err(|e| anyhow::anyhow!(reason(e)))?
@@ -253,7 +254,7 @@ struct Step {
 }
 
 /// The iterator `inferStream` returned, as its `next` method.
-struct Iterator(Tsfn<(), Returned<Step>>);
+struct Iterator(Tsfn<(), Returned<Json<Step>>>);
 
 impl FromNapiValue for Iterator {
     unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> napi::Result<Self> {
@@ -271,7 +272,7 @@ impl FromNapiValue for Iterator {
             let iterator = method.apply(iterable, ())?;
             unsafe { Object::from_napi_value(env, iterator.raw())? }
         };
-        let next: Function<(), Returned<Step>> = iterator
+        let next: Function<(), Returned<Json<Step>>> = iterator
             .get("next")?
             .ok_or_else(|| napi::Error::new(Status::InvalidArg, "not an async iterable"))?;
         Ok(Iterator(bound(next, iterator)?))
@@ -301,7 +302,7 @@ impl FromNapiValue for Made {
             return Ok(Made(model.model()));
         }
         let model = unsafe { Object::from_napi_value(env, napi_val)? };
-        let infer: Function<InferArgs, Returned<MessageOutput>> = model
+        let infer: Function<InferArgs, Returned<Json<MessageOutput>>> = model
             .get("infer")?
             .ok_or_else(|| napi::Error::new(Status::InvalidArg, "a model has an `infer` method"))?;
         let infer_stream = match model.get::<Function<InferArgs, Iterator>>("inferStream")? {
