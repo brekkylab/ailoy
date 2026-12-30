@@ -56,11 +56,18 @@ class TurnVerdict:
         """Whether the turn ends."""
         ...
 
+class _ToolPreHookOfReply(Protocol):
+    def __call__(
+        self, call: ToolCall, context: Any, /, *, calls: list[ToolCall]
+    ) -> ToolVerdict | None | Awaitable[ToolVerdict | None]: ...
+
 #: A pre-hook: given the call and the run's ``context``, return ``ToolVerdict.deny(reason)`` to
 #: refuse the call, or ``ToolVerdict.allow()`` / ``None`` to let it run. One that raises refuses
 #: the call. May be a coroutine. One with a parameter ``calls`` is also given, as ``calls=``, every
 #: call of the model's reply, this one included, in the model's order.
-ToolPreHook = Callable[..., ToolVerdict | None | Awaitable[ToolVerdict | None]]
+ToolPreHook = (
+    Callable[[ToolCall, Any], ToolVerdict | None | Awaitable[ToolVerdict | None]] | _ToolPreHookOfReply
+)
 #: A post-hook: given the call, its result, and the run's ``context``, return a message to put in
 #: the result's place, or ``None`` to keep it. One that raises withholds it from the
 #: model, which gets an error instead. May be a coroutine.

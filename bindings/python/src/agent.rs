@@ -489,7 +489,7 @@ pub struct PyAgentRun {
     stream: Arc<Mutex<Stream>>,
     /// Ends a step under way, which holds `stream`.
     closed: CancellationToken,
-    /// The asyncio tasks of the Python callables the turn awaits, which `aclose()` waits for.
+    /// The asyncio tasks that ending the turn cancelled or started, which `aclose()` waits for.
     #[pyo3(get, name = "_tasks")]
     tasks: Py<PySet>,
 }

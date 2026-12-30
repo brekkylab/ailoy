@@ -104,7 +104,7 @@ fn message_contents<'env>(returned: &Unknown<'env>) -> napi::Result<Option<Unkno
 /// What calling a JavaScript function returned: the result, or a promise of it.
 pub enum Returned<T: FromNapiValue + Send + 'static> {
     Ready(T),
-    Pending(Promise<T>),
+    Pending(Promise<Settled<T>>),
 }
 
 impl<T: FromNapiValue + Send + 'static> Returned<T> {
@@ -112,8 +112,18 @@ impl<T: FromNapiValue + Send + 'static> Returned<T> {
     pub async fn settle(self) -> napi::Result<T> {
         match self {
             Returned::Ready(value) => Ok(value),
-            Returned::Pending(promise) => promise.await,
+            Returned::Pending(promise) => promise.await?.0,
         }
+    }
+}
+
+/// What a promise gave, as a `T`, or why it is not one. An error out of reading it would be thrown
+/// in the promise's own `then`, and come back as one the program threw.
+pub struct Settled<T>(napi::Result<T>);
+
+impl<T: FromNapiValue> FromNapiValue for Settled<T> {
+    unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> napi::Result<Self> {
+        Ok(Settled(unsafe { T::from_napi_value(env, napi_val) }))
     }
 }
 
