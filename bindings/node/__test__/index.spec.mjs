@@ -1075,6 +1075,9 @@ test('a turn that failed lets go of the agent, and aborts no signal', { timeout:
 
 test('a generator of a stopped turn is closed', { timeout: 20000 }, async (t) => {
   t.after(() => removeLangModelProvider('closing'))
+  // The turn is over before its generator is closed, and closing it does not keep the process alive.
+  const alive = setTimeout(() => {}, 20000)
+  t.after(() => clearTimeout(alive))
   // A `finally` that throws reaches nobody, as an unhandled rejection would.
   for (const failing of [false, true]) {
     const closed = later()
