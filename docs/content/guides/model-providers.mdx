@@ -318,7 +318,7 @@ If you pass tools, they are only described to the model. Any tool calls come bac
 
 ### Options for OpenAI's API
 
-`openai_options` (`openaiOptions`) holds the settings only OpenAI's own API takes, for the `openai` org on the `api` backend. On any other backend `build()` fails, Bedrock and OpenRouter included. A [custom model](#use-a-custom-model) receives them in its `options`, under `openai`.
+`openai_options` (`openaiOptions`) holds the settings only OpenAI's own API takes, for the `openai` org on the `api` backend. On any other backend, Bedrock and OpenRouter included, or for another org's model, `build()` fails. A [custom model](#use-a-custom-model) receives them in its `options`, under `openai`.
 
 | Option | Description |
 | --- | --- |
@@ -464,7 +464,7 @@ In Python and Node.js, the factory itself must return the model directly, not an
 | `ANTHROPIC_API_KEY is not set` (or another `…_API_KEY`), at `build()` | Set the variable before building the agent; a blank one counts as unset. [Backends](#backends) lists each org's variable. |
 | `'<org>' has no CLI`, or `'<org>' has no API of its own` | Only `anthropic`, `openai` and `google` have a CLI, and `api` knows only the orgs in [Name a model](#name-a-model). Use `bedrock`, `openrouter` or `self-hosted` for any other. |
 | `no provider set for lang model org '<org>'` | The org has no default backend. Set one with `set_lang_model_provider` first. |
-| `openai options are for the 'openai' org on the 'api' backend, …` | The model runs on another backend. Set `openai` to `api` with `set_lang_model_provider`, or leave out `openai_options`. |
+| `openai options are for the 'openai' org on the 'api' backend, …` | The model runs on another backend, or is another org's. For an OpenAI model, set `openai` to `api` with `set_lang_model_provider`. For any other, leave out `openai_options`. |
 | `AWS_BEARER_TOKEN_BEDROCK is not set` | Bedrock is reached with a bearer token, not AWS access keys or a profile. Set the token. |
 | `Bedrock request failed with status …` on the first turn | The region is wrong, as `us-east-1` is used when neither `AWS_REGION` nor `AWS_DEFAULT_REGION` is set, or Bedrock doesn't serve the model there. Ailoy builds an id for any model, so a model Bedrock lacks, such as Gemini, fails only when it is called. |
 | `SELF_HOSTED_BASE_URL is not set` | Set it, or give the server per org with `set_lang_model_provider` ([A server of your own](#use-your-own-model-server)). |

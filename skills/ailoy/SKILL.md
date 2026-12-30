@@ -95,7 +95,7 @@ What else the builder takes, by what the task needs:
 | pick up an earlier conversation | `.history(messages)`, e.g. a previous agent's `agent.history` |
 | keep long runs within the context window | `.context_manager(max_input_tokens=..., preserve_recent_turns=..., max_images=..., preserve_recent_images=...)`, which blanks old tool results past `max_input_tokens` (off unless given) and old screenshots past `max_images` (30, `0` for off) |
 | think harder, or less | `.thinking_effort("low" \| "medium" \| "high")` |
-| get answers sooner from OpenAI's API, for a higher price | `.openai_options(service_tier="fast")`, only for `openai` on `api`: `build()` fails on another backend |
+| get answers sooner from OpenAI's API, for a higher price | `.openai_options(service_tier="fast")`, only for `openai` on `api`: `build()` fails on another backend or for another org |
 | answer in a fixed shape | `.output_schema({...})`, a JSON schema |
 
 A stdio MCP server runs on the host, with your program's access, not in the sandbox. Register only servers you trust. [`docs/content/guides/using-mcp.mdx`](../../docs/content/guides/using-mcp.mdx) has both transports in all three languages. [`docs/content/guides/using-browser.mdx`](../../docs/content/guides/using-browser.mdx) has the browser's options and what it asks the user before letting the agent in.
