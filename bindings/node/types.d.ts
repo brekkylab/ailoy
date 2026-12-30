@@ -129,11 +129,20 @@ export interface CallOptions {
   signal: AbortSignal
 }
 
+/** The last argument of a tool or a hook of yours. */
+export interface ToolCallOptions extends CallOptions {
+  /**
+   * End the turn once every call of the model's reply has its result: the model is not asked again,
+   * and the run ends without a reply. For the function to call before it is done.
+   */
+  endTurn: () => void
+}
+
 /** Whether a call runs: a verdict, or nothing to let it. `context` is the run's, or `null`. */
 export type ToolPreHook = (
   call: ToolCall,
   context: any,
-  options: CallOptions,
+  options: ToolCallOptions,
 ) => Verdict | null | undefined | void | Promise<Verdict | null | undefined | void>
 
 /** The message to use as the call's result, or nothing to keep it. One that throws withholds it. */
@@ -141,7 +150,7 @@ export type ToolPostHook = (
   call: ToolCall,
   result: Message,
   context: any,
-  options: CallOptions,
+  options: ToolCallOptions,
 ) => Message | null | undefined | void | Promise<Message | null | undefined | void>
 
 export type ThinkingEffort = 'low' | 'medium' | 'high'

@@ -884,6 +884,39 @@ async def test_a_synchronous_tool_is_told_when_its_turn_is_stopped():
     assert not events[0].is_set()
 
 
+@pytest.mark.parametrize("by", ["tool", "async tool", "pre-hook", "post-hook"])
+async def test_a_tool_or_a_hook_ends_the_turn(by):
+    def weather(city, end_turn):
+        if by == "tool":
+            end_turn()
+        return "sunny"
+
+    async def later(city, end_turn):
+        await asyncio.sleep(0)
+        end_turn()
+        return "sunny"
+
+    def before(call, context, end_turn):
+        if by == "pre-hook":
+            end_turn()
+            return ToolVerdict.deny("enough")
+
+    async def after(call, result, context, *, end_turn):
+        if by == "post-hook":
+            end_turn()
+
+    desc = tool("weather", later if by == "async tool" else weather)
+    agent = await AgentBuilder(MODEL).tool(desc).tool_pre_hook(before).tool_post_hook(after).build()
+    outputs = await run(agent, 'weather {"city": "Paris"}')
+    assert [o["message"]["role"] for o in outputs] == ["assistant", "tool"]
+    result = outputs[-1]["message"]["contents"][0]
+    assert ("enough" in result["text"]) if by == "pre-hook" else (result["value"] == "sunny")
+    assert agent.history[-1]["role"] == "tool"
+
+    outputs = await run(agent, "hello")
+    assert [o["message"]["role"] for o in outputs] == ["assistant"]
+
+
 async def test_a_cancelled_argument_of_the_models_own_is_the_models():
     got = []
     desc = ailoy.register_tool(

@@ -117,18 +117,16 @@ impl PyAgentBuilder {
     /// return `ToolVerdict.deny(reason)`, or to raise, refuses the call.
     fn tool_pre_hook<'py>(slf: PyRef<'py, Self>, hook: Py<PyAny>) -> PyResult<PyRef<'py, Self>> {
         registry::ensure_callable(slf.py(), &hook, "a hook")?;
-        Self::update(slf, |b| {
-            Ok(b.tool_pre_hook(Arc::new(tool::PyPreHook::new(hook))))
-        })
+        let hook = Arc::new(tool::PyPreHook::new(slf.py(), hook));
+        Self::update(slf, |b| Ok(b.tool_pre_hook(hook)))
     }
 
     /// Pass each tool call's result through `hook` before it reaches the history, in the order
     /// added. One that returns `None` keeps the result, and one that raises withholds it.
     fn tool_post_hook<'py>(slf: PyRef<'py, Self>, hook: Py<PyAny>) -> PyResult<PyRef<'py, Self>> {
         registry::ensure_callable(slf.py(), &hook, "a hook")?;
-        Self::update(slf, |b| {
-            Ok(b.tool_post_hook(Arc::new(tool::PyPostHook::new(hook))))
-        })
+        let hook = Arc::new(tool::PyPostHook::new(slf.py(), hook));
+        Self::update(slf, |b| Ok(b.tool_post_hook(hook)))
     }
 
     /// `engines` by name — `"Google"`, `"DuckDuckGo"`, … — or every engine when empty.

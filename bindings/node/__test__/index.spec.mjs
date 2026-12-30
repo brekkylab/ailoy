@@ -1025,6 +1025,36 @@ test('return() ends a step under way and aborts what it waits on', { timeout: 20
   await stop(await builder().build(), streaming, (a) => a.runStream('go'))
 })
 
+for (const by of ['tool', 'pre-hook', 'post-hook']) {
+  test(`a ${by} ends the turn`, async (t) => {
+    const server = await fakeModel()
+    t.after(() => server.close())
+    serve('fake', server)
+    const add = async ({ a, b }, _context, { endTurn }) => {
+      if (by === 'tool') endTurn()
+      return a + b
+    }
+    const agent = await new AgentBuilder('fake/model')
+      .tool(registerTool(ADD, add))
+      .toolPreHook((_call, _context, { endTurn }) => {
+        if (by !== 'pre-hook') return
+        endTurn()
+        return ToolVerdict.deny('enough')
+      })
+      .toolPostHook((_call, _result, _context, { endTurn }) => {
+        if (by === 'post-hook') endTurn()
+      })
+      .build()
+    try {
+      const outputs = await drain(agent.run('what is 2 + 3?'))
+      assert.deepEqual(outputs.map((o) => o.message.role), ['assistant', 'tool'])
+      assert.equal(agent.history.at(-1).role, 'tool')
+    } finally {
+      await agent.close()
+    }
+  })
+}
+
 test('the signal of a call that was over is not aborted', async (t) => {
   setLangModelProvider('stopping', () => callsOnce('quick'))
   t.after(() => removeLangModelProvider('stopping'))

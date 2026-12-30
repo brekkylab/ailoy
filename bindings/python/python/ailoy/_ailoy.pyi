@@ -37,12 +37,14 @@ class ToolVerdict:
 
 #: A pre-hook: given the call and the run's ``context``, return ``ToolVerdict.deny(reason)`` to
 #: refuse the call, or ``ToolVerdict.allow()`` / ``None`` to let it run. One that raises refuses
-#: the call. May be a coroutine.
-ToolPreHook = Callable[[ToolCall, Any], ToolVerdict | None | Awaitable[ToolVerdict | None]]
+#: the call. May be a coroutine. One with a parameter named ``end_turn`` gets the function a tool
+#: does (see ``register_tool``).
+ToolPreHook = Callable[..., ToolVerdict | None | Awaitable[ToolVerdict | None]]
 #: A post-hook: given the call, its result, and the run's ``context``, return a message to put in
 #: the result's place, or ``None`` to keep it. One that raises withholds it from the
-#: model, which gets an error instead. May be a coroutine.
-ToolPostHook = Callable[[ToolCall, Message, Any], Message | None | Awaitable[Message | None]]
+#: model, which gets an error instead. May be a coroutine, and may take ``end_turn`` as a pre-hook
+#: does.
+ToolPostHook = Callable[..., Message | None | Awaitable[Message | None]]
 
 class AgentBuilder:
     """Filled in place and emptied by ``build()``. Every setter returns this builder."""
@@ -195,9 +197,12 @@ def remove_tool_provider(name: str) -> bool: ...
 def register_tool(desc: ToolDesc, func: Callable[..., Any | Awaitable[Any]]) -> ToolDesc:
     """Build the tool ``desc`` describes by calling ``func``, and hand ``desc`` back.
 
-    A parameter of ``func`` named ``context`` gets the run's context, and one named ``cancelled`` a
-    ``threading.Event`` set when the turn is stopped before ``func`` returned, unless ``desc`` has
-    a parameter of that name.
+    A parameter of ``func`` named ``context`` gets the run's context, one named ``cancelled`` a
+    ``threading.Event`` set when the turn is stopped before ``func`` returned, and one named
+    ``end_turn`` a function that ends the turn, unless ``desc`` has a parameter of that name.
+
+    ``end_turn()``, called before ``func`` returns, ends the turn once every call of the model's
+    reply has its result: the model is not asked again, and the run ends without a reply.
 
     ``func`` returns JSON-compatible data, or a tool message (``{"role": "tool", "contents":
     [...]}``) whose parts, images included, the model gets as they are."""

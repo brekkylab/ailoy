@@ -222,7 +222,7 @@ Adds a hook asked before each tool call runs, to watch it or refuse it. Hooks ar
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `hook` | callable (Python/Node.js), `Arc<dyn ToolPreHook>` (Rust) | Called with the call (`id`, `name`, `args`) and the run's context. Returns `ToolVerdict.deny(reason)` to refuse the call, or `ToolVerdict.allow()`/nothing to allow it. One that throws refuses the call. May be async. |
+| `hook` | callable (Python/Node.js), `Arc<dyn ToolPreHook>` (Rust) | Called with the call (`id`, `name`, `args`) and the run's context. Returns `ToolVerdict.deny(reason)` to refuse the call, or `ToolVerdict.allow()`/nothing to allow it. One that throws refuses the call. May be async, and may [end the turn](/docs/guides/tools/#limit-the-calls-of-a-turn). |
 
 ## tool_post_hook
 
@@ -254,7 +254,7 @@ Adds a hook asked after each tool call that was not refused, to rewrite its resu
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `hook` | callable (Python/Node.js), `Arc<dyn ToolPostHook>` (Rust) | Called with the call, its result, and the run's context. Returns a message to replace the result, or nothing to keep it. One that throws withholds it: the model gets an error instead. May be async. |
+| `hook` | callable (Python/Node.js), `Arc<dyn ToolPostHook>` (Rust) | Called with the call, its result, and the run's context. Returns a message to replace the result, or nothing to keep it. One that throws withholds it: the model gets an error instead. May be async, and may [end the turn](/docs/guides/tools/#limit-the-calls-of-a-turn). |
 
 ## web_search_tool
 

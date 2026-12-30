@@ -17,7 +17,7 @@ use std::sync::Arc;
 use ailoy::{
     datatype::Value,
     message::{FinishReason, Message, MessageOutput, Part, Role},
-    tool::{ToolCall, ToolEnv, ToolFunc, ToolPostHook, ToolPreHook, ToolVerdict},
+    tool::{ToolCall, ToolEnv, ToolFunc, ToolPostHook, ToolPreHook, ToolVerdict, Turn},
 };
 use futures::{FutureExt as _, StreamExt as _, future::BoxFuture, stream};
 use napi::{
@@ -133,9 +133,9 @@ pub fn tool_func(func: Callback) -> ToolFunc {
     let func = Arc::new(func);
     ToolFunc::new(move |args, id, env| {
         let func = func.clone();
-        let context = env.context::<Context>().cloned();
+        let (context, turn) = (env.context::<Context>().cloned(), env.turn());
         stream::once(async move {
-            let (options, abort) = call_options();
+            let (options, abort) = call_options(Some(turn));
             let result = call(&func, ToolArgs(args, context, options)).await;
             abort.done();
             let contents =
@@ -294,9 +294,9 @@ impl ToolPreHook for JsPreHook {
     fn before(&self, call: &ToolCall, env: ToolEnv<'_>) -> BoxFuture<'static, ToolVerdict> {
         let cb = self.0.clone();
         let call = call.clone();
-        let context = Context::of(env);
+        let (context, turn) = (Context::of(env), env.turn());
         async move {
-            match call_pre(&cb, call, context).await {
+            match call_pre(&cb, call, context, turn).await {
                 Ok(Some(Verdict::Deny(reason))) => ToolVerdict::Deny(reason),
                 Ok(Some(Verdict::Allow) | None) => ToolVerdict::Allow,
                 Err(_) => ToolVerdict::Deny(FAILED.to_owned()),
@@ -325,9 +325,9 @@ impl ToolPostHook for JsPostHook {
     ) -> BoxFuture<'static, Message> {
         let cb = self.0.clone();
         let call = call.clone();
-        let context = Context::of(env);
+        let (context, turn) = (Context::of(env), env.turn());
         async move {
-            match call_post(&cb, call.clone(), result.clone(), context).await {
+            match call_post(&cb, call.clone(), result.clone(), context, turn).await {
                 Ok(Some(message)) => message,
                 Ok(None) => result,
                 Err(_) => call.post_hook_failed(),
@@ -341,8 +341,9 @@ async fn call_pre(
     cb: &PreCallback,
     call: ToolCall,
     context: Context,
+    turn: Turn,
 ) -> Result<Option<Verdict>, String> {
-    let (options, abort) = call_options();
+    let (options, abort) = call_options(Some(turn));
     let called = cb.call_async_catch((Json(call), context, options).into());
     let verdict = async { called.await.map_err(reason)?.settle().await }.await;
     abort.done();
@@ -354,8 +355,9 @@ async fn call_post(
     call: ToolCall,
     result: Message,
     context: Context,
+    turn: Turn,
 ) -> Result<Option<Message>, String> {
-    let (options, abort) = call_options();
+    let (options, abort) = call_options(Some(turn));
     let called = cb.call_async_catch((Json(call), Json(result), context, options).into());
     let message = async { called.await.map_err(reason)?.settle().await }.await;
     abort.done();

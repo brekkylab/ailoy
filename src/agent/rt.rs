@@ -21,7 +21,7 @@ use crate::{
     model::{InferLangModel, LangModelOptions, RequestRefused, create_lang_model},
     tool::{
         CancellationToken, ToolCall, ToolDesc, ToolEnv, ToolFunc, ToolPostHook, ToolPreHook,
-        ToolVerdict, create_tool, r#impl::get_web_search_tool_factory, tool_error,
+        ToolVerdict, Turn, create_tool, r#impl::get_web_search_tool_factory, tool_error,
     },
 };
 
@@ -263,11 +263,15 @@ impl Agent {
                     break;
                 }
 
-                let mut results = self.call_tools(calls, context.clone());
+                let turn = Turn::default();
+                let mut results = self.call_tools(calls, context.clone(), turn.clone());
                 while let Some(message) = results.next().await {
                     let message = message?;
                     self.state.history.push(message.clone());
                     yield tool_output(message);
+                }
+                if turn.is_ended() {
+                    break;
                 }
             }
         })
@@ -354,11 +358,15 @@ impl Agent {
                     break;
                 }
 
-                let mut results = self.call_tools(calls, context.clone());
+                let turn = Turn::default();
+                let mut results = self.call_tools(calls, context.clone(), turn.clone());
                 while let Some(message) = results.next().await {
                     let message = message?;
                     self.state.history.push(message.clone());
                     yield tool_output(message).into();
+                }
+                if turn.is_ended() {
+                    break;
                 }
             }
         })
@@ -397,6 +405,7 @@ impl Agent {
         &self,
         calls: Vec<Part>,
         context: Option<Arc<dyn Any + Send + Sync>>,
+        turn: Turn,
     ) -> BoxStream<'static, anyhow::Result<Message>> {
         let sandbox = self.state.sandbox.clone();
         let pre_hooks = self.tool_pre_hooks.clone();
@@ -413,6 +422,7 @@ impl Agent {
                     tool,
                     sandbox.clone(),
                     context.clone(),
+                    turn.clone(),
                     pre_hooks.clone(),
                     post_hooks.clone(),
                 )
@@ -579,13 +589,16 @@ async fn call_tool(
     tool: Option<ToolFunc>,
     sandbox: Option<Sandbox>,
     context: Option<Arc<dyn Any + Send + Sync>>,
+    turn: Turn,
     pre_hooks: Vec<Arc<dyn ToolPreHook>>,
     post_hooks: Vec<Arc<dyn ToolPostHook>>,
 ) -> Message {
     let call = ToolCall::new(id.clone(), name.clone(), args.clone());
     let cancellation = CancellationToken::new();
     let stopped = cancellation.clone().drop_guard();
-    let env = ToolEnv::new(sandbox.as_ref(), context.as_deref()).with_cancellation(&cancellation);
+    let env = ToolEnv::new(sandbox.as_ref(), context.as_deref())
+        .with_cancellation(&cancellation)
+        .with_turn(&turn);
     let mut message = match refusal(&pre_hooks, &call, env).await {
         Some(reason) => tool_error(
             id.clone(),
@@ -1282,6 +1295,107 @@ mod tests {
             told.starts_with("error: the call was interrupted"),
             "{told}"
         );
+    }
+
+    /// Ends the turn from the hook its context names, denying the call from a pre-hook.
+    struct Ends;
+
+    impl ToolPreHook for Ends {
+        fn before(&self, call: &ToolCall, env: ToolEnv<'_>) -> BoxFuture<'static, ToolVerdict> {
+            let ends = call.name == "quick" && env.context::<&str>() == Some(&"pre");
+            let turn = env.turn();
+            Box::pin(async move {
+                if !ends {
+                    return ToolVerdict::Allow;
+                }
+                turn.end();
+                ToolVerdict::Deny("enough".to_owned())
+            })
+        }
+    }
+
+    impl ToolPostHook for Ends {
+        fn after(
+            &self,
+            call: &ToolCall,
+            result: Message,
+            env: ToolEnv<'_>,
+        ) -> BoxFuture<'static, Message> {
+            if call.name == "quick" && env.context::<&str>() == Some(&"post") {
+                env.turn().end();
+            }
+            Box::pin(std::future::ready(result))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_a_tool_or_a_hook_ends_the_turn_once_every_call_has_its_result() {
+        set_tool_provider(
+            "quick",
+            ToolProvider::from(ToolFunc::new(|_args, id, env: ToolEnv<'_>| {
+                if env.context::<&str>() == Some(&"tool") {
+                    env.turn().end();
+                }
+                stream::once(std::future::ready(tool_output(
+                    Message::new(Role::Tool).with_id(id),
+                )))
+                .boxed()
+            })),
+        );
+        set_tool_provider(
+            "slow",
+            ToolProvider::from(tool_func!(async |_args: Value| -> Value {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                Value::string("slow is over")
+            })),
+        );
+        let both = || calls(&[("c1", "quick"), ("c2", "slow")]);
+        for stream in [false, true] {
+            for by in ["tool", "pre", "post"] {
+                let script = [both(), answer("after")];
+                let (model, spec) = scripted(&format!("test-agent-ends-{by}-{stream}"), script);
+                let spec = ["quick", "slow"].into_iter().fold(spec, |spec, name| {
+                    spec.tool(ToolDescBuilder::new(name).build())
+                });
+                let state = AgentState::new()
+                    .with_tool_pre_hook(Arc::new(Ends))
+                    .with_tool_post_hook(Arc::new(Ends));
+                let mut agent = Agent::try_with_state(spec, state).await.unwrap();
+
+                let context: Arc<dyn Any + Send + Sync> = Arc::new(by);
+                let failed = match stream {
+                    false => {
+                        agent
+                            .run_with_ctx("go", context)
+                            .any(async |o| o.is_err())
+                            .await
+                    }
+                    true => {
+                        agent
+                            .run_stream_with_ctx("go", context)
+                            .any(async |o| o.is_err())
+                            .await
+                    }
+                };
+                assert!(!failed);
+                assert_eq!(
+                    model.seen.lock().unwrap().len(),
+                    1,
+                    "{by}: the model is not asked again"
+                );
+                let roles: Vec<_> = agent.history().iter().map(|m| m.role.clone()).collect();
+                assert_eq!(
+                    roles[2..],
+                    [Role::Assistant, Role::Tool, Role::Tool],
+                    "{by}"
+                );
+                let over = Part::value(Value::string("slow is over"));
+                assert!(agent.history().iter().any(|m| m.contents.contains(&over)));
+
+                agent.run("go on").count().await;
+                assert_eq!(text_of(agent.history().last().unwrap()), "after");
+            }
+        }
     }
 
     #[tokio::test]

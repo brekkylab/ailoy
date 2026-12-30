@@ -80,6 +80,7 @@ Nothing runs until you iterate the turn. Each step of your loop moves the turn f
 
 - To stop a turn, break out of the loop. In Python, if you keep the run in a variable, also call `aclose()` on it: until then the turn isn't over, and the agent's next turn waits for it. In Rust, drop the stream.
 - To stop it from elsewhere, such as a Stop button, while the loop waits for the next output, call `aclose()` (Python) or `return()` (Node.js) on the run. The loop then ends as it does at the end of a turn. In Python, cancelling the task while it waits for the next output stops the turn too. If the task can be cancelled inside the loop's body, call `aclose()` in a `finally`.
+- To end it from a tool or a hook, once the calls under way are done, see [End the turn from your function](/docs/guides/tools/#end-the-turn-from-your-function).
 - When the next turn starts, any tool call left without a result gets a result saying it was interrupted. This keeps the conversation in a form the model's API accepts.
 
 Stopping a turn also stops what it was waiting for:

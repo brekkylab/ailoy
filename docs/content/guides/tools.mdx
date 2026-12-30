@@ -282,7 +282,7 @@ const orderStatus = async ({ order_id }, context, { signal }) => {
 }
 ```
 
-Hooks and the methods of a [custom model](/docs/sdk/models/#custom-model) get the same object as their last argument.
+Hooks and the methods of a [custom model](/docs/sdk/models/#custom-model) get such an object as their last argument too.
 
 </TabItem>
 <TabItem label="Rust" icon="seti:rust">
@@ -291,6 +291,46 @@ The tool's future is dropped, which stops what it awaits. For work a drop doesn'
 
 </TabItem>
 </Tabs>
+
+### End the turn from your function
+
+A function can end the turn it is called in, for example once it has handed over the answer itself. The turn ends once every call the model made in that step has its result. The model isn't asked again, so the run ends after the tool results, without a reply. The results stay in the history, and the next turn continues from them.
+
+Call it before your function returns. To tell your own program why the turn ended, record it in the [context](#the-run-context) or a variable.
+
+<Tabs syncKey="lang">
+<TabItem label="Python" icon="seti:python">
+
+Give the function a parameter named `end_turn`, and call it. Leave `end_turn` out of the tool's JSON schema.
+
+```python
+def submit_answer(answer, context, end_turn):
+    context["answer"] = answer
+    end_turn()
+```
+
+</TabItem>
+<TabItem label="Node.js" icon="seti:javascript">
+
+The third argument also holds `endTurn`.
+
+```js
+let submitted
+const submitAnswer = ({ answer }, context, { endTurn }) => {
+  submitted = answer
+  endTurn()
+}
+```
+
+</TabItem>
+<TabItem label="Rust" icon="seti:rust">
+
+Build the tool with [`ToolFunc::new`](/docs/sdk/tools/#write-the-function) and call `env.turn().end()`.
+
+</TabItem>
+</Tabs>
+
+A [hook](#hooks) can end the turn too, whatever the tool: see [Limit the calls of a turn](#limit-the-calls-of-a-turn). To stop a turn at once instead, without waiting for its calls, see [Stop a turn early](/docs/guides/running/#stop-a-turn-early).
 
 ### Show the model an image
 
@@ -446,6 +486,73 @@ let mut agent = AgentBuilder::new("anthropic/claude-haiku-5-5")
 
 let allow: Arc<dyn std::any::Any + Send + Sync> = Arc::new(vec!["order_status".to_string()]);
 let mut stream = agent.run_with_ctx("When does order A-1001 arrive?", allow);
+```
+
+</TabItem>
+</Tabs>
+
+### Limit the calls of a turn
+
+A hook ends the turn as [a tool does](#end-the-turn-from-your-function): a Python hook that has a parameter named `end_turn` gets the function, a Node.js hook finds `endTurn` in its last argument, and a Rust hook calls `env.turn().end()`. This pre-hook refuses the calls past a limit and ends the turn:
+
+<Tabs syncKey="lang">
+
+<TabItem label="Python" icon="seti:python">
+
+```python
+def limit(call, context, end_turn):
+    context["calls"] += 1
+    if context["calls"] > 20:
+        end_turn()
+        return ToolVerdict.deny("this turn has made all the calls it may")
+
+
+agent = await AgentBuilder("anthropic/claude-haiku-5-5").tool(desc).tool_pre_hook(limit).build()
+
+async for output in agent.run("When does order A-1001 arrive?", context={"calls": 0}):
+    ...
+```
+
+</TabItem>
+<TabItem label="Node.js" icon="seti:javascript">
+
+```js
+let calls = 0
+const limit = (call, context, { endTurn }) => {
+  calls += 1
+  if (calls <= 20) return
+  endTurn()
+  return ToolVerdict.deny('this turn has made all the calls it may')
+}
+
+const agent = await new AgentBuilder('anthropic/claude-haiku-5-5').tool(desc).toolPreHook(limit).build()
+```
+
+</TabItem>
+<TabItem label="Rust" icon="seti:rust">
+
+```rust
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// The run's context: how many calls the turn has made.
+struct Calls(AtomicUsize);
+
+struct Limit;
+
+impl ToolPreHook for Limit {
+    fn before(&self, _: &ToolCall, env: ToolEnv<'_>) -> BoxFuture<'static, ToolVerdict> {
+        let calls = env.context::<Calls>().map_or(0, |c| c.0.fetch_add(1, Ordering::Relaxed));
+        let turn = env.turn();
+        async move {
+            if calls < 20 {
+                return ToolVerdict::Allow;
+            }
+            turn.end();
+            ToolVerdict::Deny("this turn has made all the calls it may".into())
+        }
+        .boxed()
+    }
+}
 ```
 
 </TabItem>
