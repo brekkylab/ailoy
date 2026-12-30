@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     datatype::Value,
     message::{Message, MessageDeltaOutput, MessageOutput},
+    model::OpenAiOptions,
     tool::ToolDesc,
 };
 
@@ -49,7 +50,8 @@ pub(crate) fn api_error(status: u16, message: String) -> anyhow::Error {
     }
 }
 
-/// Settings every [`InferLangModel`] can apply, whichever way it runs the model.
+/// Settings every [`InferLangModel`] can apply, whichever way it runs the model, beside those
+/// of one vendor's API.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 pub struct LangModelOptions {
     /// How much the model thinks; `None` keeps the model's or backend's default.
@@ -59,6 +61,11 @@ pub struct LangModelOptions {
     /// JSON schema the output must match.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<Value>,
+
+    /// Settings for OpenAI's API. An agent whose model runs any other way fails to build with
+    /// them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openai: Option<OpenAiOptions>,
 }
 
 /// A language model that can be run on a conversation.

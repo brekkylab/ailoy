@@ -310,7 +310,7 @@ An agent's definition as JSON, for [`Agent.from_spec`](/docs/sdk/agent/#from_spe
 | `model` | string | The model, `<org>/<name>`. |
 | `instruction` | string, optional | The system prompt. |
 | `tools` | list of [`ToolDesc`](#tooldesc), optional | The agent's tools, including any sandbox tools. |
-| `model_options` | [`LangModelOptions`](#langmodeloptions), optional | Thinking effort and output schema. |
+| `model_options` | [`LangModelOptions`](#langmodeloptions), optional | Thinking effort, output schema and settings for OpenAI's API. |
 | `web_search_engines` | list of [`WebSearchEngine`](#websearchengine), optional | The engines for `web_search`. |
 | `skills` | list of strings, optional | Skill folders, as paths in the sandbox. |
 | `memory` | [`Memory`](#memory), optional | The memory folder on this machine, and its size limit. |
@@ -323,6 +323,15 @@ Rust: `ailoy::agent::AgentSpec`, which also has builder methods (`AgentSpec::new
 | --- | --- | --- |
 | `thinking_effort` | `"low"`, `"medium"` or `"high"`, optional | How much the model reasons. If unset, the model's default. |
 | `output_schema` | JSON schema, optional | A schema the model's answers must match. |
+| `openai` | [`OpenAiOptions`](#openaioptions), optional | Settings only OpenAI's API takes. An agent on another backend fails to build with them; a [`LangModel`](/docs/sdk/models/) run directly ignores them there. |
+
+## OpenAiOptions
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `service_tier` | [`ServiceTier`](#servicetier), optional | Which tier serves the calls. If unset, your OpenAI project's setting. |
+
+Rust: `ailoy::model::OpenAiOptions`. Used in [`LangModelOptions`](#langmodeloptions) and [`AgentBuilder.openai_options`](/docs/sdk/agent-builder/#openai_options).
 
 ## Backend
 
@@ -359,6 +368,10 @@ Rust: `ailoy::agent::Memory`, created with `Memory::new(dir).with_limit(n)`.
 ## ThinkingEffort
 
 `"low"`, `"medium"` or `"high"`: how much a model reasons before it answers. Used in [`LangModelOptions`](#langmodeloptions) and [`AgentBuilder.thinking_effort`](/docs/sdk/agent-builder/#thinking_effort).
+
+## ServiceTier
+
+`"default"` or `"fast"`: which tier of OpenAI's API serves a model's calls. Used in [`OpenAiOptions`](#openaioptions).
 
 ## Value
 
