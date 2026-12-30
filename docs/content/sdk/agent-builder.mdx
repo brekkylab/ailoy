@@ -60,6 +60,7 @@ In Python and Node.js, the builder is changed in place, and `build()` empties it
 | [`tool`](#tool), [`tools`](#tools) | Add tools by their description. |
 | [`tool_pre_hook`](#tool_pre_hook) | Watches or refuses each tool call before it runs. |
 | [`tool_post_hook`](#tool_post_hook) | Rewrites each tool call's result. |
+| [`turn_hook`](#turn_hook) | Ends the turn after tool calls. |
 | [`web_search_tool`](#web_search_tool) | Adds `web_search`. |
 | [`web_fetch_tool`](#web_fetch_tool) | Adds `web_fetch`. |
 | [`sandbox`](#sandbox) | Gives the agent a sandbox and the shell and file tools. |
@@ -255,6 +256,38 @@ Adds a hook asked after each tool call that was not refused, to rewrite its resu
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `hook` | callable (Python/Node.js), `Arc<dyn ToolPostHook>` (Rust) | Called with the call, its result, and the run's context. Returns a message to replace the result, or nothing to keep it. One that throws withholds it: the model gets an error instead. May be async. |
+
+## turn_hook
+
+Adds a hook asked whether the turn goes on, each time every call the model made in one step has its result. It can be asked many times in a turn. Hooks are asked in the order added, and the first to end the turn is the last asked. Node.js: `turnHook`. See [End the turn](/docs/guides/tools/#end-the-turn).
+
+<Tabs syncKey="lang">
+<TabItem label="Python" icon="seti:python">
+
+```python
+.turn_hook(hook: Callable) -> AgentBuilder
+```
+
+</TabItem>
+<TabItem label="Node.js" icon="seti:javascript">
+
+```js
+.turnHook(hook: TurnHook): AgentBuilder
+```
+
+</TabItem>
+<TabItem label="Rust" icon="seti:rust">
+
+```rust
+.turn_hook(hook: Arc<dyn TurnHook>) -> AgentBuilder
+```
+
+</TabItem>
+</Tabs>
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `hook` | callable (Python/Node.js), `Arc<dyn TurnHook>` (Rust) | Called with the turn's [messages](/docs/sdk/types/#message) so far, from your query to the results of the calls just made, and the run's context. Returns `TurnVerdict.end()` to end the turn without asking the model again, or `TurnVerdict.proceed()`/nothing to go on. One that throws ends the turn with an error. May be async. |
 
 ## web_search_tool
 

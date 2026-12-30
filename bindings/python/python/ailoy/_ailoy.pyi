@@ -35,6 +35,18 @@ class ToolVerdict:
         """Refuse the call; the model gets ``reason`` as the result."""
         ...
 
+class TurnVerdict:
+    """A turn hook's say over whether the turn goes on."""
+
+    @staticmethod
+    def proceed() -> TurnVerdict:
+        """Ask the model again, with the tool results."""
+        ...
+    @staticmethod
+    def end() -> TurnVerdict:
+        """End the turn with the tool results, without a reply to them."""
+        ...
+
 #: A pre-hook: given the call and the run's ``context``, return ``ToolVerdict.deny(reason)`` to
 #: refuse the call, or ``ToolVerdict.allow()`` / ``None`` to let it run. One that raises refuses
 #: the call. May be a coroutine.
@@ -43,6 +55,11 @@ ToolPreHook = Callable[[ToolCall, Any], ToolVerdict | None | Awaitable[ToolVerdi
 #: the result's place, or ``None`` to keep it. One that raises withholds it from the
 #: model, which gets an error instead. May be a coroutine.
 ToolPostHook = Callable[[ToolCall, Message, Any], Message | None | Awaitable[Message | None]]
+#: A turn hook, asked each time every call of the model's reply has its result, so any number of
+#: times in a turn: given the turn's messages so far, from its query to those results, and the run's
+#: ``context``, return ``TurnVerdict.end()`` to end the turn, or ``TurnVerdict.proceed()`` /
+#: ``None`` to ask the model again. One that raises ends the turn with an error. May be a coroutine.
+TurnHook = Callable[[list[Message], Any], TurnVerdict | None | Awaitable[TurnVerdict | None]]
 
 class AgentBuilder:
     """Filled in place and emptied by ``build()``. Every setter returns this builder."""
@@ -53,6 +70,7 @@ class AgentBuilder:
     def tools(self, descs: list[ToolDesc]) -> Self: ...
     def tool_pre_hook(self, hook: ToolPreHook) -> Self: ...
     def tool_post_hook(self, hook: ToolPostHook) -> Self: ...
+    def turn_hook(self, hook: TurnHook) -> Self: ...
     def web_search_tool(self, engines: list[WebSearchEngine] | None = None) -> Self: ...
     def web_fetch_tool(self) -> Self: ...
     def history(self, history: list[Message]) -> Self: ...

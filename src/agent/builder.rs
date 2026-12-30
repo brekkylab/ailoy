@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use crate::{
-    agent::{Agent, AgentSpec, AgentState, ContextManager, Memory},
+    agent::{Agent, AgentSpec, AgentState, ContextManager, Memory, TurnHook},
     browser::{Browser, BrowserSession},
     datatype::Value,
     message::Message,
@@ -44,6 +44,8 @@ pub struct AgentBuilder {
     tool_pre_hooks: Vec<Arc<dyn ToolPreHook>>,
 
     tool_post_hooks: Vec<Arc<dyn ToolPostHook>>,
+
+    turn_hooks: Vec<Arc<dyn TurnHook>>,
 }
 
 impl AgentBuilder {
@@ -58,6 +60,7 @@ impl AgentBuilder {
             browser: None,
             tool_pre_hooks: Vec::new(),
             tool_post_hooks: Vec::new(),
+            turn_hooks: Vec::new(),
         }
     }
 
@@ -72,6 +75,13 @@ impl AgentBuilder {
     /// [`ToolPostHook`].
     pub fn tool_post_hook(mut self, hook: Arc<dyn ToolPostHook>) -> Self {
         self.tool_post_hooks.push(hook);
+        self
+    }
+
+    /// Ask `hook` whether the turn goes on each time every call of the model's reply has its
+    /// result, after any turn hook already added. See [`TurnHook`].
+    pub fn turn_hook(mut self, hook: Arc<dyn TurnHook>) -> Self {
+        self.turn_hooks.push(hook);
         self
     }
 
@@ -173,6 +183,7 @@ impl AgentBuilder {
             browser,
             tool_pre_hooks,
             tool_post_hooks,
+            turn_hooks,
         } = self;
 
         let mut state = AgentState::new().with_history(history);
@@ -181,6 +192,9 @@ impl AgentBuilder {
         }
         for hook in tool_post_hooks {
             state = state.with_tool_post_hook(hook);
+        }
+        for hook in turn_hooks {
+            state = state.with_turn_hook(hook);
         }
         if let Some(sandbox) = sandbox {
             state = state.with_sandbox(sandbox);

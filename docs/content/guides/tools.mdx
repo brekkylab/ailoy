@@ -355,19 +355,22 @@ Tools are registered by name for the whole process, including the built-in ones.
 
 ## Hooks
 
-A hook lets your program watch each tool call the agent makes, refuse it, or rewrite its result, without changing the tool. You add hooks on the `AgentBuilder`, and they run for every tool, the built-in ones included.
+A hook lets your program watch each tool call the agent makes, refuse it, rewrite its result, or end the turn after it, without changing the tool. You add hooks on the `AgentBuilder`, and they run for every tool, the built-in ones included.
 
 - A **pre-hook** is asked before a call runs, with the call (`id`, `name`, `args`) and the run's [context](#the-run-context). Return `ToolVerdict.deny(reason)` to refuse the call: the model gets the reason as the result and can try something else. Return `ToolVerdict.allow()`, or nothing, to let it run. Pre-hooks run in the order you add them, and the first to refuse stops the call.
 - A **post-hook** is asked after a call, one that failed included, with the call, its result, and the context. Return a message to put in the result's place, or nothing to keep it. Post-hooks run in order, each one rewriting what the last returned, and the [size limit](#how-long-tool-results-are-handled) applies after the last, so the first one reads the tool's result whole. A call a pre-hook refused is not passed to them.
+- A **turn hook** is asked whether the turn goes on, each time every call the model made in one step has its result. It can be asked many times in a turn, and isn't asked when the model answers without calling a tool. It gets the messages of the turn so far, from your query to those results, and the context. Return `TurnVerdict.end()` to [end the turn](#end-the-turn), or `TurnVerdict.proceed()`, or nothing, to ask the model again. Turn hooks run in the order you add them, and the first to end the turn is the last asked.
 
-A hook may be async (Python), return a promise (Node.js), or return a `BoxFuture` (Rust). In Rust you implement the `ToolPreHook` or `ToolPostHook` trait and add it as an `Arc<dyn …>`.
+A hook may be async (Python), return a promise (Node.js), or return a `BoxFuture` (Rust). In Rust you implement the `ToolPreHook`, `ToolPostHook` or `TurnHook` trait and add it as an `Arc<dyn …>`.
 
 A pre-hook that throws, or returns something that is not a verdict, refuses the call. A post-hook that throws, or returns something that is not a message, withholds the result. Either way the model is told only that a hook failed, not why, since the error may hold something it should not see.
 
-In Python and Node.js, a hook gets copies of the call and the result. Changing one in place has no effect, so return the new message instead. In Node.js, an integer past 4,294,967,295 in either is a `BigInt`: compare it with `1767000000000n`, and give `JSON.stringify` a function that turns it into text.
+A turn hook that throws, or returns something that is not a verdict, ends the turn with an error that your loop gets. The results stay in the history.
+
+In Python and Node.js, a hook gets copies of the call, the result and the messages. Changing one in place has no effect, so return the new message instead. In Node.js, an integer past 4,294,967,295 in any of them is a `BigInt`: compare it with `1767000000000n`, and give `JSON.stringify` a function that turns it into text.
 
 :::note
-Nothing logs what a failed hook threw, and a hook that only records results withholds them too when it fails. Catch its errors in the hook, to log them and let the result through.
+Nothing logs what a failed pre-hook or post-hook threw, and a post-hook that only records results withholds them too when it fails. Catch its errors in the hook, to log them and let the result through.
 :::
 
 ### Gate tool calls
@@ -522,6 +525,143 @@ Build the tool with [`ToolFunc::new`](/docs/sdk/tools/#write-the-function), whos
 
 </TabItem>
 </Tabs>
+
+### End the turn
+
+A turn hook ends the turn without asking the model again, so the run ends after the tool results, without a reply. The results stay in the history, and the next turn continues from them. The other calls of the same step are over by then, so none is cut short.
+
+This agent hands its answer over by calling `submit_answer`. The tool only takes the answer, and the hook ends the turn once there is one, or once the turn has made 20 calls. An answer the tool refuses by raising is not recorded, so the model sees the error and tries again:
+
+<Tabs syncKey="lang">
+
+<TabItem label="Python" icon="seti:python">
+
+```python
+from ailoy import TurnVerdict
+
+
+def submit_answer(answer, context):
+    if not answer:
+        raise ValueError("the answer is empty")
+    context["answer"] = answer
+
+
+def answered(messages, context):
+    calls = sum(message["role"] == "tool" for message in messages)
+    if "answer" in context or calls >= 20:
+        return TurnVerdict.end()
+
+
+desc = register_tool(
+    {
+        "name": "submit_answer",
+        "description": "Hand over the final answer.",
+        "parameters": {
+            "type": "object",
+            "properties": {"answer": {"type": "string"}},
+            "required": ["answer"],
+        },
+    },
+    submit_answer,
+)
+agent = await AgentBuilder(model).tool(desc).turn_hook(answered).build()
+
+context = {}
+async for output in agent.run("How many moons does Mars have?", context=context):
+    ...
+print(context.get("answer"))
+```
+
+</TabItem>
+<TabItem label="Node.js" icon="seti:javascript">
+
+A tool and a hook each get a copy of the context, so they share a variable instead:
+
+```js
+const { TurnVerdict } = require('@brekkylab/ailoy')
+
+let submitted
+const submitAnswer = ({ answer }) => {
+  if (!answer) throw new Error('the answer is empty')
+  submitted = answer
+}
+
+const answered = (messages) => {
+  const calls = messages.filter((message) => message.role === 'tool').length
+  if (submitted || calls >= 20) return TurnVerdict.end()
+}
+
+const desc = registerTool(
+  {
+    name: 'submit_answer',
+    description: 'Hand over the final answer.',
+    parameters: {
+      type: 'object',
+      properties: { answer: { type: 'string' } },
+      required: ['answer'],
+    },
+  },
+  submitAnswer,
+)
+const agent = await new AgentBuilder(model).tool(desc).turnHook(answered).build()
+
+submitted = undefined
+for await (const output of agent.run('How many moons does Mars have?')) {
+  // ...
+}
+console.log(submitted)
+```
+
+</TabItem>
+<TabItem label="Rust" icon="seti:rust">
+
+Here `submit_answer` is built with [`ToolFunc::new`](/docs/sdk/tools/#write-the-function) and sets the answer in the context:
+
+```rust
+use std::{any::Any, sync::{Arc, OnceLock}};
+
+use ailoy::{agent::{TurnHook, TurnVerdict}, message::{Message, Role}};
+use futures::future::{BoxFuture, FutureExt as _};
+
+/// The run's context: the answer, once it is handed over.
+#[derive(Default)]
+struct Answer(OnceLock<String>);
+
+struct Answered;
+
+impl TurnHook for Answered {
+    fn decide(
+        &self,
+        messages: &[Message],
+        context: Option<&(dyn Any + Send + Sync)>,
+    ) -> BoxFuture<'static, anyhow::Result<TurnVerdict>> {
+        let calls = messages.iter().filter(|m| m.role == Role::Tool).count();
+        let answer = context.and_then(|c| c.downcast_ref::<Answer>());
+        let answered = answer.is_some_and(|a| a.0.get().is_some());
+        async move {
+            Ok(match answered || calls >= 20 {
+                true => TurnVerdict::End,
+                false => TurnVerdict::Proceed,
+            })
+        }
+        .boxed()
+    }
+}
+
+let mut agent = AgentBuilder::new(model)
+    .tool(desc)
+    .turn_hook(Arc::new(Answered))
+    .build()
+    .await?;
+
+let answer = Arc::new(Answer::default());
+let mut stream = agent.run_with_ctx("How many moons does Mars have?", answer.clone());
+```
+
+</TabItem>
+</Tabs>
+
+The limit is checked between steps, so the calls of one step can go past it. To refuse those too, count them in a [pre-hook](#gate-tool-calls). To stop a turn at once instead, without waiting for its calls, see [Stop a turn early](/docs/guides/running/#stop-a-turn-early).
 
 ### Rewrite a result
 
