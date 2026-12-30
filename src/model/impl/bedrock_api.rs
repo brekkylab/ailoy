@@ -712,6 +712,8 @@ fn tool_result_block(part: &Part) -> anyhow::Result<Value> {
     })
 }
 
+/// An image as a content block. A URL is an [`api_error`], as if the API had refused it, so that
+/// an agent takes it out of a tool result instead of failing every later call.
 fn image_block(image: &PartImage) -> anyhow::Result<Value> {
     match image {
         PartImage::Embedded { mime_type, data } => {
@@ -721,7 +723,10 @@ fn image_block(image: &PartImage) -> anyhow::Result<Value> {
             };
             Ok(to_value!({"image": {"format": format, "source": {"bytes": data.base64()}}}))
         }
-        PartImage::Url { url } => bail!("Bedrock takes no image URLs; embed the image: {url}"),
+        PartImage::Url { url } => Err(api_error(
+            400,
+            format!("Bedrock takes no image URLs; embed the image: {url}"),
+        )),
     }
 }
 

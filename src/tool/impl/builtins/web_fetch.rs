@@ -1237,7 +1237,7 @@ mod tests {
         use futures::StreamExt;
 
         let func = tool_factory(state)(&get_web_fetch_tool_desc()).unwrap();
-        let output = func.call_pure(args, "f").unwrap().next().await.unwrap();
+        let output = func.call_pure(args, "f").next().await.unwrap();
         output.message.contents[0].as_value().unwrap().clone()
     }
 

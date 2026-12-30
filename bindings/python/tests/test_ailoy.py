@@ -1,14 +1,16 @@
 import asyncio
+import inspect
 import json
 import os
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 from virtx import Client
 
 import ailoy
-from ailoy import AgentBuilder, AiloyError, LangModel
+from ailoy import AgentBuilder, AiloyError, LangModel, ToolVerdict
 
 
 def content_text(content):
@@ -67,6 +69,21 @@ class FakeModel(BaseHTTPRequestHandler):
 
 
 MODEL = "fake/model"
+
+
+class CallsOnce:
+    """A model that calls the tool ``name``, and keeps the result it is then handed."""
+
+    def __init__(self, name):
+        self.name, self.result = name, None
+
+    def infer(self, messages, tools, options):
+        if messages[-1]["role"] == "tool":
+            self.result = messages[-1]
+            return {"message": {"role": "assistant", "contents": []}, "finish_reason": {"type": "stop"}}
+        call = {"type": "function", "id": "c1", "function": {"name": self.name, "arguments": {}}}
+        message = {"role": "assistant", "contents": [], "tool_calls": [call]}
+        return {"message": message, "finish_reason": {"type": "tool_call"}}
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -505,3 +522,492 @@ async def test_the_agent_runs_in_the_callers_sandbox():
         await sandbox.remove()
         outputs = await run(later, 'shell {"cmd": "true"}')
         assert "404" in json.dumps(outputs[1]["message"]["contents"])
+
+
+async def test_a_tool_shows_the_model_the_parts_of_the_message_it_returns():
+    text = {"type": "text", "text": "the page"}
+    image = {"type": "image", "image": {"type": "embedded", "mime_type": "image/png", "data": b"\x89PNG"}}
+    model = CallsOnce("shot")
+    ailoy.set_lang_model_provider("shooting", lambda org, name: model)
+    try:
+        for returned, got in [
+            ({"role": "tool", "id": "mine", "contents": [text, image]}, [text, image]),
+            ({"role": "tool"}, [{"type": "value", "value": {"role": "tool"}}]),
+            (text, [{"type": "value", "value": text}]),
+            (["tool", [text]], [{"type": "value", "value": ["tool", [text]]}]),
+            ({"role": "tool", "id": 5, "contents": [text, image]}, [text, image]),
+        ]:
+            agent = await AgentBuilder("shooting/m").tool(tool("shot", lambda r=returned: r)).build()
+            async for _ in agent.run("go"):
+                pass
+            assert (model.result["id"], model.result["contents"]) == ("c1", got)
+
+        untyped = {"type": "image", "image": {"type": "embedded", "data": b"\x89PNG"}}
+        malformed = {"role": "tool", "contents": [text, untyped]}
+        agent = await AgentBuilder("shooting/m").tool(tool("shot", lambda: malformed)).build()
+        async for _ in agent.run("go"):
+            pass
+        assert "not a tool message: missing field `mime_type`" in model.result["contents"][0]["text"]
+
+        # A post-hook gets the parts, and what it returns keeps the image; the tool still gets the
+        # context.
+        def shot(context):
+            return {"role": "tool", "contents": [{"type": "text", "text": context}, image]}
+
+        def label(call, result, context):
+            return {**result, "contents": [*result["contents"], text]}
+
+        agent = await AgentBuilder("shooting/m").tool(tool("shot", shot)).tool_post_hook(label).build()
+        async for _ in agent.run("go", context="home"):
+            pass
+        assert model.result["contents"] == [{"type": "text", "text": "home"}, image, text]
+    finally:
+        ailoy.remove_lang_model_provider("shooting")
+
+
+# ---- tool hooks -----------------------------------------------------------------------------
+
+
+async def test_a_pre_hook_refuses_a_call_and_the_tool_never_runs():
+    ran = []
+
+    def record(city=None):
+        ran.append(city)
+        return "sunny"
+
+    def deny(call, context):
+        return ToolVerdict.deny(f"no {call['name']}")
+
+    agent = await AgentBuilder(MODEL).tool(tool("weather", record)).tool_pre_hook(deny).build()
+    outputs = await run(agent, 'weather {"city": "Paris"}')
+    assert ran == []  # the call was refused before it ran
+    assert any("refused: no weather" in t for t in texts(outputs))
+
+
+async def test_a_pre_hook_that_allows_lets_the_call_run():
+    def allow(call, context):
+        return None
+
+    agent = (
+        await AgentBuilder(MODEL)
+        .tool(tool("weather", lambda city=None: "sunny"))
+        .tool_pre_hook(allow)
+        .build()
+    )
+    outputs = await run(agent, 'weather {"city": "Paris"}')
+    assert any("tool said sunny" in t for t in texts(outputs))
+
+
+async def test_a_post_hook_rewrites_a_result():
+    def shout(call, result, context):
+        result["contents"] = [{"type": "text", "text": "RAINING"}]
+        return result
+
+    agent = (
+        await AgentBuilder(MODEL)
+        .tool(tool("weather", lambda city=None: "sunny"))
+        .tool_post_hook(shout)
+        .build()
+    )
+    outputs = await run(agent, 'weather {"city": "Paris"}')
+    assert any("tool said RAINING" in t for t in texts(outputs))
+
+
+async def test_a_hook_reads_the_run_context():
+    def gate(call, context):
+        return ToolVerdict.deny("blocked") if context and context.get("block") else None
+
+    desc = tool("weather", lambda city=None: "sunny")
+
+    agent = await AgentBuilder(MODEL).tool(desc).tool_pre_hook(gate).build()
+    allowed = [o async for o in agent.run('weather {"city": "Paris"}')]
+    assert any("tool said sunny" in t for t in texts(allowed))
+
+    agent = await AgentBuilder(MODEL).tool(desc).tool_pre_hook(gate).build()
+    blocked = [o async for o in agent.run('weather {"city": "Paris"}', context={"block": True})]
+    assert any("refused: blocked" in t for t in texts(blocked))
+
+
+async def gated(hook):
+    """One turn under `hook` as a pre-hook: whether the tool ran, and the text of each output."""
+    ran = []
+
+    def weather(city=None):
+        ran.append(city)
+        return "sunny"
+
+    agent = await AgentBuilder(MODEL).tool(tool("weather", weather)).tool_pre_hook(hook).build()
+    said = texts(await run(agent, 'weather {"city": "Paris"}'))
+    return bool(ran), said
+
+
+async def test_a_pre_hook_that_denies_raises_or_returns_anything_else_refuses_the_call():
+    def raises(call, context):
+        raise RuntimeError("broken")
+
+    async def raises_later(call, context):
+        raise RuntimeError("broken")
+
+    async def denies_later(call, context):
+        return ToolVerdict.deny("no")
+
+    for hook in [
+        lambda call, context: ToolVerdict.deny(""),
+        denies_later,
+        raises,
+        raises_later,
+        lambda call, context: "no",
+        lambda call, context: False,
+    ]:
+        ran, said = await gated(hook)
+        assert not ran
+        assert any("the call to 'weather' was refused: " in text for text in said)
+        assert not any("broken" in text for text in said)  # what a hook raises may hold a secret
+
+
+async def test_a_post_hook_that_returns_nothing_keeps_the_result_and_one_that_fails_withholds_it():
+    def raises(call, result, context):
+        raise RuntimeError(f"broken on {result}")
+
+    async def raises_later(call, result, context):
+        raise RuntimeError("broken")
+
+    withheld = "error: a hook failed on the result of 'weather', which is withheld"
+    for hook, expected in [
+        (lambda call, result, context: None, {"type": "value", "value": "sunny"}),
+        (raises, {"type": "text", "text": withheld}),
+        (raises_later, {"type": "text", "text": withheld}),
+        (lambda call, result, context: "not a message", {"type": "text", "text": withheld}),
+    ]:
+        desc = tool("weather", lambda city=None: "sunny")
+        agent = await AgentBuilder(MODEL).tool(desc).tool_post_hook(hook).build()
+        outputs = await run(agent, 'weather {"city": "Paris"}')
+        assert outputs[1]["message"]["contents"] == [expected]
+
+
+async def test_run_stream_hands_each_hook_the_call_and_the_very_context_object():
+    seen = []
+
+    async def before(call, context):
+        seen.append(("pre", call["name"], call["args"], context))
+        return ToolVerdict.allow()
+
+    async def after(call, result, context):
+        seen.append(("post", call["name"], call["args"], context))
+
+    desc = tool("weather", lambda city=None: "sunny")
+    context = object()
+    for given in [{"context": context}, {}]:
+        builder = AgentBuilder(MODEL).tool(desc).tool_pre_hook(before).tool_post_hook(after)
+        agent = await builder.build()
+        async for _ in agent.run_stream('weather {"city": "Paris"}', **given):
+            pass
+    args = {"city": "Paris"}
+    assert seen == [
+        (hook, "weather", args, given) for given in (context, None) for hook in ("pre", "post")
+    ]
+
+
+async def ran_with(func, query, **given):
+    """What ``func``, the tool ``weather`` with a ``city``, recorded in a turn on ``query``."""
+    params = {"type": "object", "properties": {"city": {"type": "string"}}}
+    desc = ailoy.register_tool({"name": "weather", "parameters": params}, func)
+    agent = await AgentBuilder(MODEL).tool(desc).build()
+    async for _ in agent.run(query, **given):
+        pass
+
+
+async def test_a_tool_with_a_context_parameter_gets_the_very_object_of_the_run():
+    seen, context = [], object()
+
+    async def later(city, context):
+        seen.append((city, context))
+
+    def by_default(city, *, context="mine"):
+        seen.append((city, context))
+
+    def whole(args, context):
+        seen.append((args, context))
+
+    def plain(**args):
+        seen.append(args)
+
+    paris = 'weather {"city": "Paris"}'
+    made_up = 'weather {"city": "Paris", "context": "made up"}'
+    for func, query, given, got in [
+        (later, paris, {"context": context}, ("Paris", context)),
+        (later, paris, {}, ("Paris", None)),
+        (later, made_up, {"context": context}, ("Paris", context)),
+        (later, made_up, {}, ("Paris", None)),
+        (by_default, paris, {"context": context}, ("Paris", context)),
+        (by_default, made_up, {}, ("Paris", "mine")),
+        (whole, "weather [1]", {"context": context}, ([1], context)),
+        (plain, paris, {"context": context}, {"city": "Paris"}),
+    ]:
+        seen.clear()
+        await ran_with(func, query, **given)
+        assert seen == [got], (func.__name__, query, given)
+
+
+async def test_a_context_the_model_is_asked_for_stays_the_models():
+    seen = []
+    params = {"type": "object", "properties": {"context": {"type": "string"}}}
+    desc = ailoy.register_tool(
+        {"name": "weather", "parameters": params}, lambda context: seen.append(context)
+    )
+    agent = await AgentBuilder(MODEL).tool(desc).build()
+    async for _ in agent.run('weather {"context": "indoors"}', context=object()):
+        pass
+    assert seen == ["indoors"]
+
+
+def test_a_hook_has_to_be_callable():
+    for add in [AgentBuilder(MODEL).tool_pre_hook, AgentBuilder(MODEL).tool_post_hook]:
+        with pytest.raises(ValueError, match="a hook has to be callable"):
+            add(42)
+
+
+# ---- stopping a turn ---------------------------------------------------------------------
+
+
+class Waits:
+    """An async callable that never returns, and knows when it is called and cancelled."""
+
+    def __init__(self):
+        self.called, self.cancelled = asyncio.Event(), asyncio.Event()
+
+    async def __call__(self, *args, **kwargs):
+        self.called.set()
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            self.cancelled.set()
+            raise
+
+
+async def drain(run):
+    return [output async for output in run]
+
+
+async def soon(awaitable):
+    return await asyncio.wait_for(awaitable, 5)
+
+
+async def test_aclose_ends_a_step_under_way_and_cancels_its_tool():
+    waits = Waits()
+    agent = await AgentBuilder(MODEL).tool(tool("waits", waits)).build()
+    run = agent.run('waits {"city": "a"}')
+    outputs = asyncio.create_task(drain(run))
+    await soon(waits.called.wait())
+    await soon(run.aclose())
+    await soon(waits.cancelled.wait())
+    # The loop over the turn ends as at its end, and the agent is free.
+    assert len(await soon(outputs)) == 1
+    assert [m["role"] for m in agent.history] == ["user", "assistant"]
+    assert await soon(drain(run)) == []
+
+
+async def test_cancelling_the_task_that_iterates_a_turn_ends_the_turn():
+    waits = Waits()
+    agent = await AgentBuilder(MODEL).tool(tool("waits", waits)).build()
+    run = agent.run('waits {"city": "a"}')
+    outputs = asyncio.create_task(drain(run))
+    await soon(waits.called.wait())
+    outputs.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await outputs
+    await soon(waits.cancelled.wait())
+    # Without `aclose()`, the next turn runs, and tells the model of the call.
+    assert await soon(drain(agent.run("go on")))
+    result = next(m for m in agent.history if m["role"] == "tool")
+    assert "interrupted before it returned" in result["contents"][0]["text"]
+
+
+@pytest.mark.parametrize("hook", ["tool_pre_hook", "tool_post_hook"])
+async def test_stopping_a_turn_cancels_its_hook(hook):
+    waits = Waits()
+    builder = AgentBuilder(MODEL).tool(tool("quick", lambda city: city))
+    agent = await getattr(builder, hook)(waits).build()
+    run = agent.run('quick {"city": "a"}')
+    outputs = asyncio.create_task(drain(run))
+    await soon(waits.called.wait())
+    await soon(run.aclose())
+    await soon(waits.cancelled.wait())
+    await outputs
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_stopping_a_turn_cancels_a_model_of_the_programs_own(streamed):
+    waits = Waits()
+
+    class Model:
+        async def infer(self, messages, tools, options):
+            await waits()
+
+        async def infer_stream(self, messages, tools, options):
+            yield {"delta": {"role": "assistant", "contents": [], "tool_calls": []}}
+            await waits()
+
+    ailoy.set_lang_model_provider("waiting", lambda org, name: Model())
+    try:
+        agent = await AgentBuilder("waiting/m").build()
+        run = agent.run_stream("go") if streamed else agent.run("go")
+        outputs = asyncio.create_task(drain(run))
+        await soon(waits.called.wait())
+        await soon(run.aclose())
+        await soon(waits.cancelled.wait())
+        await outputs
+    finally:
+        ailoy.remove_lang_model_provider("waiting")
+
+
+async def test_a_synchronous_tool_is_told_when_its_turn_is_stopped():
+    events, called, told = [], threading.Event(), threading.Event()
+
+    def slow(city, cancelled):
+        events.append(cancelled)
+        if city == "a":
+            return "done"
+        called.set()
+        if cancelled.wait(5):
+            told.set()
+
+    agent = await AgentBuilder(MODEL).tool(tool("slow", slow)).build()
+    await drain(agent.run('slow {"city": "a"}'))
+    agent = await AgentBuilder(MODEL).tool(tool("slow", slow)).build()
+    run = agent.run('slow {"city": "b"}')
+    outputs = asyncio.create_task(drain(run))
+    assert await asyncio.to_thread(called.wait, 5)
+    await soon(run.aclose())
+    assert await asyncio.to_thread(told.wait, 5)
+    await outputs
+    assert not events[0].is_set()
+
+
+async def test_a_cancelled_argument_of_the_models_own_is_the_models():
+    got = []
+    desc = ailoy.register_tool(
+        {
+            "name": "orders",
+            "parameters": {"type": "object", "properties": {"cancelled": {"type": "boolean"}}},
+        },
+        lambda cancelled: got.append(cancelled),
+    )
+    agent = await AgentBuilder(MODEL).tool(desc).build()
+    await drain(agent.run('orders {"cancelled": true}'))
+    assert got == [True]
+
+
+async def test_a_coroutine_returned_after_the_turn_was_stopped_is_closed():
+    called, go, made = threading.Event(), threading.Event(), []
+
+    async def answer():
+        return "late"
+
+    def late(city):
+        called.set()
+        go.wait(5)
+        made.append(answer())
+        return made[0]
+
+    agent = await AgentBuilder(MODEL).tool(tool("late", late)).build()
+    run = agent.run('late {"city": "a"}')
+    outputs = asyncio.create_task(drain(run))
+    assert await asyncio.to_thread(called.wait, 5)
+    await soon(run.aclose())
+    await outputs
+    go.set()
+    for _ in range(100):
+        if made and inspect.getcoroutinestate(made[0]) == inspect.CORO_CLOSED:
+            break
+        await asyncio.sleep(0.02)
+    assert inspect.getcoroutinestate(made[0]) == inspect.CORO_CLOSED
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_a_turn_that_failed_lets_go_of_the_agent(streamed):
+    class Flaky(Echo):
+        failed = False
+
+        def infer(self, messages, tools, options):
+            if not Flaky.failed:
+                Flaky.failed = True
+                raise RuntimeError("rate limit")
+            return super().infer(messages, tools, options)
+
+    ailoy.set_lang_model_provider("flaky", lambda org, name: Flaky(name))
+    try:
+        agent = await AgentBuilder("flaky/m").build()
+        start = agent.run_stream if streamed else agent.run
+        failed = start("go")  # Kept, so that only the error lets go of the agent.
+        with pytest.raises(Exception, match="rate limit"):
+            await drain(failed)
+        assert await soon(drain(start("go")))
+        assert await soon(drain(failed)) == []
+    finally:
+        ailoy.remove_lang_model_provider("flaky")
+
+
+async def test_a_timeout_that_meets_a_ready_output_ends_the_turn():
+    class Model(Echo):
+        def infer(self, messages, tools, options):
+            time.sleep(0.05)
+            return super().infer(messages, tools, options)
+
+    ailoy.set_lang_model_provider("ready", lambda org, name: Model(name))
+    try:
+        agent = await AgentBuilder("ready/m").build()
+        run = agent.run("go")
+        # The loop is busy while the output comes in and the timeout passes.
+        asyncio.get_running_loop().call_later(0.01, time.sleep, 0.2)
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(run.__anext__(), 0.1)
+        assert await soon(drain(agent.run("go on")))
+        assert await soon(drain(run)) == []
+    finally:
+        ailoy.remove_lang_model_provider("ready")
+
+
+async def test_a_step_cancelled_before_it_starts_takes_nothing_from_the_turn():
+    agent = await AgentBuilder(MODEL).build()
+    run = agent.run("hi")
+    step = asyncio.create_task(run.__anext__())
+    step.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await step
+    assert texts(await soon(drain(run))) == ["hello"]
+
+
+@pytest.mark.parametrize("waiting", [False, True])
+async def test_a_generator_of_a_stopped_turn_is_closed(waiting):
+    waits, closed = Waits(), asyncio.Event()
+
+    class Model(Echo):
+        async def infer_stream(self, messages, tools, options):
+            try:
+                yield {"delta": {"role": "assistant", "contents": [], "tool_calls": []}}
+                try:
+                    await waits()
+                except asyncio.CancelledError:
+                    # Left at a `yield`, for the output nobody waits for.
+                    yield {"delta": {"contents": [], "tool_calls": []}}
+            finally:
+                await asyncio.sleep(0)
+                closed.set()
+
+    ailoy.set_lang_model_provider("closing", lambda org, name: Model(name))
+    try:
+        agent = await AgentBuilder("closing/m").build()
+        run = agent.run_stream("go")
+        await soon(run.__anext__())
+        if waiting:
+            step = asyncio.create_task(run.__anext__())
+            await soon(waits.called.wait())
+            await soon(run.aclose())
+            with pytest.raises(StopAsyncIteration):
+                await step
+        else:
+            await soon(run.aclose())
+        await soon(closed.wait())
+    finally:
+        ailoy.remove_lang_model_provider("closing")

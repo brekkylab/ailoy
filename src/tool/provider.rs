@@ -223,7 +223,6 @@ mod tests {
     async fn answer_of(tool: &ToolFunc) -> String {
         let output = tool
             .call_pure(Value::Null, "call")
-            .expect("the tool is pure")
             .next()
             .await
             .expect("the tool answers once");

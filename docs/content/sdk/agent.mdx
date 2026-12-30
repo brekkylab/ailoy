@@ -13,6 +13,7 @@ When a call fails, Python raises `ailoy.AiloyError`, Node.js throws an `Error` w
 | --- | --- |
 | [`run`](#run) | Runs one turn and returns each complete message. |
 | [`run_stream`](#run_stream) | Runs one turn and returns the reply in pieces. |
+| [`run_with_ctx`](#run_with_ctx) | Rust: runs a turn with a context for its hooks and tools. |
 | [`history`](#history) | The conversation so far. |
 | [`start_browser`](#start_browser) | Connects the browser now. |
 | [`close`](#close) | Releases the model, browser and sandbox connection. |
@@ -27,7 +28,7 @@ Runs one turn and returns each message as it completes: the model's tool calls, 
 <TabItem label="Python" icon="seti:python">
 
 ```python
-agent.run(query: str | Message) -> AgentRun[MessageOutput]
+agent.run(query: str | Message, *, context: Any = None) -> AgentRun[MessageOutput]
 
 async for output in agent.run("What is 2 + 2?"):
     print(output["message"])
@@ -37,7 +38,7 @@ async for output in agent.run("What is 2 + 2?"):
 <TabItem label="Node.js" icon="seti:javascript">
 
 ```js
-agent.run(query: string | Message): AsyncIterableIterator<MessageOutput>
+agent.run(query: string | Message, options?: { context?: unknown }): AsyncIterableIterator<MessageOutput>
 
 for await (const output of agent.run('What is 2 + 2?')) {
   console.log(output.message)
@@ -62,6 +63,7 @@ while let Some(output) = stream.next().await {
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `query` | string or [`Message`](/docs/sdk/types/#message) | A string becomes a user message with one text part. Rust accepts `&str`, `String`, or `Message`. |
+| `context` | any (Python), any value JSON can hold (Node.js) | Handed to every [hook](/docs/guides/tools/#hooks) this turn, and to the [tool functions](/docs/guides/tools/#the-run-context) that take it. In Node.js, each gets a JSON copy, and `run` throws when JSON cannot hold the context. Optional; with none, a hook gets `None`/`null`. Rust supplies it with [`run_with_ctx`](#run_with_ctx). |
 
 **Returns** an async iterator of [`MessageOutput`](/docs/sdk/types/#messageoutput).
 
@@ -77,14 +79,14 @@ Runs one turn like `run`, but returns the model's output in pieces as it's writt
 <TabItem label="Python" icon="seti:python">
 
 ```python
-agent.run_stream(query: str | Message) -> AgentRun[MessageDeltaOutput]
+agent.run_stream(query: str | Message, *, context: Any = None) -> AgentRun[MessageDeltaOutput]
 ```
 
 </TabItem>
 <TabItem label="Node.js" icon="seti:javascript">
 
 ```js
-agent.runStream(query: string | Message): AsyncIterableIterator<MessageDeltaOutput>
+agent.runStream(query: string | Message, options?: { context?: unknown }): AsyncIterableIterator<MessageDeltaOutput>
 ```
 
 </TabItem>
@@ -100,6 +102,8 @@ fn run_stream(&mut self, query: impl Into<Message>) -> BoxStream<'_, anyhow::Res
 **Returns** an async iterator of [`MessageDeltaOutput`](/docs/sdk/types/#messagedeltaoutput). A non-null `finish_reason` marks the end of a message. See [Stream the reply](/docs/guides/running/#stream-the-reply).
 
 **Raises** while iterating, under the same conditions as `run`.
+
+Takes a `context` like [`run`](#run).
 
 
 **Example**
@@ -139,6 +143,21 @@ while let Some(output) = stream.next().await {
 </TabItem>
 </Tabs>
 
+## run_with_ctx
+
+Rust only. Runs a turn like `run`, with a context, any `Send + Sync` value, lent to every [hook](/docs/guides/tools/#hooks) and every tool built with [`ToolFunc::new`](/docs/sdk/tools/#write-the-function). Each reads it with `env.context::<T>()`. `run_stream_with_ctx` is the streaming form. In Python and Node.js, pass `context` to [`run`](#run)/[`run_stream`](#run_stream) instead.
+
+```rust
+fn run_with_ctx(
+    &mut self,
+    query: impl Into<Message>,
+    context: Arc<dyn Any + Send + Sync>,
+) -> BoxStream<'_, anyhow::Result<MessageOutput>>
+
+let budget: Arc<dyn Any + Send + Sync> = Arc::new(5u32);
+let mut stream = agent.run_with_ctx("Spend wisely.", budget);
+```
+
 ## history
 
 Every message of the conversation so far: the system message, your queries, the model's messages and tool results.
@@ -164,7 +183,7 @@ agent.history: Array<Message>   // getter
 fn history(&self) -> &[Message]
 ```
 
-The agent's whole state is the public field `agent.state`, an `AgentState` with `history`, `sandbox` and `last_input_tokens`. `context_manager()` and `set_context_manager(Option<ContextManager>)` read and change the context manager between turns.
+The agent's whole state is the public field `agent.state`, an `AgentState` with `history`, `sandbox` and `last_input_tokens`. The agent's [hooks](/docs/guides/tools/#hooks) are not part of it: they stay when you replace it. `context_manager()` and `set_context_manager(Option<ContextManager>)` read and change the context manager between turns.
 
 </TabItem>
 </Tabs>
@@ -387,7 +406,7 @@ What `run` and `run_stream` return in Python and Node.js: one turn, iterated wit
 | Method | Description |
 | --- | --- |
 | `__anext__()` / `next()` | Moves the turn forward and returns the next output. |
-| `aclose()` (Python) / `return()` (Node.js) | Stops the turn early. Breaking out of the loop does the same. |
+| `aclose()` (Python) / `return()` (Node.js) | Stops the turn early, and [what it waits for](/docs/guides/running/#stop-a-turn-early), even while the next output is awaited. Breaking out of the loop does the same, in Python once nothing refers to the run. So does cancelling the Python task that awaits the next output. |
 
 In Rust, `run` and `run_stream` return a `Stream`. Drop it to stop the turn.
 
@@ -397,6 +416,6 @@ When a turn stops early, by `aclose()`, `return()`, breaking out of the loop or 
 
 - Messages that completed stay in the history.
 - A message the model was still writing isn't kept.
-- A tool call left without a result gets the error `error: the call was interrupted before it returned` as its result when the next turn starts, so the conversation stays valid for the model.
+- A tool call left without a result gets an error that says it was interrupted, and that what it had done by then stays done, as its result when the next turn starts, so the conversation stays valid for the model.
 
 If the model fails before its first message of a turn, the query is taken back out of the history, so you can run it again as it is.

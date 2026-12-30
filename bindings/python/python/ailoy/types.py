@@ -123,6 +123,14 @@ class ToolDesc(TypedDict):
     returns: NotRequired[Value]
 
 
+class ToolCall(TypedDict):
+    """One tool call, as a hook is asked of it."""
+
+    id: str
+    name: str
+    args: Value
+
+
 ThinkingEffort = Literal["low", "medium", "high"]
 
 

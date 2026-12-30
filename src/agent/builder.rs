@@ -1,10 +1,12 @@
+use std::sync::Arc;
+
 use crate::{
     agent::{Agent, AgentSpec, AgentState, ContextManager, Memory},
     browser::{Browser, BrowserSession},
     datatype::Value,
     message::Message,
     model::ThinkingEffort,
-    tool::{ToolDesc, WebSearchEngineKind},
+    tool::{ToolDesc, ToolPostHook, ToolPreHook, WebSearchEngineKind},
 };
 
 /// Fluent builder over [`AgentSpec`] for [`Agent`].
@@ -38,6 +40,10 @@ pub struct AgentBuilder {
     context_manager: Option<ContextManager>,
 
     browser: Option<Browser>,
+
+    tool_pre_hooks: Vec<Arc<dyn ToolPreHook>>,
+
+    tool_post_hooks: Vec<Arc<dyn ToolPostHook>>,
 }
 
 impl AgentBuilder {
@@ -50,7 +56,23 @@ impl AgentBuilder {
             sandbox: None,
             context_manager: None,
             browser: None,
+            tool_pre_hooks: Vec::new(),
+            tool_post_hooks: Vec::new(),
         }
+    }
+
+    /// Ask `hook` whether each tool call runs, after any pre-hook already added. See
+    /// [`ToolPreHook`].
+    pub fn tool_pre_hook(mut self, hook: Arc<dyn ToolPreHook>) -> Self {
+        self.tool_pre_hooks.push(hook);
+        self
+    }
+
+    /// Pass each tool result through `hook`, after any post-hook already added. See
+    /// [`ToolPostHook`].
+    pub fn tool_post_hook(mut self, hook: Arc<dyn ToolPostHook>) -> Self {
+        self.tool_post_hooks.push(hook);
+        self
     }
 
     /// Set the system instruction stored on the spec.
@@ -149,9 +171,17 @@ impl AgentBuilder {
             sandbox,
             context_manager,
             browser,
+            tool_pre_hooks,
+            tool_post_hooks,
         } = self;
 
         let mut state = AgentState::new().with_history(history);
+        for hook in tool_pre_hooks {
+            state = state.with_tool_pre_hook(hook);
+        }
+        for hook in tool_post_hooks {
+            state = state.with_tool_post_hook(hook);
+        }
         if let Some(sandbox) = sandbox {
             state = state.with_sandbox(sandbox);
         }

@@ -36,7 +36,8 @@ fn tool_callback(env: &Env, func: Unknown<'_>) -> Result<Callback> {
 pub fn set_tool_provider(
     env: &Env,
     #[napi(ts_arg_type = "string")] name: Unknown<'_>,
-    #[napi(ts_arg_type = "(args: any) => unknown")] func: Unknown<'_>,
+    #[napi(ts_arg_type = "(args: any, context: any, options: CallOptions) => unknown")]
+    func: Unknown<'_>,
 ) -> Result<()> {
     let name = string(name, "name")?;
     let func = tool_callback(env, func)?;
@@ -53,12 +54,15 @@ pub fn remove_tool_provider(#[napi(ts_arg_type = "string")] name: Unknown<'_>) -
 
 /// Build the tool `desc` describes by calling `func`, and hand `desc` back.
 ///
-/// `desc.name` is what the model calls and what the provider is set under.
+/// `desc.name` is what the model calls and what the provider is set under. `func` returns
+/// JSON-compatible data, or a tool message (`{ role: 'tool', contents: [...] }`) whose parts, images
+/// included, the model gets as they are.
 #[napi(ts_return_type = "ToolDesc")]
 pub fn register_tool(
     env: &Env,
     #[napi(ts_arg_type = "ToolDesc")] desc: Unknown<'_>,
-    #[napi(ts_arg_type = "(args: any) => unknown")] func: Unknown<'_>,
+    #[napi(ts_arg_type = "(args: any, context: any, options: CallOptions) => unknown")]
+    func: Unknown<'_>,
 ) -> Result<Json<ToolDesc>> {
     let func = tool_callback(env, func)?;
     let parsed: ToolDesc = from_js(env, desc, "a tool description")?;
