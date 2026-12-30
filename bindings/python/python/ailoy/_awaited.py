@@ -1,0 +1,82 @@
+"""Awaiting between Python and Rust, either of which may stop waiting for the other."""
+
+import asyncio
+
+
+async def step(run):
+    """The next output of the `AgentRun` `run`, which ends when this is cancelled."""
+    try:
+        return await run._next()
+    except asyncio.CancelledError:
+        # The output may have been ready, and lost: Rust does not see that cancellation.
+        run._close()
+        raise
+
+
+def _soon(loop, callback):
+    """Calls `callback` on `loop`, from any thread."""
+    try:
+        loop.call_soon_threadsafe(callback)
+    except RuntimeError:  # The loop is closed, and what ran on it is over.
+        pass
+
+
+class Awaited:
+    """What a Python callable returned, awaited from Rust."""
+
+    def __init__(self, awaitable):
+        self._awaitable = awaitable
+        self._task = None
+        self._stopped = False
+
+    async def run(self):
+        if self._stopped:
+            close = getattr(self._awaitable, "close", None) or getattr(self._awaitable, "cancel", None)
+            if close is not None:
+                close()
+            raise asyncio.CancelledError
+        self._task = asyncio.current_task()
+        return await self._awaitable
+
+    def stop(self, loop):
+        """Cancels the await. Callable from any thread."""
+        _soon(loop, self._stop)
+
+    def _stop(self):
+        self._stopped = True
+        if self._task is not None:
+            self._task.cancel()
+
+
+class Deltas:
+    """A model's async iterator, read from Rust: each await gives its next delta."""
+
+    # The event loop itself holds its tasks weakly.
+    _closing = set()
+
+    def __init__(self, iterator):
+        self._iterator = iterator
+        self._task = None
+
+    def __await__(self):
+        self._task = asyncio.current_task()
+        return (yield from self._iterator.__anext__().__await__())
+
+    def stop(self, loop):
+        """Closes the iterator, as nothing else does for a generator left at a `yield`. Callable
+        from any thread."""
+        if hasattr(self._iterator, "aclose"):
+            _soon(loop, self._stop)
+
+    def _stop(self):
+        closing = asyncio.ensure_future(self._close())
+        self._closing.add(closing)
+        closing.add_done_callback(self._closing.discard)
+
+    async def _close(self):
+        if self._task is not None:
+            # A generator still running cannot be closed.
+            await asyncio.wait([self._task])
+        # The event loop closes its generators itself when it shuts down.
+        if not getattr(self._iterator, "ag_running", False):
+            await self._iterator.aclose()

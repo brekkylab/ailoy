@@ -22,8 +22,8 @@ use crate::{
         InferLangModel, LangModelOptions, RequestRefused, check_vendor_options, create_lang_model,
     },
     tool::{
-        ToolCall, ToolDesc, ToolEnv, ToolFunc, ToolPostHook, ToolPreHook, ToolVerdict, create_tool,
-        r#impl::get_web_search_tool_factory, tool_error,
+        CancellationToken, ToolCall, ToolDesc, ToolEnv, ToolFunc, ToolPostHook, ToolPreHook,
+        ToolVerdict, create_tool, r#impl::get_web_search_tool_factory, tool_error,
     },
 };
 
@@ -466,7 +466,11 @@ fn close_dangling_calls(history: &mut Vec<Message>) {
                 .iter()
                 .any(|m| m.id.as_deref() == Some(*id))
         })
-        .map(|id| tool_error(id.to_owned(), "the call was interrupted before it returned"))
+        .map(|id| {
+            let reason =
+                "the call was interrupted before it returned, and what it had done by then stays done";
+            tool_error(id.to_owned(), reason)
+        })
         .collect();
     let end = at + 1 + answered;
     history.splice(end..end, results);
@@ -584,7 +588,9 @@ async fn call_tool(
     post_hooks: Vec<Arc<dyn ToolPostHook>>,
 ) -> Message {
     let call = ToolCall::new(id.clone(), name.clone(), args.clone());
-    let env = ToolEnv::new(sandbox.as_ref(), context.as_deref());
+    let cancellation = CancellationToken::new();
+    let stopped = cancellation.clone().drop_guard();
+    let env = ToolEnv::new(sandbox.as_ref(), context.as_deref()).with_cancellation(&cancellation);
     let mut message = match refusal(&pre_hooks, &call, env).await {
         Some(reason) => tool_error(
             id.clone(),
@@ -598,6 +604,7 @@ async fn call_tool(
     // Whatever a post-hook made of it, the message is the result of this call.
     message.role = Role::Tool;
     message.id = Some(id);
+    stopped.disarm();
     cap_tool_result(fit_images_off_runtime(message).await)
 }
 
@@ -726,7 +733,7 @@ mod tests {
     use crate::{
         datatype::Bytes,
         message::{Role, TokenUsage},
-        model::{LangModelProvider, set_lang_model_provider},
+        model::{BedrockApiModel, GeminiApiModel, LangModelProvider, set_lang_model_provider},
         suppress_panics, to_value,
         tool::{ToolDescBuilder, ToolProvider, set_tool_provider},
         tool_func,
@@ -1224,6 +1231,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_stopping_a_turn_drops_its_tools_and_cancels_their_env() {
+        let (tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+        let quick = Arc::new(StdMutex::new(None));
+        let kept = quick.clone();
+        set_tool_provider(
+            "waits",
+            ToolProvider::from(ToolFunc::new(move |args, id, env: ToolEnv<'_>| {
+                let (tx, kept) = (tx.clone(), kept.clone());
+                let cancellation = env.cancellation();
+                stream::once(async move {
+                    if args.pointer("/quick").is_some() {
+                        *kept.lock().unwrap() = Some(cancellation);
+                    } else {
+                        let dropped = Arc::new(());
+                        tx.send((Arc::downgrade(&dropped), cancellation)).unwrap();
+                        std::future::pending::<()>().await;
+                        drop(dropped);
+                    }
+                    tool_output(Message::new(Role::Tool).with_id(id))
+                })
+                .boxed()
+            })),
+        );
+        let quickly = MessageOutput {
+            message: Message::new(Role::Assistant).with_tool_calls([Part::function(
+                "c1",
+                "waits",
+                to_value!({ "quick": true }),
+            )]),
+            ..calls(&[]).unwrap()
+        };
+        let script = [Ok(quickly), calls(&[("c2", "waits")]), answer("done")];
+        let (_model, spec) = scripted("test-agent-stopped", script);
+        let spec = spec.tool(ToolDescBuilder::new("waits").build());
+        let mut agent = Agent::try_new(spec).await.unwrap();
+
+        let mut turn = agent.run("go").boxed();
+        let (dropped, cancellation) = loop {
+            tokio::select! {
+                _ = turn.next() => {}
+                call = started.recv() => break call.unwrap(),
+            }
+        };
+        assert!(dropped.upgrade().is_some() && !cancellation.is_cancelled());
+        drop(turn);
+        assert!(dropped.upgrade().is_none() && cancellation.is_cancelled());
+        let finished = quick.lock().unwrap().take().unwrap();
+        assert!(!finished.is_cancelled(), "a call that was over is not told");
+
+        agent.run("go on").count().await;
+        let mut results = agent.history().iter().filter(|m| m.role == Role::Tool);
+        let told = text_of(results.next_back().unwrap());
+        assert!(
+            told.starts_with("error: the call was interrupted"),
+            "{told}"
+        );
+    }
+
+    #[tokio::test]
     async fn test_a_string_query_is_a_user_message() {
         let (model, spec) = scripted("test-agent-string-turns", [answer("one"), answer("two")]);
         let mut agent = Agent::try_new(spec).await.unwrap();
@@ -1363,6 +1429,36 @@ mod tests {
             None
         );
         assert_eq!(diagnose("API key not valid"), None);
+    }
+
+    /// Neither model reaches its API: each refuses the image while building the request.
+    #[tokio::test]
+    async fn test_an_image_a_backend_does_not_take_is_mended() {
+        let gemini = GeminiApiModel::new("any", "key");
+        let bedrock = BedrockApiModel::new("any", "key", "us-east-1");
+        let models: [(&dyn InferLangModel, &str); 5] = [
+            (&gemini, "https://example.com/a.png"),
+            (&gemini, "data:image/png;base64"),
+            (&gemini, "data:application/octet-stream,AQID"),
+            (&bedrock, "https://example.com/a.png"),
+            (&bedrock, "data:image/png;base64,AQID"),
+        ];
+        for (model, url) in models {
+            let mut history = vec![
+                user("hi"),
+                calls(&[("c1", "shot")]).unwrap().message,
+                Message::new(Role::Tool)
+                    .with_contents([Part::text("the page"), Part::image_url(url.into()).unwrap()])
+                    .with_id("c1"),
+            ];
+            let error = model
+                .infer(&history, &[], &LangModelOptions::default())
+                .await
+                .unwrap_err();
+            assert!(mend_refusal(&mut history, &error).is_some(), "{error}");
+            assert_eq!(images_in(&history), 0);
+            assert!(text_of(&history[2]).contains(url));
+        }
     }
 
     #[tokio::test]

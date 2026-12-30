@@ -406,7 +406,7 @@ What `run` and `run_stream` return in Python and Node.js: one turn, iterated wit
 | Method | Description |
 | --- | --- |
 | `__anext__()` / `next()` | Moves the turn forward and returns the next output. |
-| `aclose()` (Python) / `return()` (Node.js) | Stops the turn early. Breaking out of the loop does the same. |
+| `aclose()` (Python) / `return()` (Node.js) | Stops the turn early, and [what it waits for](/docs/guides/running/#stop-a-turn-early), even while the next output is awaited. Breaking out of the loop does the same, in Python once nothing refers to the run. So does cancelling the Python task that awaits the next output. |
 
 In Rust, `run` and `run_stream` return a `Stream`. Drop it to stop the turn.
 
@@ -416,6 +416,6 @@ When a turn stops early, by `aclose()`, `return()`, breaking out of the loop or 
 
 - Messages that completed stay in the history.
 - A message the model was still writing isn't kept.
-- A tool call left without a result gets the error `error: the call was interrupted before it returned` as its result when the next turn starts, so the conversation stays valid for the model.
+- A tool call left without a result gets an error that says it was interrupted, and that what it had done by then stays done, as its result when the next turn starts, so the conversation stays valid for the model.
 
 If the model fails before its first message of a turn, the query is taken back out of the history, so you can run it again as it is.

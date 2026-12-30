@@ -6,6 +6,8 @@ use futures::{
     stream::{self, BoxStream},
 };
 
+pub use tokio_util::sync::CancellationToken;
+
 use crate::{
     console::Sandbox,
     datatype::Value,
@@ -18,13 +20,14 @@ pub(crate) fn tool_error(id: String, reason: impl std::fmt::Display) -> Message 
         .with_id(id)
 }
 
-/// What an agent lends a tool, and the hooks around it, for one call: its sandbox and the run's
-/// context. Each reads what it needs; a tool that needs something it was not lent reports that as
-/// its own error.
+/// What an agent lends a tool, and the hooks around it, for one call: its sandbox, the run's
+/// context, and the signal that the call was stopped. Each reads what it needs; a tool that needs
+/// something it was not lent reports that as its own error.
 #[derive(Clone, Copy)]
 pub struct ToolEnv<'a> {
     sandbox: Option<&'a Sandbox>,
     context: Option<&'a (dyn Any + Send + Sync)>,
+    cancellation: Option<&'a CancellationToken>,
 }
 
 impl<'a> ToolEnv<'a> {
@@ -46,7 +49,19 @@ impl<'a> ToolEnv<'a> {
     /// # });
     /// ```
     pub fn new(sandbox: Option<&'a Sandbox>, context: Option<&'a (dyn Any + Send + Sync)>) -> Self {
-        Self { sandbox, context }
+        Self {
+            sandbox,
+            context,
+            cancellation: None,
+        }
+    }
+
+    /// The same env, whose [`cancellation`](Self::cancellation) is `token`.
+    pub fn with_cancellation(self, token: &'a CancellationToken) -> Self {
+        Self {
+            cancellation: Some(token),
+            ..self
+        }
     }
 
     /// The agent's sandbox, for a tool that runs commands in it. `None` if the agent has none.
@@ -58,6 +73,14 @@ impl<'a> ToolEnv<'a> {
     /// as a `T`. `None` if the run has none, or it is not a `T`.
     pub fn context<T: Any>(&self) -> Option<&'a T> {
         self.context.and_then(|c| c.downcast_ref::<T>())
+    }
+
+    /// Cancelled when the turn is stopped before the call is over.
+    ///
+    /// Stopping a turn drops the tool's stream, so work the stream awaits stops by itself. The token
+    /// is for what a drop does not reach: a thread, as `spawn_blocking` gives, or a spawned task.
+    pub fn cancellation(&self) -> CancellationToken {
+        self.cancellation.cloned().unwrap_or_default()
     }
 }
 

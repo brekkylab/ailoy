@@ -1260,6 +1260,34 @@ mod tests {
         line[at..at + end].to_string()
     }
 
+    #[tokio::test]
+    #[ignore = "needs Chrome"]
+    async fn a_click_stopped_partway_lets_go_of_the_button() {
+        let chrome = TestChrome::start();
+        // The press holds the page for longer than the click is given.
+        let html = "<button onmousedown=\"let t=Date.now();while(Date.now()-t<3000);\" \
+            onmouseup=\"document.title='let go'\">Slow</button>";
+        let page = format!("data:text/html,{}", urlencoding::encode(html));
+        let session = BrowserSession::new(
+            Browser::user()
+                .user_browser(UserBrowser::Custom(chrome.dir.path().into()))
+                .start_url(&page),
+        );
+        session.start().await.unwrap();
+        let tools = tools(&session, false);
+        let (snapshot, _) = call(&tools, "browser_snapshot", serde_json::json!({})).await;
+        let slow = serde_json::json!({ "ref": ref_of(&snapshot, "\"Slow\"") });
+        let click = call(&tools, "browser_click", slow);
+        let stopped = tokio::time::timeout(Duration::from_millis(1500), click).await;
+        assert!(
+            stopped.is_err(),
+            "the click was over too soon to be stopped"
+        );
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let (snapshot, _) = call(&tools, "browser_snapshot", serde_json::json!({})).await;
+        assert!(snapshot.contains("let go"), "{snapshot}");
+    }
+
     /// Every tool, on a real Chrome lent as the user's browser.
     #[tokio::test]
     #[ignore = "needs Chrome"]

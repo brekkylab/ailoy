@@ -123,10 +123,17 @@ export interface ToolCall {
 /** What `ToolVerdict.allow()` and `ToolVerdict.deny(reason)` make. */
 export type Verdict = 'allow' | { deny: string }
 
+/** The last argument of each function of yours that a turn calls. */
+export interface CallOptions {
+  /** Aborted when the turn is stopped before the function is done. */
+  signal: AbortSignal
+}
+
 /** Whether a call runs: a verdict, or nothing to let it. `context` is the run's, or `null`. */
 export type ToolPreHook = (
   call: ToolCall,
   context: any,
+  options: CallOptions,
 ) => Verdict | null | undefined | void | Promise<Verdict | null | undefined | void>
 
 /** The message to use as the call's result, or nothing to keep it. One that throws withholds it. */
@@ -134,6 +141,7 @@ export type ToolPostHook = (
   call: ToolCall,
   result: Message,
   context: any,
+  options: CallOptions,
 ) => Message | null | undefined | void | Promise<Message | null | undefined | void>
 
 export type ThinkingEffort = 'low' | 'medium' | 'high'
@@ -195,11 +203,13 @@ export interface CustomLangModel {
     messages: Array<Message>,
     tools: Array<ToolDesc>,
     options: LangModelOptions,
+    call: CallOptions,
   ): MessageOutput | Promise<MessageOutput>
   inferStream?(
     messages: Array<Message>,
     tools: Array<ToolDesc>,
     options: LangModelOptions,
+    call: CallOptions,
   ): AsyncIterable<MessageDeltaOutput>
 }
 

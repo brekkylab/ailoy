@@ -89,6 +89,7 @@ What else the builder takes, by what the task needs:
 | read the web | `.web_fetch_tool()`, `.web_search_tool([...])` |
 | use an MCP server's tools | `tools = await register_mcp_stdio("fetch", "uvx", ["mcp-server-fetch"])`, then `.tools(tools)`; `register_mcp_streamable_http(prefix, url)` for a remote one |
 | call your own function | `desc = register_tool({"name": ..., "description": ..., "parameters": <JSON schema>}, func)`, then `.tool(desc)` |
+| stop a running turn from elsewhere | `await run.aclose()` (Node.js `run.return()`), or cancel the Python task while it waits for the next output (cancelled in the loop's body, a run kept in a variable still needs `aclose()`, or the next turn hangs). An async tool is cancelled; a plain Python function can take a `cancelled` parameter (a `threading.Event`), and a Node.js one gets `{ signal }` as its third argument |
 | drive a web browser | `.browser()` for the user's own Chrome (remote debugging on), `.browser(isolated=True)` for one of its own; it runs on the host, not in the sandbox |
 | follow a procedure you wrote | `.skill("/skills/<name>")`, a directory holding a `SKILL.md`, on a volume mounted into the sandbox |
 | keep notes on the user across sessions | `.memory("./memory/user1")`, a folder on this host whose `MEMORY.md` the agent writes with its `memory` tool and the system message shows as it was at `build()`; `limit=` bounds it in characters (3,000 by default). In a spec it is `"memory": {"dir": ..., "limit": ...}` |

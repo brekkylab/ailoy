@@ -24,7 +24,8 @@ pub enum ThinkingEffort {
 
 /// A request the model's API refused as sent: a 4xx saying the request itself is wrong,
 /// not that the server is busy or the caller unknown. Sending it again as is gains nothing;
-/// what is in it has to change.
+/// what is in it has to change. A backend also reports one, with status 400, for an image it
+/// knows the API does not take, such as one by URL.
 #[derive(Clone, Debug)]
 pub struct RequestRefused {
     pub status: u16,
