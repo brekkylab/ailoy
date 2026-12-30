@@ -22,6 +22,7 @@ use futures::{StreamExt as _, stream::BoxStream};
 use pyo3::{
     exceptions::{PyStopAsyncIteration, PyValueError},
     prelude::*,
+    types::PySet,
 };
 use pyo3_async_runtimes::tokio::{future_into_py, get_runtime};
 use tokio::sync::{Mutex, MutexGuard};
@@ -488,6 +489,9 @@ pub struct PyAgentRun {
     stream: Arc<Mutex<Stream>>,
     /// Ends a step under way, which holds `stream`.
     closed: CancellationToken,
+    /// The asyncio tasks that ending the turn cancelled or started, which `aclose()` waits for.
+    #[pyo3(get, name = "_tasks")]
+    tasks: Py<PySet>,
 }
 
 /// A step of a turn, which lets go of the turn when dropped partway.
@@ -509,6 +513,7 @@ impl PyAgentRun {
         PyAgentRun {
             stream: Arc::new(Mutex::new(OnRuntime(Some(stream)))),
             closed: CancellationToken::new(),
+            tasks: Python::attach(|py| PySet::empty(py).expect("an empty set").unbind()),
         }
     }
 
@@ -556,7 +561,13 @@ impl PyAgentRun {
         })
     }
 
-    fn aclose<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    fn aclose<'py>(slf: Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        let awaited = slf.py().import("ailoy._awaited")?;
+        awaited.getattr("aclose")?.call1((slf,))
+    }
+
+    /// What `aclose()` awaits first.
+    fn _aclose<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let closed = self.close();
         future_into_py(py, async move {
             closed.await;

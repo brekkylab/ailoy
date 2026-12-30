@@ -8,6 +8,7 @@ use futures::{
 
 pub use tokio_util::sync::CancellationToken;
 
+use super::ToolCall;
 use crate::{
     console::Sandbox,
     datatype::Value,
@@ -28,6 +29,7 @@ pub struct ToolEnv<'a> {
     sandbox: Option<&'a Sandbox>,
     context: Option<&'a (dyn Any + Send + Sync)>,
     cancellation: Option<&'a CancellationToken>,
+    calls: &'a [ToolCall],
 }
 
 impl<'a> ToolEnv<'a> {
@@ -53,6 +55,7 @@ impl<'a> ToolEnv<'a> {
             sandbox,
             context,
             cancellation: None,
+            calls: &[],
         }
     }
 
@@ -62,6 +65,17 @@ impl<'a> ToolEnv<'a> {
             cancellation: Some(token),
             ..self
         }
+    }
+
+    /// The same env, whose [`calls`](Self::calls) are `calls`.
+    pub fn with_calls(self, calls: &'a [ToolCall]) -> Self {
+        Self { calls, ..self }
+    }
+
+    /// Every call of the model's reply this one is in, itself included, in the order the model made
+    /// them. They run at once. Empty outside an agent's run.
+    pub fn calls(&self) -> &'a [ToolCall] {
+        self.calls
     }
 
     /// The agent's sandbox, for a tool that runs commands in it. `None` if the agent has none.

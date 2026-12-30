@@ -128,11 +128,17 @@ export interface CallOptions {
   signal: AbortSignal
 }
 
+/** The last argument of a pre-hook. */
+export interface PreHookOptions extends CallOptions {
+  /** Every call of the model's reply, the one asked about included, in the model's order. */
+  calls: Array<ToolCall>
+}
+
 /** Whether a call runs: a verdict, or nothing to let it. `context` is the run's, or `null`. */
 export type ToolPreHook = (
   call: ToolCall,
   context: any,
-  options: CallOptions,
+  options: PreHookOptions,
 ) => ToolVerdict | null | undefined | void | Promise<ToolVerdict | null | undefined | void>
 
 /** The message to use as the call's result, or nothing to keep it. One that throws withholds it. */
@@ -146,7 +152,7 @@ export type ToolPostHook = (
 /**
  * Whether the turn goes on: a verdict, or nothing to ask the model again. Asked each time every call
  * of the model's reply has its result, so any number of times in a turn, with the turn's messages so
- * far, from its query to those results. One that throws ends the turn with an error.
+ * far, from its query to those results. One that throws ends the turn with its error.
  */
 export type TurnHook = (
   messages: Array<Message>,

@@ -41,6 +41,7 @@ use crate::{
     agent::{OnRuntime, PyAgentRun, item},
     convert::{from_py, to_py},
     error,
+    error::AiloyError,
     tool::{Unfinished, awaited, call_py, event_loop},
 };
 
@@ -140,6 +141,11 @@ fn args<'py>(
     ))
 }
 
+/// What the model returned as a `T`. That it is none is ailoy's error, not one the model raised.
+fn output<T: serde::de::DeserializeOwned>(returned: &Bound<'_, PyAny>, what: &str) -> PyResult<T> {
+    from_py(returned, what).map_err(|e| AiloyError::new_err(e.value(returned.py()).to_string()))
+}
+
 impl InferLangModel for PyModel {
     fn infer(
         &self,
@@ -156,7 +162,7 @@ impl InferLangModel for PyModel {
             })
             .await?;
             Ok(Python::attach(|py| {
-                from_py::<MessageOutput>(returned.bind(py), "a message output")
+                output::<MessageOutput>(returned.bind(py), "a message output")
             })?)
         })
     }
@@ -201,7 +207,7 @@ impl InferLangModel for PyModel {
                     Err(e) => Err(e)?,
                 };
                 yield Python::attach(|py| {
-                    from_py::<MessageDeltaOutput>(delta.bind(py), "a message delta output")
+                    output::<MessageDeltaOutput>(delta.bind(py), "a message delta output")
                 })?;
             }
         }

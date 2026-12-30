@@ -10,10 +10,11 @@ use ailoy::{
     message::Message,
 };
 use futures::{FutureExt as _, future::BoxFuture};
-use pyo3::{exceptions::PyValueError, prelude::*};
+use pyo3::prelude::*;
 
 use crate::{
     convert::to_py,
+    error::AiloyError,
     tool::{Context, call_py},
 };
 
@@ -106,7 +107,7 @@ async fn call_turn(
             return Ok(TurnVerdict::Proceed);
         }
         let verdict: PyTurnVerdict = returned.extract().map_err(|_| {
-            PyValueError::new_err("a turn hook returns ailoy.TurnVerdict.proceed()/end() or None")
+            AiloyError::new_err("a turn hook returns ailoy.TurnVerdict.proceed()/end() or None")
         })?;
         Ok(verdict.0)
     })
