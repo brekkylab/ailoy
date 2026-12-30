@@ -8,7 +8,9 @@ use std::future::Future;
 
 use napi::{
     Env, JsError, JsValue, Status, ValueType,
-    bindgen_prelude::{FromNapiValue, Object, PromiseRaw, ToNapiValue, Unknown},
+    bindgen_prelude::{
+        FromNapiValue, Function, JsObjectValue, Object, PromiseRaw, ToNapiValue, Unknown,
+    },
 };
 
 pub type Result<T> = napi::Result<T, String>;
@@ -116,7 +118,7 @@ fn rethrown(env: &Env, error: napi::Error) -> Option<napi::Error> {
     let made = error.status.as_ref().to_owned();
     let raw = unsafe { napi::Error::to_napi_value(env.raw(), error) }.ok()?;
     let object = unsafe { Unknown::from_napi_value(env.raw(), raw) }.ok()?;
-    if !object.is_error().ok()? {
+    if !is_error(env, &object).ok()? {
         return None;
     }
     // An error napi made has its status as the `code`.
@@ -126,6 +128,13 @@ fn rethrown(env: &Env, error: napi::Error) -> Option<napi::Error> {
             && unsafe { code.cast::<String>() }.is_ok_and(|code| code == made)
     });
     (!napis).then(|| napi::Error::from(object))
+}
+
+/// Whether `value` is an `Error`. Node.js 22 does not count a `DOMException` as one in
+/// `napi_is_error`, such as what the signal of an `AbortController` or a timeout throws.
+fn is_error(env: &Env, value: &Unknown<'_>) -> napi::Result<bool> {
+    let class: Function<Unknown, Unknown> = env.get_global()?.get_named_property("Error")?;
+    Ok(value.is_error()? || value.instanceof(class)?)
 }
 
 /// Our error as a thrown JavaScript error, for paths that must return napi's own error type.

@@ -825,11 +825,13 @@ test('a turn goes on unless its hook ends it', async (t) => {
 })
 
 test('a turn hook that throws ends the turn with its error', async (t) => {
-  const thrown = new RangeError('no budget')
-  for (const hook of [() => { throw thrown }, async () => { throw thrown }]) { // prettier-ignore
-    const { error, history } = await underTurnHook(t, hook)
-    assert.equal(error, thrown)
-    assert.equal(history.at(-1).role, 'tool')
+  // The second is a `DOMException`, as of a `fetch` that timed out.
+  for (const thrown of [new RangeError('no budget'), AbortSignal.abort().reason]) {
+    for (const hook of [() => { throw thrown }, async () => { throw thrown }]) { // prettier-ignore
+      const { error, history } = await underTurnHook(t, hook)
+      assert.equal(error, thrown)
+      assert.equal(history.at(-1).role, 'tool')
+    }
   }
 })
 
