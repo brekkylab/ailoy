@@ -31,7 +31,7 @@ use crate::{
     console,
     convert::{Query, from_py, to_py},
     error::{self, AiloyError},
-    registry, tool,
+    registry, tool, turn_hook,
 };
 
 /// A value let go of on the binding's runtime: what an agent or a turn's stream holds may let
@@ -128,6 +128,16 @@ impl PyAgentBuilder {
         registry::ensure_callable(slf.py(), &hook, "a hook")?;
         Self::update(slf, |b| {
             Ok(b.tool_post_hook(Arc::new(tool::PyPostHook::new(hook))))
+        })
+    }
+
+    /// Ask `hook` whether the turn goes on each time every call of the model's reply has its result.
+    /// Hooks are asked in the order added, and the first to return `TurnVerdict.end()` ends the
+    /// turn. One that raises ends it with an error.
+    fn turn_hook<'py>(slf: PyRef<'py, Self>, hook: Py<PyAny>) -> PyResult<PyRef<'py, Self>> {
+        registry::ensure_callable(slf.py(), &hook, "a hook")?;
+        Self::update(slf, |b| {
+            Ok(b.turn_hook(Arc::new(turn_hook::PyTurnHook::new(hook))))
         })
     }
 

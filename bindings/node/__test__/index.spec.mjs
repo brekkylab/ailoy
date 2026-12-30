@@ -20,6 +20,7 @@ const {
   setLangModelProvider,
   setToolProvider,
   ToolVerdict,
+  TurnVerdict,
 } = ailoy
 const { Client } = virtx
 
@@ -771,6 +772,65 @@ test('a hook reads the context the run was given', async (t) => {
   }
 })
 
+/** One turn of `start` that calls `add`, under `hook` as a turn hook: its error, if any, and the history. */
+async function underTurnHook(t, hook, start = 'run') {
+  const server = await fakeModel()
+  t.after(() => server.close())
+  serve('fake', server)
+  const desc = registerTool(ADD, ({ a, b }) => a + b)
+  const agent = await new AgentBuilder('fake/model').tool(desc).turnHook(hook).build()
+  try {
+    const error = await drain(agent[start]('what is 2 + 3?', { context: { limit: 1 } })).then(() => null, (e) => e)
+    return { error, history: agent.history }
+  } finally {
+    await agent.close()
+  }
+}
+
+test('a turn hook ends the turn once every call has its result', async (t) => {
+  for (const start of ['run', 'runStream']) {
+    for (const verdict of [() => TurnVerdict.end(), async () => TurnVerdict.end()]) {
+      const asked = []
+      const hook = (messages, context) => {
+        asked.push({ messages, context })
+        return verdict()
+      }
+      const { error, history } = await underTurnHook(t, hook, start)
+      assert.equal(error, null)
+      assert.deepEqual(history.map((m) => m.role), ['user', 'assistant', 'tool'])
+      assert.deepEqual(asked, [{ messages: history, context: { limit: 1 } }])
+    }
+  }
+})
+
+test('a turn goes on unless its hook ends it', async (t) => {
+  for (const verdict of [undefined, null, TurnVerdict.proceed()]) {
+    let asked = 0
+    const hook = () => {
+      asked += 1
+      return verdict
+    }
+    const { error, history } = await underTurnHook(t, hook)
+    assert.equal(error, null)
+    assert.equal(history.at(-1).role, 'assistant')
+    assert.equal(asked, 1) // not of the answer, which calls no tool
+  }
+})
+
+test('a turn hook that fails ends the turn with its error', async (t) => {
+  const fails = [
+    [() => { throw new Error('no budget') }, /a turn hook failed: .*no budget/],
+    [async () => { throw new Error('no budget') }, /a turn hook failed: .*no budget/],
+    ...[true, 'end', ToolVerdict.allow(), { ends: true }, Object.create(TurnVerdict.prototype)].map((v) => [() => v, /not a TurnVerdict/]),
+  ]
+  for (const [hook, message] of fails) {
+    const { error, history } = await underTurnHook(t, hook)
+    assert.equal(error?.code, 'AILOY_ERROR')
+    assert.match(error.message, message)
+    assert.equal(history.at(-1).role, 'tool')
+  }
+})
+
 /** One turn under `hook` as a pre-hook: whether `add` ran, and the text of its result, if any. */
 async function gated(t, hook) {
   const server = await fakeModel()
@@ -790,6 +850,31 @@ async function gated(t, hook) {
     await agent.close()
   }
 }
+
+test('a verdict is an instance of its class', () => {
+  const [allow, deny] = [ToolVerdict.allow(), ToolVerdict.deny('no')]
+  const [proceed, end] = [TurnVerdict.proceed(), TurnVerdict.end()]
+  assert.ok([allow, deny].every((v) => v instanceof ToolVerdict))
+  assert.ok([proceed, end].every((v) => v instanceof TurnVerdict))
+  assert.deepEqual([allow.reason, deny.reason], [null, 'no'])
+  assert.deepEqual([proceed.ends, end.ends], [false, true])
+})
+
+test('verdicts are deeply equal when they say the same', () => {
+  const says = [
+    () => ToolVerdict.allow(),
+    () => ToolVerdict.deny('no'),
+    () => ToolVerdict.deny('never'),
+    () => TurnVerdict.proceed(),
+    () => TurnVerdict.end(),
+  ]
+  for (const a of says) {
+    for (const b of says) {
+      const compare = a === b ? assert.deepStrictEqual : assert.notDeepStrictEqual
+      compare(a(), b())
+    }
+  }
+})
 
 test('a pre-hook allows a call by its verdict or by returning nothing', async (t) => {
   const allowing = [
@@ -813,6 +898,10 @@ test('a pre-hook that denies, throws or returns anything else refuses the call',
     async () => {
       throw new Error('broken')
     },
+    () => 'allow',
+    () => ({ deny: 'no' }),
+    () => TurnVerdict.proceed(),
+    () => Object.create(ToolVerdict.prototype),
     () => ({ allow: undefined }),
     async () => ({ allow: null }),
     () => ({ deny: 'no', allow: true }),
@@ -1027,7 +1116,7 @@ test('return() ends a step under way and aborts what it waits on', { timeout: 20
   const tool = waits()
   await stop(await builder().tool(desc(tool.func)).build(), tool)
 
-  for (const hook of ['toolPreHook', 'toolPostHook']) {
+  for (const hook of ['toolPreHook', 'toolPostHook', 'turnHook']) {
     const waiting = waits()
     await stop(await builder().tool(desc(() => 'x'))[hook](waiting.func).build(), waiting)
   }
@@ -1095,6 +1184,9 @@ test('a turn that failed lets go of the agent, and aborts no signal', { timeout:
 
 test('a generator of a stopped turn is closed', { timeout: 20000 }, async (t) => {
   t.after(() => removeLangModelProvider('closing'))
+  // The turn is over before its generator is closed, and closing it does not keep the process alive.
+  const alive = setTimeout(() => {}, 20000)
+  t.after(() => clearTimeout(alive))
   // A `finally` that throws reaches nobody, as an unhandled rejection would.
   for (const failing of [false, true]) {
     const closed = later()

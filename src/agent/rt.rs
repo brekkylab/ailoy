@@ -9,6 +9,8 @@ use futures::{
 
 use super::{
     AgentSpec, AgentState, ContextManager,
+    context::unread_from,
+    hook::{TurnHook, TurnVerdict},
     image::fit_images_off_runtime,
     memory::{memory_tool, render_memory},
     skill::render_skills,
@@ -50,11 +52,15 @@ pub struct Agent {
     tools: HashMap<String, ToolFunc>,
 
     /// Asked, in order, whether each tool call runs; the first to deny stops it. These and the
-    /// post-hooks are the agent's own, so they hold when `state` is replaced.
+    /// hooks below are the agent's own, so they hold when `state` is replaced.
     tool_pre_hooks: Vec<Arc<dyn ToolPreHook>>,
 
     /// Each tool result passes through these, in order, before it reaches the history.
     tool_post_hooks: Vec<Arc<dyn ToolPostHook>>,
+
+    /// Asked, in order, whether the turn goes on once a reply's calls have their results; the first
+    /// to end it does.
+    turn_hooks: Vec<Arc<dyn TurnHook>>,
 
     pub state: AgentState,
 
@@ -144,6 +150,7 @@ impl Agent {
             tools,
             tool_pre_hooks: std::mem::take(&mut state.tool_pre_hooks),
             tool_post_hooks: std::mem::take(&mut state.tool_post_hooks),
+            turn_hooks: std::mem::take(&mut state.turn_hooks),
             state,
             context_manager: None,
         })
@@ -201,7 +208,7 @@ impl Agent {
     /// in it, `query` is taken back out of the history, so the agent can be run again. What
     /// the model's API refuses in a tool result goes back to the model as an error saying so,
     /// once per batch. A reply the model's output limit cut short is yielded and then ends the
-    /// turn with an error.
+    /// turn with an error. A [`TurnHook`] may end the turn after the tool results, without a reply.
     pub fn run(
         &mut self,
         query: impl Into<Message>,
@@ -209,8 +216,9 @@ impl Agent {
         self.run_inner(query.into(), None)
     }
 
-    /// Like [`run`](Self::run), but lends every tool and hook of the turn `context`, which each
-    /// reads with [`ToolEnv::context`]. The agent does not keep it: the next turn has its own.
+    /// Like [`run`](Self::run), but lends every tool and hook of the turn `context`. Tools and tool
+    /// hooks read it with [`ToolEnv::context`], and a [`TurnHook`] is handed it. The agent does not
+    /// keep it: the next turn has its own.
     pub fn run_with_ctx(
         &mut self,
         query: impl Into<Message>,
@@ -225,7 +233,7 @@ impl Agent {
         context: Option<Arc<dyn Any + Send + Sync>>,
     ) -> BoxStream<'_, anyhow::Result<MessageOutput>> {
         Box::pin(async_stream::try_stream! {
-            self.begin_turn(query).await;
+            let start = self.begin_turn(query).await;
             let mut committed = false;
             // The latest tool results as they were before what the API refused in them was
             // replaced, while that stands: a second refusal puts them back and ends the turn.
@@ -274,6 +282,9 @@ impl Agent {
                     self.state.history.push(message.clone());
                     yield tool_output(message);
                 }
+                if self.turn_verdict(start, context.as_deref()).await? == TurnVerdict::End {
+                    break;
+                }
             }
         })
     }
@@ -304,7 +315,7 @@ impl Agent {
         context: Option<Arc<dyn Any + Send + Sync>>,
     ) -> BoxStream<'_, anyhow::Result<MessageDeltaOutput>> {
         Box::pin(async_stream::try_stream! {
-            self.begin_turn(query).await;
+            let start = self.begin_turn(query).await;
             let mut committed = false;
             let mut refused: Option<Vec<Message>> = None;
             loop {
@@ -365,13 +376,17 @@ impl Agent {
                     self.state.history.push(message.clone());
                     yield tool_output(message).into();
                 }
+                if self.turn_verdict(start, context.as_deref()).await? == TurnVerdict::End {
+                    break;
+                }
             }
         })
     }
 
     /// Add `query` to the history, led by a browser reconnection the agent has not heard of,
-    /// and truncate the history if it has grown past the context manager's limit.
-    async fn begin_turn(&mut self, mut query: Message) {
+    /// and truncate the history if it has grown past the context manager's limit. Returns where the
+    /// turn starts in the history, at its query.
+    async fn begin_turn(&mut self, mut query: Message) -> usize {
         close_dangling_calls(&mut self.state.history);
         // No context manager acts as one with every setting left out.
         let default = ContextManager::default();
@@ -383,6 +398,27 @@ impl Agent {
         let query = fit_images_off_runtime(query).await;
         self.state.history.push(query);
         self.manage_context();
+        self.state.history.len() - 1
+    }
+
+    /// Whether the turn that starts at `start` goes on from the tool results that end the history.
+    async fn turn_verdict(
+        &self,
+        start: usize,
+        context: Option<&(dyn Any + Send + Sync)>,
+    ) -> anyhow::Result<TurnVerdict> {
+        let messages = &self.state.history[start..];
+        for hook in &self.turn_hooks {
+            let asked = AssertUnwindSafe(async { hook.decide(messages, context).await });
+            match asked.catch_unwind().await {
+                Ok(verdict) => match verdict.context("a turn hook failed")? {
+                    TurnVerdict::Proceed => {}
+                    TurnVerdict::End => return Ok(TurnVerdict::End),
+                },
+                Err(_) => anyhow::bail!("a turn hook panicked"),
+            }
+        }
+        Ok(TurnVerdict::Proceed)
     }
 
     /// Connects this agent's browser now rather than on its first use. This is when the browser
@@ -481,9 +517,9 @@ fn close_dangling_calls(history: &mut Vec<Message>) {
 /// the rest name the refusals a mend is known for, and are ignored until they have one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Refused {
-    /// An image in the tool results ending the history.
+    /// An image in the tool results the model has not replied to yet.
     LastImages,
-    /// Text or values in the tool results ending the history, too large in all though each
+    /// Text or values in the tool results the model has not replied to yet, too large in all though each
     /// part is within [`MAX_TOOL_RESULT_CHARS`]. Mend: cut the largest down.
     #[allow(dead_code)]
     LastTexts,
@@ -525,24 +561,24 @@ impl Refused {
     }
 }
 
-/// Replace every part the tool results ending `history` hold for which `is_refused` holds
-/// by a note saying the API refused that `what`, in the API's own words, so the model learns
-/// of it. Returns those results as they were; `None` when none has such a part.
+/// Replace every part for which `is_refused` holds, in the tool results of `history` that the
+/// model has not replied to yet, by a note saying the API refused that `what`, in the API's own
+/// words, so the model learns of it. A query follows those results when the turn that made them
+/// ended without a reply. Returns the messages after the model's last as they were; `None` when
+/// no such result has such a part.
 fn replace_last_parts(
     history: &mut [Message],
     is_refused: fn(&Part) -> bool,
     what: &str,
     refused: &RequestRefused,
 ) -> Option<Vec<Message>> {
-    let from = history
-        .iter()
-        .rposition(|m| m.role != Role::Tool)
-        .map_or(0, |i| i + 1);
-    let results = &mut history[from..];
-    if !results.iter().flat_map(|m| &m.contents).any(is_refused) {
+    let from = unread_from(history);
+    let unread = &mut history[from..];
+    let results = unread.iter().filter(|m| m.role == Role::Tool);
+    if !results.flat_map(|m| &m.contents).any(is_refused) {
         return None;
     }
-    let saved = results.to_vec();
+    let saved = unread.to_vec();
     let text = middle_truncate(
         &format!(
             "The model's API refused this {what}, so it was dropped; return it another way, \
@@ -550,7 +586,8 @@ fn replace_last_parts(
         ),
         MAX_TOOL_RESULT_CHARS,
     );
-    for part in results.iter_mut().flat_map(|m| &mut m.contents) {
+    let results = unread.iter_mut().filter(|m| m.role == Role::Tool);
+    for part in results.flat_map(|m| &mut m.contents) {
         if is_refused(part) {
             *part = Part::text(text.clone());
         }
@@ -566,7 +603,7 @@ fn mend_refusal(history: &mut [Message], error: &anyhow::Error) -> Option<Vec<Me
     Refused::diagnose(refused)?.mend(history, refused)
 }
 
-/// Put the results `saved` by [`replace_last_parts`] back in place of their replacements.
+/// Put the messages `saved` by [`replace_last_parts`] back in place of what it left.
 fn restore_results(history: &mut [Message], saved: Vec<Message>) {
     let from = history.len() - saved.len();
     history[from..].clone_from_slice(&saved);
@@ -724,6 +761,7 @@ mod tests {
     use std::{collections::VecDeque, sync::Mutex as StdMutex};
 
     use futures::{
+        TryStreamExt as _,
         future::BoxFuture,
         stream::{self, BoxStream},
     };
@@ -1289,6 +1327,168 @@ mod tests {
         );
     }
 
+    /// A turn hook from a closure over the messages and the context.
+    struct Decides<F>(F);
+
+    impl<F> TurnHook for Decides<F>
+    where
+        F: Fn(&[Message], Option<&(dyn Any + Send + Sync)>) -> anyhow::Result<TurnVerdict>
+            + Send
+            + Sync,
+    {
+        fn decide(
+            &self,
+            messages: &[Message],
+            context: Option<&(dyn Any + Send + Sync)>,
+        ) -> BoxFuture<'static, anyhow::Result<TurnVerdict>> {
+            Box::pin(std::future::ready((self.0)(messages, context)))
+        }
+    }
+
+    /// Runs one turn with `context`, and gives its error if it failed.
+    async fn drive(
+        agent: &mut Agent,
+        stream: bool,
+        context: Arc<dyn Any + Send + Sync>,
+    ) -> anyhow::Result<()> {
+        match stream {
+            false => {
+                agent
+                    .run_with_ctx("go", context)
+                    .try_for_each(async |_| Ok(()))
+                    .await
+            }
+            true => {
+                agent
+                    .run_stream_with_ctx("go", context)
+                    .try_for_each(async |_| Ok(()))
+                    .await
+            }
+        }
+    }
+
+    /// The hook is asked after each batch, with the messages of its own turn as the history has them,
+    /// and its verdict decides whether the model is asked again.
+    #[tokio::test]
+    async fn test_a_turn_hook_ends_the_turn_once_every_call_has_its_result() {
+        set_tool_provider(
+            "slow",
+            ToolProvider::from(tool_func!(async |_args: Value| -> Value {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                Value::string("slow is over")
+            })),
+        );
+        type Asked = StdMutex<Vec<Vec<Message>>>;
+        for stream in [false, true] {
+            let script = [
+                answer("before"),
+                calls(&[("c1", "echo")]),
+                calls(&[("c2", "slow"), ("c3", "echo")]),
+                answer("after"),
+            ];
+            let (model, spec) = scripted(&format!("test-agent-turn-hook-{stream}"), script);
+            let mut agent = crate::agent::AgentBuilder::new(spec.model)
+                .tools(spec.tools)
+                .tool(ToolDescBuilder::new("slow").build())
+                .tool_post_hook(Arc::new(After(|mut result: Message| {
+                    result.contents.push(Part::text("[after]"));
+                    result
+                })))
+                .turn_hook(Arc::new(Decides(
+                    |messages: &[Message], context: Option<&(dyn Any + Send + Sync)>| {
+                        let asked = context.unwrap().downcast_ref::<Asked>().unwrap();
+                        asked.lock().unwrap().push(messages.to_vec());
+                        let results = messages.iter().filter(|m| m.role == Role::Tool);
+                        Ok(match results.count() < 3 {
+                            true => TurnVerdict::Proceed,
+                            false => TurnVerdict::End,
+                        })
+                    },
+                )))
+                .build()
+                .await
+                .unwrap();
+            let asked = Arc::new(Asked::default());
+
+            // A reply without calls asks no hook.
+            drive(&mut agent, stream, asked.clone()).await.unwrap();
+            assert!(asked.lock().unwrap().is_empty());
+            let start = agent.history().len();
+
+            drive(&mut agent, stream, asked.clone()).await.unwrap();
+            assert_eq!(model.seen.lock().unwrap().len(), 3);
+            let ids = |messages: &[Message]| -> Vec<_> {
+                messages
+                    .iter()
+                    .map(|m| (m.role.clone(), m.id.clone()))
+                    .collect()
+            };
+            let turn = &agent.history()[start..];
+            {
+                let asked = asked.lock().unwrap();
+                let lens: Vec<_> = asked.iter().map(Vec::len).collect();
+                assert_eq!(lens, [3, 6]);
+                for messages in asked.iter() {
+                    assert_eq!(ids(messages), ids(&turn[..messages.len()]));
+                }
+                let slow = asked[1]
+                    .iter()
+                    .find(|m| m.id.as_deref() == Some("c2"))
+                    .unwrap();
+                assert_eq!(slow.contents[0], Part::value(Value::string("slow is over")));
+                assert_eq!(text_of(slow), "[after]");
+            }
+
+            // The next turn continues from the results.
+            drive(&mut agent, stream, asked.clone()).await.unwrap();
+            assert_eq!(text_of(agent.history().last().unwrap()), "after");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_the_first_turn_hook_to_end_the_turn_or_fail_is_the_last_asked() {
+        suppress_panics!();
+        type Say = fn() -> anyhow::Result<TurnVerdict>;
+        let cases: [(&str, Say, Option<&str>); 3] = [
+            ("end", || Ok(TurnVerdict::End), None),
+            (
+                "fail",
+                || anyhow::bail!("no budget"),
+                Some("a turn hook failed: no budget"),
+            ),
+            ("panic", || panic!("boom"), Some("a turn hook panicked")),
+        ];
+        for (case, say, error) in cases {
+            let script = [calls(&[("c1", "echo")]), answer("after")];
+            let (model, spec) = scripted(&format!("test-agent-turn-hooks-{case}"), script);
+            let asked = Arc::new(StdMutex::new(Vec::new()));
+            let hook = |name: &'static str, say: Say| {
+                let asked = asked.clone();
+                Arc::new(Decides(
+                    move |_: &[Message], _: Option<&(dyn Any + Send + Sync)>| {
+                        asked.lock().unwrap().push(name);
+                        say()
+                    },
+                ))
+            };
+            let state = AgentState::new()
+                .with_turn_hook(hook("first", || Ok(TurnVerdict::Proceed)))
+                .with_turn_hook(hook("second", say))
+                .with_turn_hook(hook("third", || Ok(TurnVerdict::Proceed)));
+            let mut agent = Agent::try_with_state(spec, state).await.unwrap();
+
+            let ended = drive(&mut agent, false, Arc::new(())).await;
+            assert_eq!(
+                ended.err().map(|e| format!("{e:#}")).as_deref(),
+                error,
+                "{case}"
+            );
+            assert_eq!(*asked.lock().unwrap(), ["first", "second"], "{case}");
+            assert_eq!(model.seen.lock().unwrap().len(), 1, "{case}");
+            assert_eq!(agent.history().last().unwrap().role, Role::Tool, "{case}");
+        }
+    }
+
     #[tokio::test]
     async fn test_a_string_query_is_a_user_message() {
         let (model, spec) = scripted("test-agent-string-turns", [answer("one"), answer("two")]);
@@ -1513,6 +1713,65 @@ mod tests {
             &agent.history()[3].contents[..],
             [Part::Text { .. }, Part::Image { .. }]
         ));
+    }
+
+    /// The results a turn hook ended a turn with reach the model only with the next query.
+    #[tokio::test]
+    async fn test_an_image_refused_after_its_turn_ended_goes_back_as_an_error() {
+        for stream in [false, true] {
+            let script = [
+                calls(&[("c1", "shot")]),
+                refused(),
+                refused(),
+                refused(),
+                answer("done"),
+            ];
+            let (model, spec) = scripted(&format!("test-agent-refused-ended-{stream}"), script);
+            let mut agent = crate::agent::AgentBuilder::new(spec.model)
+                .tools(spec.tools)
+                .turn_hook(Arc::new(Decides(
+                    |_: &[Message], _: Option<&(dyn Any + Send + Sync)>| Ok(TurnVerdict::End),
+                )))
+                .build()
+                .await
+                .unwrap();
+            drive(&mut agent, stream, Arc::new(())).await.unwrap();
+            let ended = roles(agent.history());
+
+            // Refused without the image too: the image and the history are as they were.
+            assert!(drive(&mut agent, stream, Arc::new(())).await.is_err());
+            assert_eq!(roles(agent.history()), ended);
+            assert_eq!(images_in(agent.history()), 1);
+
+            drive(&mut agent, stream, Arc::new(())).await.unwrap();
+            assert_eq!(model.seen.lock().unwrap().len(), 5);
+            assert_eq!(images_in(agent.history()), 0);
+            assert_eq!(text_of(agent.history().last().unwrap()), "done");
+        }
+    }
+
+    /// An image of the query's own stays when the one in the results before it is replaced.
+    #[tokio::test]
+    async fn test_a_refused_result_after_its_turn_ended_leaves_the_query_image() {
+        let script = [calls(&[("c1", "shot")]), refused(), answer("done")];
+        let (model, spec) = scripted("test-agent-refused-ended-query-image", script);
+        let state = AgentState::new().with_turn_hook(Arc::new(Decides(
+            |_: &[Message], _: Option<&(dyn Any + Send + Sync)>| Ok(TurnVerdict::End),
+        )));
+        let mut agent = Agent::try_with_state(spec, state).await.unwrap();
+        drive(&mut agent, false, Arc::new(())).await.unwrap();
+
+        let image = Part::image_embedded("image/png", Bytes::from(vec![0u8; 4])).unwrap();
+        let query = user("compare").with_contents([Part::text("compare"), image.clone()]);
+        agent
+            .run(query)
+            .try_for_each(async |_| Ok(()))
+            .await
+            .unwrap();
+        let seen = model.seen.lock().unwrap();
+        assert_eq!(images_in(&seen[1]), 2);
+        assert_eq!(images_in(&seen[2]), 1);
+        assert_eq!(seen[2].last().unwrap().contents.last(), Some(&image));
     }
 
     #[tokio::test]

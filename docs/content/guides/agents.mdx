@@ -128,7 +128,7 @@ let agent = Agent::try_with_state(spec, state).await?;
 :::
 
 :::caution[A spec does not carry hooks]
-An agent made from a spec has none of the [hooks](/docs/guides/tools/#hooks) the saved agent had, and `from_spec` takes none. To restore an agent with its hooks, use `AgentBuilder` with `.history(...)` and add them again. In Rust, `AgentState` also takes them, with `with_tool_pre_hook` and `with_tool_post_hook`.
+An agent made from a spec has none of the [hooks](/docs/guides/tools/#hooks) the saved agent had, and `from_spec` takes none. To restore an agent with its hooks, use `AgentBuilder` with `.history(...)` and add them again. In Rust, `AgentState` also takes them, with `with_tool_pre_hook`, `with_tool_post_hook` and `with_turn_hook`.
 :::
 
 ## Close the agent

@@ -4,6 +4,8 @@
 // here only so that an editor can say what the keys are. Nothing checks an object against
 // these at runtime; the Rust side does, when the object arrives.
 
+import type { ToolVerdict, TurnVerdict } from './binding'
+
 export type Role = 'system' | 'user' | 'assistant' | 'tool'
 
 /** Anything JSON can hold. */
@@ -120,9 +122,6 @@ export interface ToolCall {
   args: Value
 }
 
-/** What `ToolVerdict.allow()` and `ToolVerdict.deny(reason)` make. */
-export type Verdict = 'allow' | { deny: string }
-
 /** The last argument of each function of yours that a turn calls. */
 export interface CallOptions {
   /** Aborted when the turn is stopped before the function is done. */
@@ -134,7 +133,7 @@ export type ToolPreHook = (
   call: ToolCall,
   context: any,
   options: CallOptions,
-) => Verdict | null | undefined | void | Promise<Verdict | null | undefined | void>
+) => ToolVerdict | null | undefined | void | Promise<ToolVerdict | null | undefined | void>
 
 /** The message to use as the call's result, or nothing to keep it. One that throws withholds it. */
 export type ToolPostHook = (
@@ -143,6 +142,17 @@ export type ToolPostHook = (
   context: any,
   options: CallOptions,
 ) => Message | null | undefined | void | Promise<Message | null | undefined | void>
+
+/**
+ * Whether the turn goes on: a verdict, or nothing to ask the model again. Asked each time every call
+ * of the model's reply has its result, so any number of times in a turn, with the turn's messages so
+ * far, from its query to those results. One that throws ends the turn with an error.
+ */
+export type TurnHook = (
+  messages: Array<Message>,
+  context: any,
+  options: CallOptions,
+) => TurnVerdict | null | undefined | void | Promise<TurnVerdict | null | undefined | void>
 
 export type ThinkingEffort = 'low' | 'medium' | 'high'
 

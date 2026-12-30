@@ -21,10 +21,10 @@ use ailoy::{
 };
 use futures::{FutureExt as _, StreamExt as _, future::BoxFuture, stream};
 use napi::{
-    Env, JsValue, Status, ValueType,
+    Env, JsValue, Property, PropertyAttributes, Status, ValueType,
     bindgen_prelude::{
-        FnArgs, FromNapiValue, Function, JsObjectValue, JsValuesTupleIntoVec, Object, Promise,
-        ToNapiValue, Unknown,
+        ClassInstance, FnArgs, FromNapiValue, Function, JavaScriptClassExt, JsObjectValue,
+        JsValuesTupleIntoVec, Object, Promise, ToNapiValue, TypeTag, Unknown,
     },
     sys,
     threadsafe_function::ThreadsafeFunction,
@@ -189,8 +189,11 @@ impl Context {
     }
 
     fn of(env: ToolEnv<'_>) -> Self {
-        let context = env.context::<Self>().cloned();
-        context.unwrap_or_else(|| Self("null".into()))
+        Self::or_null(env.context::<Self>())
+    }
+
+    pub fn or_null(context: Option<&Self>) -> Self {
+        context.cloned().unwrap_or_else(|| Self("null".into()))
     }
 }
 
@@ -213,53 +216,90 @@ fn json_method<'env>(
     method.call(value)
 }
 
-/// What `ToolVerdict.allow()` and `ToolVerdict.deny(reason)` make: `'allow'` or `{ deny: reason }`.
-/// Anything else a pre-hook returns fails to read as one, which refuses the call.
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase", try_from = "Value")]
-pub enum Verdict {
-    Allow,
-    Deny(String),
-}
-
-impl TryFrom<Value> for Verdict {
-    type Error = &'static str;
-
-    fn try_from(value: Value) -> Result<Self, Self::Error> {
-        let field = value.as_object().filter(|fields| fields.len() == 1);
-        let reason = field.and_then(|fields| fields.get("deny")?.as_str());
-        match (value.as_str(), reason) {
-            (Some("allow"), _) => Ok(Verdict::Allow),
-            (_, Some(reason)) => Ok(Verdict::Deny(reason.to_owned())),
-            _ => Err("not a ToolVerdict"),
-        }
-    }
-}
-
 /// A pre-hook's say over a tool call: allow it, or deny it with a reason the model gets as the
 /// result. A pre-hook returns one, or nothing to allow.
 #[napi(js_name = "ToolVerdict")]
-pub struct JsToolVerdict {}
+#[derive(Clone)]
+pub struct JsToolVerdict {
+    verdict: ToolVerdict,
+}
 
 #[napi]
 impl JsToolVerdict {
     /// Let the call run.
-    #[napi(ts_return_type = "Verdict")]
-    pub fn allow() -> Json<Verdict> {
-        Json(Verdict::Allow)
+    #[napi]
+    pub fn allow(env: &Env) -> napi::Result<ClassInstance<'_, JsToolVerdict>> {
+        let verdict = ToolVerdict::Allow;
+        Self { verdict }.into_js(env)
     }
 
     /// Refuse the call; the model gets `reason` as the result and can try something else.
-    #[napi(ts_return_type = "Verdict")]
-    pub fn deny(reason: String) -> Json<Verdict> {
-        Json(Verdict::Deny(reason))
+    #[napi]
+    pub fn deny(env: &Env, reason: String) -> napi::Result<ClassInstance<'_, JsToolVerdict>> {
+        let verdict = ToolVerdict::Deny(reason);
+        Self { verdict }.into_js(env)
+    }
+
+    /// Why the call is refused, or `null` when it is allowed.
+    #[napi(getter)]
+    pub fn reason(&self) -> Option<String> {
+        match &self.verdict {
+            ToolVerdict::Allow => None,
+            ToolVerdict::Deny(reason) => Some(reason.clone()),
+        }
+    }
+}
+
+/// A class whose instances a hook returns.
+pub trait Verdict: Clone + TypeTag + JavaScriptClassExt + 'static {
+    /// The class's name in JavaScript.
+    const NAME: &'static str;
+    /// The getter that reads what a verdict says.
+    const SAYS: &'static str;
+
+    /// What the verdict says, as [`SAYS`](Self::SAYS) reads it.
+    fn says(&self) -> impl ToNapiValue;
+
+    /// The verdict as an instance that holds what it says as a property of its own. A getter is on
+    /// the prototype, where `assert.deepStrictEqual` and `console.log` do not look: with it alone,
+    /// any two verdicts of a class are deeply equal.
+    fn into_js(self, env: &Env) -> napi::Result<ClassInstance<'_, Self>> {
+        let says = Property::new()
+            .with_utf8_name(Self::SAYS)?
+            .with_napi_value(env, self.says())?
+            .with_property_attributes(PropertyAttributes::Enumerable);
+        let verdict = self.into_instance(env)?;
+        verdict.as_object(env).define_properties(&[says])?;
+        Ok(verdict)
+    }
+}
+
+impl Verdict for JsToolVerdict {
+    const NAME: &'static str = "ToolVerdict";
+    const SAYS: &'static str = "reason";
+
+    fn says(&self) -> impl ToNapiValue {
+        self.reason()
+    }
+}
+
+/// What a hook that gives a verdict returned: an instance of `T`, or nothing. Anything else fails to
+/// read as one.
+pub struct Said<T>(pub Option<T>);
+
+impl<T: Verdict> FromNapiValue for Said<T> {
+    unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> napi::Result<Self> {
+        let said = unsafe { Option::<ClassInstance<T>>::from_napi_value(env, napi_val) };
+        let said =
+            said.map_err(|_| napi::Error::new(Status::InvalidArg, format!("not a {}", T::NAME)))?;
+        Ok(Self(said.map(|verdict| T::clone(&verdict))))
     }
 }
 
 /// Called with `(call, context, options)`; returns a `ToolVerdict`, or nothing to allow.
 pub type PreCallback = ThreadsafeFunction<
     FnArgs<(Json<ToolCall>, Context, CallOptions)>,
-    Returned<Json<Option<Verdict>>>,
+    Returned<Said<JsToolVerdict>>,
     FnArgs<(Json<ToolCall>, Context, CallOptions)>,
     Status,
     false,
@@ -297,8 +337,8 @@ impl ToolPreHook for JsPreHook {
         let context = Context::of(env);
         async move {
             match call_pre(&cb, call, context).await {
-                Ok(Some(Verdict::Deny(reason))) => ToolVerdict::Deny(reason),
-                Ok(Some(Verdict::Allow) | None) => ToolVerdict::Allow,
+                Ok(Some(said)) => said.verdict,
+                Ok(None) => ToolVerdict::Allow,
                 Err(_) => ToolVerdict::Deny(FAILED.to_owned()),
             }
         }
@@ -341,7 +381,7 @@ async fn call_pre(
     cb: &PreCallback,
     call: ToolCall,
     context: Context,
-) -> Result<Option<Verdict>, String> {
+) -> Result<Option<JsToolVerdict>, String> {
     let (options, abort) = call_options();
     let called = cb.call_async_catch((Json(call), context, options).into());
     let verdict = async { called.await.map_err(reason)?.settle().await }.await;
@@ -363,7 +403,7 @@ async fn call_post(
 }
 
 /// The JavaScript function `func` as a threadsafe callback, or the error that it is not a function.
-fn callback<T: FromNapiValue>(env: &Env, func: Unknown<'_>) -> error::Result<T> {
+pub fn callback<T: FromNapiValue>(env: &Env, func: Unknown<'_>) -> error::Result<T> {
     match func.get_type().map_err(|e| error::invalid(e.reason))? {
         ValueType::Function => unsafe { T::from_napi_value(env.raw(), func.raw()) }
             .map_err(|e| error::invalid(e.reason)),

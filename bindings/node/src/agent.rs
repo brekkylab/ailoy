@@ -38,7 +38,7 @@ use crate::{
     console,
     convert::{Json, from_js, object, options_of, query, string},
     error::{self, Result, invalid, promise, thrown, unsigned},
-    tool,
+    tool, turn_hook,
 };
 
 /// A value let go of on the runtime it was made on: what an agent or a turn's stream holds may
@@ -204,6 +204,22 @@ impl JsAgentBuilder {
         let cb = tool::post_callback(env, hook)?;
         self.update(this, |b| {
             Ok(b.tool_post_hook(Arc::new(tool::JsPostHook::new(cb))))
+        })
+    }
+
+    /// Ask `hook` whether the turn goes on each time every call of the model's reply has its result.
+    /// Hooks are asked in the order added, and the first to return `TurnVerdict.end()` ends the
+    /// turn. One that throws ends it with an error.
+    #[napi]
+    pub fn turn_hook<'env>(
+        &mut self,
+        env: &Env,
+        this: This<'env>,
+        #[napi(ts_arg_type = "TurnHook")] hook: Unknown<'_>,
+    ) -> Result<This<'env>> {
+        let cb = turn_hook::turn_callback(env, hook)?;
+        self.update(this, |b| {
+            Ok(b.turn_hook(Arc::new(turn_hook::JsTurnHook::new(cb))))
         })
     }
 

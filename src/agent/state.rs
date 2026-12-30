@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use super::hook::TurnHook;
 use crate::{
     browser::BrowserSession,
     console::Sandbox,
@@ -25,10 +26,12 @@ pub struct AgentState {
     /// The browser this agent drives; `None` means no browser tools.
     pub(crate) browser: Option<Arc<BrowserSession>>,
 
-    /// The pre-hooks and post-hooks of the agent made with this state, which takes them out of it.
+    /// The hooks of the agent made with this state, which takes them out of it.
     pub(crate) tool_pre_hooks: Vec<Arc<dyn ToolPreHook>>,
 
     pub(crate) tool_post_hooks: Vec<Arc<dyn ToolPostHook>>,
+
+    pub(crate) turn_hooks: Vec<Arc<dyn TurnHook>>,
 }
 
 impl AgentState {
@@ -60,6 +63,14 @@ impl AgentState {
     /// it does a [pre-hook](Self::with_tool_pre_hook).
     pub fn with_tool_post_hook(mut self, hook: Arc<dyn ToolPostHook>) -> Self {
         self.tool_post_hooks.push(hook);
+        self
+    }
+
+    /// Ask `hook` whether the turn goes on each time every call of the model's reply has its result,
+    /// after the hooks already added. The agent keeps it as it does a
+    /// [pre-hook](Self::with_tool_pre_hook).
+    pub fn with_turn_hook(mut self, hook: Arc<dyn TurnHook>) -> Self {
+        self.turn_hooks.push(hook);
         self
     }
 
