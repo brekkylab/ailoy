@@ -592,9 +592,21 @@ test("a model of the program's own that fails ends the turn with its error", asy
     const agent = await new AgentBuilder('broken/x').build()
     assert.equal(await rejection(drain(agent[start]('hi'))), error)
   }
-  setLangModelProvider('broken', () => ({ infer: () => ({ message: 1 }) }))
-  const agent = await new AgentBuilder('broken/x').build()
-  assert.equal((await rejection(drain(agent.run('hi')))).code, 'AILOY_ERROR')
+})
+
+test("a model of the program's own that gives no output ends the turn with ours", async (t) => {
+  t.after(() => removeLangModelProvider('broken'))
+  const infer = () => {}
+  const wrong = [
+    ['run', { infer: () => ({ message: 1 }) }],
+    ['run', { infer: async () => ({ message: 1 }) }],
+    ['runStream', { infer, inferStream: async function* () { yield { delta: 1 } } }], // prettier-ignore
+  ]
+  for (const [start, model] of wrong) {
+    setLangModelProvider('broken', () => model)
+    const agent = await new AgentBuilder('broken/x').build()
+    assert.equal((await rejection(drain(agent[start]('hi')))).code, 'AILOY_ERROR')
+  }
 })
 
 // ---- the caller's sandbox, against the server virtx starts by default ---------------------
@@ -859,7 +871,10 @@ test('a turn hook that throws no Error, or returns no verdict, ends the turn wit
   const fails = [
     [() => { throw 'no budget' }, /a turn hook failed: .*no budget/],
     [async () => { throw 'no budget' }, /a turn hook failed: .*no budget/],
-    ...[true, 'end', ToolVerdict.allow(), { ends: true }, Object.create(TurnVerdict.prototype)].map((v) => [() => v, /not a TurnVerdict/]),
+    ...[true, 'end', ToolVerdict.allow(), { ends: true }, Object.create(TurnVerdict.prototype)].flatMap((v) => [
+      [() => v, /a turn hook failed: not a TurnVerdict/],
+      [async () => v, /a turn hook failed: not a TurnVerdict/],
+    ]),
   ]
   for (const [hook, message] of fails) {
     const { error, history } = await underTurnHook(t, hook)
