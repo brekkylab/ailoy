@@ -5,7 +5,7 @@ description: "Read a turn's messages, stream the reply, stop a turn, continue a 
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
 
-A turn starts with your query and ends when the model answers without asking for a tool. In between, the model can call tools any number of times. [How an agent works](/docs/concepts/#what-happens-in-a-turn) explains each step.
+A turn starts with your query and ends when the model answers without asking for a tool, or when a [turn hook](/docs/guides/tools/#end-the-turn) of yours ends it. In between, the model can call tools any number of times. [How an agent works](/docs/concepts/#what-happens-in-a-turn) explains each step.
 
 There are two ways to run a turn:
 
@@ -80,6 +80,7 @@ Nothing runs until you iterate the turn. Each step of your loop moves the turn f
 
 - To stop a turn, break out of the loop. In Python, if you keep the run in a variable, also call `aclose()` on it: until then the turn isn't over, and the agent's next turn waits for it. In Rust, drop the stream.
 - To stop it from elsewhere, such as a Stop button, while the loop waits for the next output, call `aclose()` (Python) or `return()` (Node.js) on the run. The loop then ends as it does at the end of a turn. In Python, cancelling the task while it waits for the next output stops the turn too. If the task can be cancelled inside the loop's body, call `aclose()` in a `finally`.
+- To end it by what the agent has done, such as handing over the answer or making too many calls, add a [turn hook](/docs/guides/tools/#end-the-turn). It ends the turn once the calls under way have their results.
 - When the next turn starts, any tool call left without a result gets a result saying it was interrupted. This keeps the conversation in a form the model's API accepts.
 
 Stopping a turn also stops what it was waiting for:
@@ -139,6 +140,7 @@ A turn ends with an error, instead of a message, in these cases. The agent stays
 | The model fails before its first message, for example because its API is down or a key is wrong | Removes your query from the history, so you can run the same query again. |
 | The model hits its output limit | Returns the cut-off reply and keeps it in the history, then raises an error. Your next query can ask for the rest. |
 | The model's API rejects an image in a tool result | Replaces the image with a note and sends the request again, once per batch of tool results. A second rejection ends the turn. |
+| A [turn hook](/docs/guides/tools/#end-the-turn) of yours fails | Keeps the tool results in the history. Your next query continues from them. |
 
 A failing tool doesn't end the turn. An unknown tool, a missing sandbox, an exception in your function or a failed command becomes that call's result, and the model can try something else.
 

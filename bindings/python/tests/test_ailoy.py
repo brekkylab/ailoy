@@ -10,7 +10,7 @@ import pytest
 from virtx import Client
 
 import ailoy
-from ailoy import AgentBuilder, AiloyError, LangModel, ToolVerdict
+from ailoy import AgentBuilder, AiloyError, LangModel, ToolVerdict, TurnVerdict
 
 
 def content_text(content):
@@ -762,9 +762,84 @@ async def test_a_context_the_model_is_asked_for_stays_the_models():
 
 
 def test_a_hook_has_to_be_callable():
-    for add in [AgentBuilder(MODEL).tool_pre_hook, AgentBuilder(MODEL).tool_post_hook]:
+    for hook in ["tool_pre_hook", "tool_post_hook", "turn_hook"]:
         with pytest.raises(ValueError, match="a hook has to be callable"):
-            add(42)
+            getattr(AgentBuilder(MODEL), hook)(42)
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("later", [False, True])
+async def test_a_turn_hook_ends_the_turn_once_the_answer_is_handed_over(streamed, later):
+    def submit(city, context):
+        context["answer"] = city
+
+    asked = []
+
+    def answered(messages, context):
+        asked.append(messages)
+        return TurnVerdict.end() if "answer" in context else TurnVerdict.proceed()
+
+    async def answered_later(messages, context):
+        await asyncio.sleep(0)
+        return answered(messages, context)
+
+    hook = answered_later if later else answered
+    agent = await AgentBuilder(MODEL).tool(tool("submit", submit)).turn_hook(hook).build()
+    context = {}
+    start = agent.run_stream if streamed else agent.run
+    async for _ in start('submit {"city": "Paris"}', context=context):
+        pass
+    assert context == {"answer": "Paris"}
+    assert [m["role"] for m in agent.history] == ["user", "assistant", "tool"]
+    assert asked == [agent.history]
+
+
+def test_verdicts_compare_by_what_they_say():
+    says = [
+        ToolVerdict.allow,
+        lambda: ToolVerdict.deny("no"),
+        lambda: ToolVerdict.deny("never"),
+        TurnVerdict.proceed,
+        TurnVerdict.end,
+    ]
+    for i, a in enumerate(says):
+        assert [a() == b() for b in says] == [i == j for j in range(len(says))]
+    assert len({say() for say in says * 2}) == len(says)
+    assert [say().reason for say in says[:3]] == [None, "no", "never"]
+    assert [say().ends for say in says[3:]] == [False, True]
+
+
+@pytest.mark.parametrize("verdict", [None, TurnVerdict.proceed()])
+async def test_a_turn_goes_on_unless_its_hook_ends_it(verdict):
+    contexts = []
+
+    def hook(messages, context):
+        contexts.append(context)
+        return verdict
+
+    agent = await AgentBuilder(MODEL).tool(tool("weather", lambda city: "sunny")).turn_hook(hook).build()
+    assert "tool said sunny" in texts(await run(agent, 'weather {"city": "Paris"}'))
+    # Not asked again of the answer, which calls no tool.
+    assert contexts == [None]
+
+
+async def test_a_turn_hook_that_fails_ends_the_turn_with_its_error():
+    def raises(messages, context):
+        raise RuntimeError("no budget")
+
+    async def raises_later(messages, context):
+        raise RuntimeError("no budget")
+
+    for hook, error in [
+        (raises, "a turn hook failed: RuntimeError: no budget"),
+        (raises_later, "a turn hook failed: RuntimeError: no budget"),
+        (lambda messages, context: True, "a turn hook returns"),
+        (lambda messages, context: ToolVerdict.allow(), "a turn hook returns"),
+    ]:
+        agent = await AgentBuilder(MODEL).tool(tool("weather", lambda city: "sunny")).turn_hook(hook).build()
+        with pytest.raises(AiloyError, match=error):
+            await run(agent, 'weather {"city": "Paris"}')
+        assert agent.history[-1]["role"] == "tool"
 
 
 # ---- stopping a turn ---------------------------------------------------------------------
@@ -823,7 +898,7 @@ async def test_cancelling_the_task_that_iterates_a_turn_ends_the_turn():
     assert "interrupted before it returned" in result["contents"][0]["text"]
 
 
-@pytest.mark.parametrize("hook", ["tool_pre_hook", "tool_post_hook"])
+@pytest.mark.parametrize("hook", ["tool_pre_hook", "tool_post_hook", "turn_hook"])
 async def test_stopping_a_turn_cancels_its_hook(hook):
     waits = Waits()
     builder = AgentBuilder(MODEL).tool(tool("quick", lambda city: city))
