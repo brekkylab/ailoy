@@ -21,7 +21,7 @@ use crate::{
     abort::{CallOptions, call_options},
     convert::Json,
     error,
-    tool::{Context, Returned, Said, Verdict, callback, reason},
+    tool::{Context, Returned, Said, Verdict, callback},
 };
 
 /// A turn hook's say over whether the turn goes on. A turn hook returns one, or nothing to proceed.
@@ -92,7 +92,7 @@ impl TurnHook for JsTurnHook {
             match call_turn(&cb, messages, context).await {
                 Ok(Some(said)) => Ok(said.verdict),
                 Ok(None) => Ok(TurnVerdict::Proceed),
-                Err(error) => Err(anyhow::anyhow!(error)),
+                Err(error) => Err(error::called(error)),
             }
         }
         .boxed()
@@ -103,10 +103,10 @@ async fn call_turn(
     cb: &TurnCallback,
     messages: Vec<Message>,
     context: Context,
-) -> Result<Option<JsTurnVerdict>, String> {
+) -> napi::Result<Option<JsTurnVerdict>> {
     let (options, abort) = call_options();
     let called = cb.call_async_catch((Json(messages), context, options).into());
-    let verdict = async { called.await.map_err(reason)?.settle().await }.await;
+    let verdict = async { called.await?.settle().await }.await;
     abort.done();
     verdict.map(|verdict| verdict.0)
 }

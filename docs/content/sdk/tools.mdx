@@ -212,6 +212,7 @@ For cases the macro doesn't cover, `ToolFunc::new` builds one from a closure tha
 
 - `env.sandbox()` is the agent's sandbox, or `None` when it has none.
 - `env.context::<T>()` is the context the turn was given with `run_with_ctx` or `run_stream_with_ctx`, or `None` when it was given none or one of another type.
+- `env.calls()` is every call of the reply that made this one, in the model's order, or empty outside an agent's run.
 - `env.cancellation()` is a `CancellationToken`, cancelled when the [turn is stopped](/docs/guides/tools/#stop-your-function-with-the-turn) before the call is over.
 
 ```rust

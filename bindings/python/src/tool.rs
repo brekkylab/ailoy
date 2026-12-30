@@ -338,21 +338,30 @@ const FAILED: &str = "a hook failed";
 
 /// A Python callable asked before each tool call runs. One that raises, or returns something that
 /// is not a verdict, refuses the call with [`FAILED`], since the error may hold a secret.
-pub struct PyPreHook(Arc<Py<PyAny>>);
+pub struct PyPreHook {
+    cb: Arc<Py<PyAny>>,
+    /// Whether it has a parameter `calls`, which gets every call of the reply.
+    calls: bool,
+}
 
 impl PyPreHook {
     pub fn new(cb: Py<PyAny>) -> Self {
-        PyPreHook(Arc::new(cb))
+        let calls = Python::attach(|py| param(cb.bind(py), "calls").is_some());
+        PyPreHook {
+            cb: Arc::new(cb),
+            calls,
+        }
     }
 }
 
 impl ToolPreHook for PyPreHook {
     fn before(&self, call: &ToolCall, env: ToolEnv<'_>) -> BoxFuture<'static, ToolVerdict> {
-        let cb = self.0.clone();
+        let cb = self.cb.clone();
         let call = call.clone();
+        let calls = self.calls.then(|| env.calls().to_vec());
         let context = context_of(env);
         async move {
-            match call_pre(cb, call, context).await {
+            match call_pre(cb, call, calls, context).await {
                 Ok(Some(reason)) => ToolVerdict::Deny(reason),
                 Ok(None) => ToolVerdict::Allow,
                 Err(_) => ToolVerdict::Deny(FAILED.to_owned()),
@@ -397,6 +406,7 @@ impl ToolPostHook for PyPostHook {
 async fn call_pre(
     cb: Arc<Py<PyAny>>,
     call: ToolCall,
+    calls: Option<Vec<ToolCall>>,
     context: Option<Py<PyAny>>,
 ) -> Result<Option<String>, String> {
     let returned = call_py(move |py| {
@@ -404,7 +414,11 @@ async fn call_pre(
         let context = context
             .map(|c| c.into_bound(py))
             .unwrap_or_else(|| py.None().into_bound(py));
-        cb.call1(py, (call, context))
+        let kwargs = PyDict::new(py);
+        if let Some(calls) = calls {
+            kwargs.set_item("calls", to_py(py, &calls)?)?;
+        }
+        cb.call(py, (call, context), Some(&kwargs))
     })
     .await
     .map_err(|e| e.to_string())?;

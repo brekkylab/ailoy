@@ -90,7 +90,7 @@ Stopping a turn also stops what it was waiting for:
 | The model | The request is dropped. |
 | A command in the sandbox | The command is killed. Other jobs in the sandbox keep running. |
 | An MCP tool | The server is told the call is cancelled. |
-| A Python `async` function | It gets `asyncio.CancelledError` where it awaits. |
+| A Python `async` function | It gets `asyncio.CancelledError` where it awaits. `aclose()` returns once it has cleaned up. |
 | A Python function that isn't `async`, or a Node.js function | It runs until it returns, unless it checks the signal it is given. See [Stop your function with the turn](/docs/guides/tools/#stop-your-function-with-the-turn). |
 
 What a tool had already done, such as a file it wrote or a message it sent, stays done.
@@ -145,6 +145,7 @@ A failing tool doesn't end the turn. An unknown tool, a missing sandbox, an exce
 
 The error types:
 
+- **Your own:** an error that a turn hook or a custom model of yours raises reaches your loop as it was raised, in Python and Node.js.
 - **Python:** Ailoy's own errors are `AiloyError`. Sandbox failures are virtx's `VirtxError`, with the server's `status`.
 - **Node.js:** errors from the agent have `code` set to `AILOY_ERROR`, or `VIRTX_ERROR` for a sandbox failure. Calls on the virtx package itself, such as `createSandbox`, throw virtx's `VirtxError`, with `source` and `status`.
 

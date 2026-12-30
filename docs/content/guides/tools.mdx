@@ -282,7 +282,7 @@ const orderStatus = async ({ order_id }, context, { signal }) => {
 }
 ```
 
-Hooks and the methods of a [custom model](/docs/sdk/models/#custom-model) get the same object as their last argument.
+Hooks and the methods of a [custom model](/docs/sdk/models/#custom-model) get such an object as their last argument.
 
 </TabItem>
 <TabItem label="Rust" icon="seti:rust">
@@ -357,7 +357,7 @@ Tools are registered by name for the whole process, including the built-in ones.
 
 A hook lets your program watch each tool call the agent makes, refuse it, rewrite its result, or end the turn after it, without changing the tool. You add hooks on the `AgentBuilder`, and they run for every tool, the built-in ones included.
 
-- A **pre-hook** is asked before a call runs, with the call (`id`, `name`, `args`) and the run's [context](#the-run-context). Return `ToolVerdict.deny(reason)` to refuse the call: the model gets the reason as the result and can try something else. Return `ToolVerdict.allow()`, or nothing, to let it run. Pre-hooks run in the order you add them, and the first to refuse stops the call.
+- A **pre-hook** is asked before a call runs, with the call (`id`, `name`, `args`) and the run's [context](#the-run-context). Return `ToolVerdict.deny(reason)` to refuse the call: the model gets the reason as the result and can try something else. Return `ToolVerdict.allow()`, or nothing, to let it run. Pre-hooks run in the order you add them, and the first to refuse stops the call. A pre-hook can also see [every call of the same reply](#compare-the-calls-of-a-reply).
 - A **post-hook** is asked after a call, one that failed included, with the call, its result, and the context. Return a message to put in the result's place, or nothing to keep it. Post-hooks run in order, each one rewriting what the last returned, and the [size limit](#how-long-tool-results-are-handled) applies after the last, so the first one reads the tool's result whole. A call a pre-hook refused is not passed to them.
 - A **turn hook** is asked whether the turn goes on, each time every call the model made in one step has its result. It can be asked many times in a turn, and isn't asked when the model answers without calling a tool. It gets the messages of the turn so far, from your query to those results, and the context. Return `TurnVerdict.end()` to [end the turn](#end-the-turn), or `TurnVerdict.proceed()`, or nothing, to ask the model again. Turn hooks run in the order you add them, and the first to end the turn is the last asked.
 
@@ -365,7 +365,7 @@ A hook may be async (Python), return a promise (Node.js), or return a `BoxFuture
 
 A pre-hook that throws, or returns something that is not a verdict, refuses the call. A post-hook that throws, or returns something that is not a message, withholds the result. Either way the model is told only that a hook failed, not why, since the error may hold something it should not see.
 
-A turn hook that throws, or returns something that is not a verdict, ends the turn with an error that your loop gets. The results stay in the history.
+A turn hook that throws ends the turn, and your loop gets the [error it threw](/docs/sdk/errors/#errors-your-functions-raise). One that returns something that is not a verdict ends it with an error of Ailoy's. The results stay in the history.
 
 In Python and Node.js, a hook gets copies of the call, the result and the messages. Changing one in place has no effect, so return the new message instead. In Node.js, an integer past 4,294,967,295 in any of them is a `BigInt`: compare it with `1767000000000n`, and give `JSON.stringify` a function that turns it into text.
 
@@ -449,6 +449,56 @@ let mut agent = AgentBuilder::new("anthropic/claude-haiku-5-5")
 
 let allow: Arc<dyn std::any::Any + Send + Sync> = Arc::new(vec!["order_status".to_string()]);
 let mut stream = agent.run_with_ctx("When does order A-1001 arrive?", allow);
+```
+
+</TabItem>
+</Tabs>
+
+### Compare the calls of a reply
+
+A model can ask for several calls in one reply. They run at the same time, and a pre-hook is asked of each on its own. To decide on one by what came with it, read the reply's calls, in the order the model made them. This hook runs only the first call of each reply, so nothing is done while, say, a call that asks the user to confirm is still waiting:
+
+<Tabs syncKey="lang">
+<TabItem label="Python" icon="seti:python">
+
+Give the hook a parameter named `calls`. A hook without one is called with the call and the context alone.
+
+```python
+def one_at_a_time(call, context, calls):
+    if call["id"] != calls[0]["id"]:
+        return ToolVerdict.deny("only the first call of a reply runs; make this one again if it is still needed")
+```
+
+</TabItem>
+<TabItem label="Node.js" icon="seti:javascript">
+
+The hook's third argument holds them as `calls`, beside the [`signal`](#stop-your-function-with-the-turn).
+
+```js
+const oneAtATime = (call, context, { calls }) => {
+  if (call.id !== calls[0].id) {
+    return ToolVerdict.deny('only the first call of a reply runs; make this one again if it is still needed')
+  }
+}
+```
+
+</TabItem>
+<TabItem label="Rust" icon="seti:rust">
+
+```rust
+struct OneAtATime;
+
+impl ToolPreHook for OneAtATime {
+    fn before(&self, call: &ToolCall, env: ToolEnv<'_>) -> BoxFuture<'static, ToolVerdict> {
+        let verdict = match env.calls().first() {
+            Some(first) if first.id != call.id => ToolVerdict::Deny(
+                "only the first call of a reply runs; make this one again if it is still needed".into(),
+            ),
+            _ => ToolVerdict::Allow,
+        };
+        async move { verdict }.boxed()
+    }
+}
 ```
 
 </TabItem>

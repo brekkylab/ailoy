@@ -67,6 +67,71 @@ while let Some(output) = stream.next().await {
 </TabItem>
 </Tabs>
 
+## Errors your functions raise
+
+Some functions of yours run inside `build()` or a turn. When one fails in a way that ends the build or the turn, the call that was running it raises the very error your function raised, so you can catch it by its own type:
+
+| Your function | Raised from |
+| --- | --- |
+| A [model provider's factory](/docs/sdk/models/#custom-model) | `build()` |
+| A custom model's `infer` or `infer_stream` | The turn |
+| A [turn hook](/docs/guides/tools/#end-the-turn) | The turn |
+
+<Tabs syncKey="lang">
+<TabItem label="Python" icon="seti:python">
+
+```python
+class OverBudget(Exception): ...
+
+
+def budget(messages, context):
+    if context["spent"] > context["limit"]:
+        raise OverBudget(context["spent"])
+
+
+agent = await AgentBuilder(model).tool(desc).turn_hook(budget).build()
+try:
+    async for output in agent.run(query, context=context):
+        ...
+except OverBudget as e:
+    print("stopped after spending", e)
+```
+
+`StopIteration`, `StopAsyncIteration` and `asyncio.CancelledError` are the exceptions: your loop would take them for the end of the turn or for its own task being cancelled, so they come as an `AiloyError` with their text.
+
+</TabItem>
+<TabItem label="Node.js" icon="seti:javascript">
+
+```js
+class OverBudget extends Error {}
+
+const budget = () => {
+  if (spent > limit) throw new OverBudget(`spent ${spent}`)
+}
+
+const agent = await new AgentBuilder(model).tool(desc).turnHook(budget).build()
+try {
+  for await (const output of agent.run(query)) {
+    // ...
+  }
+} catch (e) {
+  if (!(e instanceof OverBudget)) throw e
+  console.error('stopped:', e.message)
+}
+```
+
+A thrown value that is not an `Error`, such as a string, comes as an `Error` with `code` set to `"AILOY_ERROR"` and the value in its message where it is a string.
+
+</TabItem>
+<TabItem label="Rust" icon="seti:rust">
+
+A turn hook and a custom model return an `anyhow::Error`, and the stream yields it. Get your own type back with `downcast_ref`.
+
+</TabItem>
+</Tabs>
+
+An error in a tool function, a pre-hook or a post-hook doesn't end the turn: the model is told instead. See [Tools](/docs/guides/tools/#hooks).
+
 ## Automatic retries
 
 Backends that call an HTTP API (`api`, `bedrock`, `openrouter` and `self-hosted`) retry a request up to 3 times when the server answers with status 429, 500, 502, 503, 504 or 529. Gemini's API (`google` on `api`) retries the same statuses except 429. Between attempts they wait for the time in the server's `Retry-After` header, or 1, 2 and then 4 seconds, at most 10 seconds. Each retry is logged as a warning (see [Logging](#logging)). If the last attempt fails, the error is raised. Retries can't be configured.

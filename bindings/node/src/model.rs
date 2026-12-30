@@ -50,7 +50,7 @@ use crate::{
     agent::{Item, JsAgentRun, OnRuntime},
     convert::{Json, from_js, string},
     error::{self, Result, invalid, promise, thrown},
-    tool::{Returned, reason},
+    tool::Returned,
 };
 
 /// A model built from its desc, as an `Agent` builds one, run on a conversation directly.
@@ -209,9 +209,9 @@ impl InferLangModel for JsModel {
         let args = infer_args_of(messages, tools, options, call);
         Box::pin(async move {
             let called = infer.call_async_catch(args);
-            let output = async { called.await.map_err(reason)?.settle().await }.await;
+            let output = async { called.await?.settle().await }.await;
             abort.done();
-            output.map(|output| output.0).map_err(anyhow::Error::msg)
+            output.map(|output| output.0).map_err(error::called)
         })
     }
 
@@ -228,19 +228,19 @@ impl InferLangModel for JsModel {
         let args = infer_args_of(messages, tools, options, call);
         async_stream::try_stream! {
             // A model that failed is done.
-            let failed = |reason: String| {
+            let failed = |e| {
                 abort.done();
-                anyhow::Error::msg(reason)
+                error::called(e)
             };
             let Iterator { next, open } = infer_stream
                 .call_async_catch(args)
                 .await
-                .map_err(|e| failed(reason(e)))?;
+                .map_err(failed)?;
             loop {
                 let Json(step) = next
                     .call_async_catch(())
                     .await
-                    .map_err(|e| failed(reason(e)))?
+                    .map_err(failed)?
                     .settle()
                     .await
                     .map_err(failed)?;
@@ -370,7 +370,7 @@ fn custom(factory: Factory) -> LangModelProvider {
         // Called on the runtime's thread, never the JavaScript one, which is free to run it.
         futures::executor::block_on(factory.call_async_catch(args))
             .map(|made| made.0)
-            .map_err(|e| anyhow::anyhow!(reason(e)))
+            .map_err(error::called)
     })
 }
 
