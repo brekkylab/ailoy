@@ -1153,6 +1153,29 @@ test('a pre-hook is given every call of the reply', async (t) => {
   assert.deepEqual(seen, [[first, second], [first, second], [{ ...second, id: 'c0', args: { i: 0 } }]])
 })
 
+test('the model is told the message of whatever a tool throws', async (t) => {
+  setLangModelProvider('throwing', () => callsOnce('throws'))
+  t.after(() => removeLangModelProvider('throwing'))
+  const nameless = Object.create(null)
+  const throws = [
+    [new TypeError('no such city'), 'no such city'],
+    // Its message is a getter, as is that of what a `fetch` that timed out throws.
+    [new DOMException('took too long', 'TimeoutError'), 'took too long'],
+    ['no such city', 'no such city'],
+    [404, '404'],
+    [undefined, 'undefined'],
+    [nameless, ''],
+  ]
+  for (const [thrown, message] of throws) {
+    for (const func of [() => { throw thrown }, async () => { throw thrown }]) { // prettier-ignore
+      const desc = registerTool({ name: 'throws', parameters: { type: 'object' } }, func)
+      const outputs = await drain((await new AgentBuilder('throwing/m').tool(desc).build()).run('go'))
+      assert.deepEqual(outputs[1].message.contents, [{ type: 'text', text: `error: ${message}` }])
+      assert.equal(outputs.length, 3)
+    }
+  }
+})
+
 test('return() ends a step under way and aborts what it waits on', { timeout: 20000 }, async (t) => {
   setLangModelProvider('stopping', () => callsOnce('slow'))
   t.after(() => removeLangModelProvider('stopping'))

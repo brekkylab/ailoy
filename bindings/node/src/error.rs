@@ -11,6 +11,7 @@ use napi::{
     bindgen_prelude::{
         FromNapiValue, Function, JsObjectValue, Object, PromiseRaw, ToNapiValue, Unknown,
     },
+    threadsafe_function::ThreadsafeFunction,
 };
 
 pub type Result<T> = napi::Result<T, String>;
@@ -59,11 +60,51 @@ impl std::error::Error for Thrown {}
 
 /// `error`, of a call into JavaScript, as ailoy carries it.
 pub fn called(error: napi::Error) -> anyhow::Error {
-    match error.status {
-        Status::PendingException | Status::GenericFailure => Thrown(error).into(),
-        // napi's own, such as of a result that has the wrong type.
-        _ => anyhow::Error::msg(reason(&error).to_owned()),
+    match is_thrown(&error) {
+        true => Thrown(error).into(),
+        false => anyhow::Error::msg(reason(&error).to_owned()),
     }
+}
+
+/// Whether `error`, of a call into JavaScript, is what the function threw, and not napi's own, such
+/// as of a result that has the wrong type.
+fn is_thrown(error: &napi::Error) -> bool {
+    matches!(
+        error.status,
+        Status::PendingException | Status::GenericFailure
+    )
+}
+
+/// Reads the message of what a function threw. napi leaves out one that takes running JavaScript to
+/// read, such as the getter a `DOMException` has, so this goes back to the JavaScript thread for it.
+pub struct MessageOf(ThreadsafeFunction<napi::Error, String, napi::Error, Status, false, true>);
+
+impl MessageOf {
+    pub fn new(env: &Env) -> napi::Result<Self> {
+        let read = env.create_function_from_closure("messageOf", |ctx| {
+            let thrown: Unknown = ctx.get(0)?;
+            if !is_error(ctx.env, &thrown)? {
+                return text(thrown);
+            }
+            text(unsafe { thrown.cast::<Object>() }?.get_named_property("message")?)
+        })?;
+        let read = read.build_threadsafe_function().weak::<true>().build()?;
+        Ok(Self(read))
+    }
+
+    /// The message of `error`, of a call into JavaScript.
+    pub async fn read(&self, error: napi::Error) -> String {
+        let known = reason(&error).to_owned();
+        if !is_thrown(&error) {
+            return known;
+        }
+        self.0.call_async_catch(error).await.unwrap_or(known)
+    }
+}
+
+/// `String(value)`.
+fn text(value: Unknown<'_>) -> napi::Result<String> {
+    value.coerce_to_string()?.into_utf8()?.into_owned()
 }
 
 /// The error's own message. A rejection comes back wrapped once more, as

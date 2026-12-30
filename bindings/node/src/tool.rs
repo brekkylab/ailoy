@@ -34,7 +34,7 @@ use napi_derive::napi;
 use crate::{
     abort::{CallOptions, call_options},
     convert::Json,
-    error,
+    error::{self, MessageOf},
 };
 
 /// Called with [`ToolArgs`] (not error-first). Threadsafe because a JavaScript function runs
@@ -129,18 +129,23 @@ impl<T: FromNapiValue + Send + 'static> FromNapiValue for Returned<T> {
     }
 }
 
-pub fn tool_func(func: Callback) -> ToolFunc {
-    let func = Arc::new(func);
+pub fn tool_func(func: Callback, message_of: MessageOf) -> ToolFunc {
+    let func = Arc::new((func, message_of));
     ToolFunc::new(move |args, id, env| {
         let func = func.clone();
         let context = env.context::<Context>().cloned();
         stream::once(async move {
+            let (func, message_of) = &*func;
             let (options, abort) = call_options();
-            let result = call(&func, ToolArgs(args, context, options)).await;
+            let result = call(func, ToolArgs(args, context, options)).await;
             abort.done();
-            let contents = result.unwrap_or_else(|error| {
-                vec![Part::text(format!("error: {}", error::reason(&error)))]
-            });
+            let contents = match result {
+                Ok(contents) => contents,
+                Err(error) => {
+                    let message = message_of.read(error).await;
+                    vec![Part::text(format!("error: {message}"))]
+                }
+            };
             MessageOutput {
                 message: Message::new(Role::Tool).with_contents(contents).with_id(id),
                 finish_reason: FinishReason::Stop {},
