@@ -156,9 +156,17 @@ export type TurnHook = (
 
 export type ThinkingEffort = 'low' | 'medium' | 'high'
 
+export type ServiceTier = 'default' | 'fast'
+
+/** Settings only OpenAI's API takes. */
+export interface OpenAiOptions {
+  service_tier?: ServiceTier
+}
+
 export interface LangModelOptions {
   thinking_effort?: ThinkingEffort
   output_schema?: Value
+  openai?: OpenAiOptions
 }
 
 /**

@@ -5,7 +5,7 @@ use crate::{
     browser::{Browser, BrowserSession},
     datatype::Value,
     message::Message,
-    model::ThinkingEffort,
+    model::{OpenAiOptions, ThinkingEffort},
     tool::{ToolDesc, ToolPostHook, ToolPreHook, WebSearchEngineKind},
 };
 
@@ -169,6 +169,12 @@ impl AgentBuilder {
     /// JSON schema the model's answers must match. See [`AgentSpec::output_schema`].
     pub fn output_schema(mut self, schema: Value) -> Self {
         self.spec = self.spec.output_schema(schema);
+        self
+    }
+
+    /// Settings only OpenAI's API takes. See [`AgentSpec::openai_options`].
+    pub fn openai_options(mut self, options: OpenAiOptions) -> Self {
+        self.spec = self.spec.openai_options(options);
         self
     }
 

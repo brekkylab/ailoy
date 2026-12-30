@@ -86,7 +86,8 @@ use anyhow::{Context as _, bail};
 use super::{
     BedrockApiModel, ClaudeApiModel, ClaudeCliModel, CodexCliModel, DeepSeekApiModel,
     GeminiApiModel, GeminiCliModel, GlmApiModel, GptApiModel, InferLangModel, KimiApiModel,
-    OpenAiCompatibleModel, OpenRouterApiModel, QwenApiModel, r#impl::env_key_and_region,
+    LangModelOptions, OpenAiCompatibleModel, OpenRouterApiModel, QwenApiModel,
+    r#impl::env_key_and_region,
 };
 
 /// How a model is run, spelled `"cli"`, `"api"`, `"bedrock"`, `"openrouter"` or
@@ -526,9 +527,30 @@ pub async fn create_lang_model(desc: &str) -> anyhow::Result<Arc<dyn InferLangMo
     }
 }
 
+/// Errors if `options` has settings for a vendor's API that the model `desc` names does not
+/// run on. A model of your own is given them as they are.
+pub(crate) fn check_vendor_options(desc: &str, options: &LangModelOptions) -> anyhow::Result<()> {
+    if options.openai.is_none() {
+        return Ok(());
+    }
+    let backend = match get_lang_model_provider(desc) {
+        Some(LangModelProvider::Backend(backend)) => backend,
+        Some(LangModelProvider::Server(_)) => Backend::SelfHosted,
+        Some(LangModelProvider::Custom(_)) | None => return Ok(()),
+    };
+    let org = desc.split_once('/').map_or(desc, |(org, _)| org);
+    if (org, backend) != ("openai", Backend::Api) {
+        bail!(
+            "openai options are for the 'openai' org on the 'api' backend, but '{desc}' runs on '{backend}'"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{OpenAiOptions, ServiceTier};
 
     #[test]
     fn test_rules_without_a_catalog() {
@@ -595,6 +617,43 @@ mod tests {
         assert_eq!(is("provider-read-back/some-model"), Some(Backend::Bedrock));
         remove_lang_model_provider("provider-read-back");
         assert!(get_lang_model_provider("provider-read-back").is_none());
+    }
+
+    #[test]
+    fn test_openai_options_are_only_for_openai_s_api() {
+        let options = LangModelOptions {
+            openai: Some(OpenAiOptions {
+                service_tier: Some(ServiceTier::Fast),
+            }),
+            ..Default::default()
+        };
+        let check = |desc| check_vendor_options(desc, &options).map_err(|e| e.to_string());
+
+        set_lang_model_provider("openai", Backend::Api);
+        assert_eq!(check("openai/gpt-6.1-sol"), Ok(()));
+        for backend in [Backend::Cli, Backend::Bedrock, Backend::OpenRouter] {
+            set_lang_model_provider("openai", backend);
+            let err = check("openai/gpt-6.1-sol").unwrap_err();
+            assert!(err.contains(&format!("runs on '{backend}'")), "{err}");
+            assert!(
+                check_vendor_options("openai/gpt-6.1-sol", &LangModelOptions::default()).is_ok()
+            );
+        }
+        remove_lang_model_provider("openai");
+
+        // Another org's own API.
+        assert!(check("LGAI-EXAONE/k-exaone_v2.5").is_err());
+        set_lang_model_provider(
+            "openai-options-server",
+            LangModelServer::new("http://localhost:1/v1").unwrap(),
+        );
+        assert!(check("openai-options-server/x").is_err());
+        set_lang_model_provider(
+            "openai-options-server",
+            LangModelProvider::custom(|_, _| bail!("never built")),
+        );
+        assert_eq!(check("openai-options-server/x"), Ok(()));
+        remove_lang_model_provider("openai-options-server");
     }
 
     #[test]
