@@ -5,7 +5,7 @@ description: "Read a turn's messages, stream the reply, stop a turn, continue a 
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
 
-A turn starts with your query and ends when the model answers without asking for a tool. In between, the model can call tools any number of times. [How an agent works](/docs/concepts/#what-happens-in-a-turn) explains each step.
+A turn starts with your query and ends when the model answers without asking for a tool, or when a [turn hook](/docs/guides/tools/#end-the-turn) of yours ends it. In between, the model can call tools any number of times. [How an agent works](/docs/concepts/#what-happens-in-a-turn) explains each step.
 
 There are two ways to run a turn:
 
@@ -140,6 +140,7 @@ A turn ends with an error, instead of a message, in these cases. The agent stays
 | The model fails before its first message, for example because its API is down or a key is wrong | Removes your query from the history, so you can run the same query again. |
 | The model hits its output limit | Returns the cut-off reply and keeps it in the history, then raises an error. Your next query can ask for the rest. |
 | The model's API rejects an image in a tool result | Replaces the image with a note and sends the request again, once per batch of tool results. A second rejection ends the turn. |
+| A [turn hook](/docs/guides/tools/#end-the-turn) of yours fails | Keeps the tool results in the history. Your next query continues from them. |
 
 A failing tool doesn't end the turn. An unknown tool, a missing sandbox, an exception in your function or a failed command becomes that call's result, and the model can try something else.
 

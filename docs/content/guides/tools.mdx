@@ -510,7 +510,7 @@ A context is a value you pass with one turn, for its hooks and tool functions to
 
 - **Python**: `run(query, context=...)`. Hooks and tools get the same object.
 - **Node.js**: `run(query, { context })`. Each hook and tool gets a copy, as `JSON.parse(JSON.stringify(context))` makes it, and `run` throws when JSON cannot hold the context. One that needs a live object, such as a connection, closes over it instead.
-- **Rust**: `run_with_ctx(query, context)`, with the context in an `Arc`. The hook reads it with `env.context::<T>()`, and so does a tool built with [`ToolFunc::new`](/docs/sdk/tools/#write-the-function).
+- **Rust**: `run_with_ctx(query, context)`, with the context in an `Arc`. A tool hook reads it with `env.context::<T>()`, and so does a tool built with [`ToolFunc::new`](/docs/sdk/tools/#write-the-function). A turn hook gets it as its `context` argument, to read with `downcast_ref::<T>()`.
 
 A tool function gets the context as follows. This `my_orders` tool looks up the orders of whoever the turn is for, so the model cannot ask for another customer's:
 

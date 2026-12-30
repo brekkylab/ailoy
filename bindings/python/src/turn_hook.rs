@@ -20,8 +20,15 @@ use crate::{
 
 /// A turn hook's say over whether the turn goes on: [`proceed`](Self::proceed) asks the model again,
 /// and [`end`](Self::end) does not. A turn hook returns one, or `None` to proceed.
-#[pyclass(name = "TurnVerdict", module = "ailoy", frozen, from_py_object)]
-#[derive(Clone)]
+#[pyclass(
+    name = "TurnVerdict",
+    module = "ailoy",
+    frozen,
+    eq,
+    hash,
+    from_py_object
+)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct PyTurnVerdict(TurnVerdict);
 
 #[pymethods]
@@ -36,6 +43,12 @@ impl PyTurnVerdict {
     #[staticmethod]
     fn end() -> Self {
         PyTurnVerdict(TurnVerdict::End)
+    }
+
+    /// Whether the turn ends.
+    #[getter]
+    fn ends(&self) -> bool {
+        self.0 == TurnVerdict::End
     }
 
     fn __repr__(&self) -> &'static str {

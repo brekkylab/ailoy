@@ -12,7 +12,7 @@ use ailoy::{
 use futures::{FutureExt as _, future::BoxFuture};
 use napi::{
     Env, Status,
-    bindgen_prelude::{FnArgs, Unknown},
+    bindgen_prelude::{ClassInstance, FnArgs, ToNapiValue, Unknown},
     threadsafe_function::ThreadsafeFunction,
 };
 use napi_derive::napi;
@@ -34,17 +34,17 @@ pub struct JsTurnVerdict {
 #[napi]
 impl JsTurnVerdict {
     /// Ask the model again, with the tool results.
-    #[napi(factory)]
-    pub fn proceed() -> Self {
+    #[napi]
+    pub fn proceed(env: &Env) -> napi::Result<ClassInstance<'_, JsTurnVerdict>> {
         let verdict = TurnVerdict::Proceed;
-        Self { verdict }
+        Self { verdict }.into_js(env)
     }
 
     /// End the turn with the tool results, without a reply to them.
-    #[napi(factory)]
-    pub fn end() -> Self {
+    #[napi]
+    pub fn end(env: &Env) -> napi::Result<ClassInstance<'_, JsTurnVerdict>> {
         let verdict = TurnVerdict::End;
-        Self { verdict }
+        Self { verdict }.into_js(env)
     }
 
     /// Whether the turn ends.
@@ -56,6 +56,11 @@ impl JsTurnVerdict {
 
 impl Verdict for JsTurnVerdict {
     const NAME: &'static str = "TurnVerdict";
+    const SAYS: &'static str = "ends";
+
+    fn says(&self) -> impl ToNapiValue {
+        self.ends()
+    }
 }
 
 /// Called with `(messages, context, options)`; returns a `TurnVerdict`, or nothing to proceed.

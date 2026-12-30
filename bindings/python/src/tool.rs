@@ -286,10 +286,18 @@ pub fn event_loop(locals: Option<&TaskLocals>) -> PyResult<TaskLocals> {
 
 /// A pre-hook's say over a tool call: [`allow`](Self::allow) it, or [`deny`](Self::deny) it with a
 /// reason the model gets as the result. A pre-hook returns one, or `None` to allow.
-#[pyclass(name = "ToolVerdict", module = "ailoy", frozen, from_py_object)]
-#[derive(Clone)]
+#[pyclass(
+    name = "ToolVerdict",
+    module = "ailoy",
+    frozen,
+    eq,
+    hash,
+    from_py_object
+)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct PyToolVerdict {
-    /// `None` allows the call; `Some(reason)` refuses it.
+    /// Why the call is refused, or `None` when it is allowed.
+    #[pyo3(get)]
     reason: Option<String>,
 }
 
