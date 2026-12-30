@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import inspect
 import json
 import os
@@ -1100,6 +1101,63 @@ async def test_tools_may_close_their_turn_as_they_clean_up(own_task):
         await outputs
     finally:
         ailoy.remove_lang_model_provider("both")
+
+
+async def test_a_tool_of_a_sub_agent_may_close_the_outer_turn_as_it_cleans_up():
+    called, closed = asyncio.Event(), []
+
+    async def inner(city):
+        called.set()
+        try:
+            await asyncio.sleep(60)
+        finally:
+            await turn.aclose()
+            closed.append("inner")
+
+    async def outer(city):
+        agent = await AgentBuilder(MODEL).tool(tool("inner", inner)).build()
+        try:
+            async with contextlib.aclosing(agent.run('inner {"city": "a"}')) as run:
+                await drain(run)
+        finally:
+            closed.append("outer")
+
+    turn = (await AgentBuilder(MODEL).tool(tool("outer", outer)).build()).run('outer {"city": "a"}')
+    outputs = asyncio.create_task(drain(turn))
+    await soon(called.wait())
+    await soon(turn.aclose())
+    assert closed == ["inner", "outer"]
+    await outputs
+
+
+async def test_aclose_does_not_wait_for_what_it_does_not_cancel():
+    asked, answer = asyncio.Event(), asyncio.Event()
+    background = []
+
+    class Model:
+        async def infer(self, messages, tools, options):
+            asked.set()
+            await answer.wait()
+            return {"message": {"role": "assistant", "contents": []}, "finish_reason": {"type": "stop"}}
+
+    async def starts(city):
+        model = await LangModel.create("background/m")
+        background.append(asyncio.ensure_future(model.infer([{"role": "user", "contents": []}])))
+        await asyncio.sleep(60)
+
+    ailoy.set_lang_model_provider("background", lambda org, name: Model())
+    try:
+        turn = (await AgentBuilder(MODEL).tool(tool("starts", starts)).build()).run('starts {"city": "a"}')
+        outputs = asyncio.create_task(drain(turn))
+        await soon(asked.wait())
+        await soon(turn.aclose())
+        assert not background[0].done()
+        answer.set()
+        assert (await soon(background[0]))["message"]["role"] == "assistant"
+        await outputs
+    finally:
+        answer.set()
+        ailoy.remove_lang_model_provider("background")
 
 
 async def test_cancelling_the_task_that_iterates_a_turn_ends_the_turn():
