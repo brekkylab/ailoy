@@ -113,7 +113,10 @@ class AgentRun(Generic[_T]):
 
     def __aiter__(self) -> Self: ...
     async def __anext__(self) -> _T: ...
-    async def aclose(self) -> None: ...
+    async def aclose(self) -> None:
+        """End the turn where it stands, cancelling what it waits on. Cancelling the task that waits
+        for the next output does the same."""
+        ...
 
 class Agent:
     @staticmethod
@@ -191,6 +194,10 @@ def set_tool_provider(name: str, func: Callable[..., Any | Awaitable[Any]]) -> N
 def remove_tool_provider(name: str) -> bool: ...
 def register_tool(desc: ToolDesc, func: Callable[..., Any | Awaitable[Any]]) -> ToolDesc:
     """Build the tool ``desc`` describes by calling ``func``, and hand ``desc`` back.
+
+    A parameter of ``func`` named ``context`` gets the run's context, and one named ``cancelled`` a
+    ``threading.Event`` set when the turn is stopped before ``func`` returned, unless ``desc`` has
+    a parameter of that name.
 
     ``func`` returns JSON-compatible data, or a tool message (``{"role": "tool", "contents":
     [...]}``) whose parts, images included, the model gets as they are."""

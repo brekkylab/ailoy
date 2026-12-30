@@ -249,7 +249,7 @@ impl Cdp {
     }
 
     /// Sends a call nobody waits on, returning its id.
-    fn send(&self, method: &str, params: Value, session: Option<&str>) -> u64 {
+    pub(super) fn send(&self, method: &str, params: Value, session: Option<&str>) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut message = json!({ "id": id, "method": method, "params": params });
         if let Some(session) = session {

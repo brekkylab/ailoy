@@ -24,7 +24,8 @@ use pyo3::{
     prelude::*,
 };
 use pyo3_async_runtimes::tokio::{future_into_py, get_runtime};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     console,
@@ -450,21 +451,48 @@ impl PyAgent {
     }
 }
 
-type Stream = Arc<Mutex<OnRuntime<BoxStream<'static, PyResult<Py<PyAny>>>>>>;
+type Stream = OnRuntime<BoxStream<'static, PyResult<Py<PyAny>>>>;
 
 /// A turn, iterated with `async for`.
 ///
 /// Nothing runs until the first `__anext__`, and the turn only goes as far as it has been
-/// iterated: breaking out of the loop, or `aclose()`, ends it where it stands.
+/// iterated: breaking out of the loop, `aclose()`, or cancelling the task that waits for its next
+/// output ends it where it stands.
 #[pyclass(name = "AgentRun", module = "ailoy", frozen)]
 pub struct PyAgentRun {
-    stream: Stream,
+    stream: Arc<Mutex<Stream>>,
+    /// Ends a step under way, which holds `stream`.
+    closed: CancellationToken,
+}
+
+/// A step of a turn, which lets go of the turn when dropped partway.
+struct Step<'a> {
+    stream: MutexGuard<'a, Stream>,
+    over: bool,
+}
+
+impl Drop for Step<'_> {
+    fn drop(&mut self) {
+        if !self.over {
+            self.stream.0.take();
+        }
+    }
 }
 
 impl PyAgentRun {
     pub fn new(stream: BoxStream<'static, PyResult<Py<PyAny>>>) -> Self {
         PyAgentRun {
             stream: Arc::new(Mutex::new(OnRuntime(Some(stream)))),
+            closed: CancellationToken::new(),
+        }
+    }
+
+    /// Ends a step under way, and then the turn.
+    fn close(&self) -> impl Future<Output = ()> + Send + use<> {
+        self.closed.cancel();
+        let stream = self.stream.clone();
+        async move {
+            stream.lock().await.0.take();
         }
     }
 }
@@ -475,30 +503,45 @@ impl PyAgentRun {
         slf
     }
 
-    fn __anext__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let stream = self.stream.clone();
+    fn __anext__(slf: Bound<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+        let awaited = slf.py().import("ailoy._awaited")?;
+        awaited.getattr("step")?.call1((slf,))
+    }
+
+    /// What `__anext__` awaits.
+    fn _next<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let (stream, closed) = (self.stream.clone(), self.closed.clone());
         future_into_py(py, async move {
-            let mut guard = stream.lock().await;
-            let Some(stream) = guard.0.as_mut() else {
+            let mut step = Step {
+                stream: stream.lock().await,
+                over: false,
+            };
+            let Some(stream) = step.stream.0.as_mut() else {
                 return Err(PyStopAsyncIteration::new_err(()));
             };
-            match stream.next().await {
-                Some(item) => item,
-                None => {
-                    // Let go of the agent now rather than when this object is collected.
-                    guard.0.take();
-                    Err(PyStopAsyncIteration::new_err(()))
-                }
-            }
+            let item = tokio::select! {
+                biased;
+                () = closed.cancelled() => None,
+                item = stream.next() => item,
+            };
+            // At its end or an error the turn lets go of the agent now, not when this object is
+            // collected.
+            step.over = matches!(item, Some(Ok(_)));
+            item.unwrap_or_else(|| Err(PyStopAsyncIteration::new_err(())))
         })
     }
 
     fn aclose<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let stream = self.stream.clone();
+        let closed = self.close();
         future_into_py(py, async move {
-            stream.lock().await.0.take();
+            closed.await;
             Ok(())
         })
+    }
+
+    /// `aclose()` for who does not wait for it.
+    fn _close(&self) {
+        get_runtime().spawn(self.close());
     }
 }
 

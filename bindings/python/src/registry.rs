@@ -38,7 +38,7 @@ pub fn ensure_callable(py: Python<'_>, func: &Py<PyAny>, what: &str) -> PyResult
 #[pyfunction]
 fn set_tool_provider(py: Python<'_>, name: String, func: Py<PyAny>) -> PyResult<()> {
     ensure_callable(py, &func, "a tool's func")?;
-    set_tool_provider_rs(name, tool_func(py, func, false));
+    set_tool_provider_rs(name, tool_func(py, func, None));
     Ok(())
 }
 
@@ -51,15 +51,15 @@ fn remove_tool_provider(name: String) -> bool {
 /// Build the tool `desc` describes by calling `func`, and hand `desc` back.
 ///
 /// `desc` is `{"name": ..., "description": ..., "parameters": <JSON schema>}`; the name is
-/// what the model calls and what the provider is set under. A `context` among the parameters is
-/// the model's to give, so `func` is then not passed the run's.
+/// what the model calls and what the provider is set under. A `context` or `cancelled` among the
+/// parameters is the model's to give, so `func` is then passed the model's.
 #[pyfunction]
 fn register_tool<'py>(desc: Bound<'py, PyAny>, func: Py<PyAny>) -> PyResult<Bound<'py, PyAny>> {
     let py = desc.py();
     ensure_callable(py, &func, "a tool's func")?;
     let parsed: ToolDesc = from_py(&desc, "a tool description")?;
-    let models = parsed.parameters.pointer("/properties/context").is_some();
-    set_tool_provider_rs(parsed.name.clone(), tool_func(py, func, models));
+    let func = tool_func(py, func, Some(&parsed.parameters));
+    set_tool_provider_rs(parsed.name.clone(), func);
     to_py(py, &parsed)
 }
 

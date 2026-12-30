@@ -35,7 +35,7 @@ ailoy.register_tool(desc: ToolDesc, func: Callable[..., Any | Awaitable[Any]]) -
 <TabItem label="Node.js" icon="seti:javascript">
 
 ```js
-registerTool(desc: ToolDesc, func: (args: any, context?: any) => unknown): ToolDesc
+registerTool(desc: ToolDesc, func: (args: any, context: any, options: { signal: AbortSignal }) => unknown): ToolDesc
 ```
 
 </TabItem>
@@ -58,7 +58,7 @@ let desc = ToolDescBuilder::new("order_status")
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `desc` | [`ToolDesc`](/docs/sdk/types/#tooldesc) | The tool's `name`, `description` and `parameters` (a JSON schema). |
-| `func` | function | Python: called with keyword arguments named as in the schema, and the turn's [context](/docs/guides/tools/#the-run-context) if it has a `context` parameter; may be `async`. Node.js: called with one object, then the turn's [context](/docs/guides/tools/#the-run-context) if it has one; may return a promise. Must return JSON-compatible data or a [tool message](/docs/guides/tools/#show-the-model-an-image). |
+| `func` | function | Python: called with keyword arguments named as in the schema, and the turn's [context](/docs/guides/tools/#the-run-context) if it has a `context` parameter; may be `async`. Node.js: called with one object, the turn's [context](/docs/guides/tools/#the-run-context) or `undefined`, and `{ signal }`; may return a promise. Must return JSON-compatible data or a [tool message](/docs/guides/tools/#show-the-model-an-image). |
 
 **Returns** the `ToolDesc`. Registering a name that already exists replaces its function for every agent built afterwards. If `func` raises, the model receives the error as the tool result.
 
@@ -146,7 +146,7 @@ ailoy.set_tool_provider(name: str, func: Callable[..., Any | Awaitable[Any]]) ->
 <TabItem label="Node.js" icon="seti:javascript">
 
 ```js
-setToolProvider(name: string, func: (args: any, context?: any) => unknown): void
+setToolProvider(name: string, func: (args: any, context: any, options: { signal: AbortSignal }) => unknown): void
 ```
 
 </TabItem>
@@ -168,7 +168,7 @@ set_tool_provider("order_status", tool_func!(|args: Value| -> Value { /* ... */ 
 <Tabs syncKey="lang">
 <TabItem label="Python" icon="seti:python">
 
-A function, or an `async` function, called with the arguments as keyword arguments. A parameter named `context` gets the turn's [context](/docs/guides/tools/#the-run-context). `set_tool_provider` sees no schema, so for a tool whose schema has an argument named `context`, use `register_tool`, which passes the model's. Return JSON-compatible data or a [tool message](/docs/guides/tools/#show-the-model-an-image).
+A function, or an `async` function, called with the arguments as keyword arguments. A parameter named `context` gets the turn's [context](/docs/guides/tools/#the-run-context). One named `cancelled` gets a `threading.Event`, set when the [turn is stopped](/docs/guides/tools/#stop-your-function-with-the-turn). `set_tool_provider` sees no schema, so for a tool whose schema has an argument of either name, use `register_tool`, which passes the model's. Return JSON-compatible data or a [tool message](/docs/guides/tools/#show-the-model-an-image).
 
 ```python
 async def order_status(order_id: str):
@@ -178,7 +178,7 @@ async def order_status(order_id: str):
 </TabItem>
 <TabItem label="Node.js" icon="seti:javascript">
 
-A function called with the arguments as one object, then the turn's [context](/docs/guides/tools/#the-run-context) if it has one. It may return a promise. Return JSON-compatible data or a [tool message](/docs/guides/tools/#show-the-model-an-image).
+A function called with the arguments as one object, the turn's [context](/docs/guides/tools/#the-run-context) or `undefined`, and `{ signal }`, whose `AbortSignal` is aborted when the [turn is stopped](/docs/guides/tools/#stop-your-function-with-the-turn). It may return a promise. Return JSON-compatible data or a [tool message](/docs/guides/tools/#show-the-model-an-image).
 
 ```js
 async function orderStatus({ order_id }) {
@@ -212,6 +212,7 @@ For cases the macro doesn't cover, `ToolFunc::new` builds one from a closure tha
 
 - `env.sandbox()` is the agent's sandbox, or `None` when it has none.
 - `env.context::<T>()` is the context the turn was given with `run_with_ctx` or `run_stream_with_ctx`, or `None` when it was given none or one of another type.
+- `env.cancellation()` is a `CancellationToken`, cancelled when the [turn is stopped](/docs/guides/tools/#stop-your-function-with-the-turn) before the call is over.
 
 ```rust
 use futures::StreamExt as _;
@@ -263,7 +264,7 @@ A closure that takes `sandbox: &Sandbox` receives the agent's sandbox. `ailoy::t
 
 | Function | Does |
 | --- | --- |
-| `exec(&sandbox, argv, timeout_ms)` | Runs `argv` without a shell and waits for it to end. Returns an `ExecOutput`. |
+| `exec(&sandbox, argv, timeout_ms)` | Runs `argv` without a shell and waits for it to end. Dropping the call kills the command. Returns an `ExecOutput`. |
 | `read(&sandbox, path)` | The whole file, as `Vec<u8>`. |
 | `write(&sandbox, path, content)` | Writes the whole file, creating its folder if needed. |
 | `resolve(&sandbox, path)` | `path` from the root without its leading `/`, as the virtx files API names it. |

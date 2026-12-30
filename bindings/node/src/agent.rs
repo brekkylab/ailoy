@@ -32,6 +32,7 @@ use napi::{
 use napi_derive::napi;
 use serde::Serialize;
 use tokio::{runtime::Handle, sync::Mutex};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     console,
@@ -616,7 +617,7 @@ impl JsAgent {
     }
 }
 
-type Stream = Arc<Mutex<OnRuntime<BoxStream<'static, Result<Item>>>>>;
+type Stream = OnRuntime<BoxStream<'static, Result<Item>>>;
 
 /// A turn, iterated with `for await`.
 ///
@@ -624,7 +625,9 @@ type Stream = Arc<Mutex<OnRuntime<BoxStream<'static, Result<Item>>>>>;
 /// iterated: breaking out of the loop, or `return()`, ends it where it stands.
 #[napi(js_name = "AgentRun")]
 pub struct JsAgentRun {
-    stream: Stream,
+    stream: Arc<Mutex<Stream>>,
+    /// Ends a step under way, which holds `stream`.
+    closed: CancellationToken,
 }
 
 impl JsAgentRun {
@@ -632,6 +635,7 @@ impl JsAgentRun {
     pub fn new(stream: BoxStream<'static, Result<Item>>, runtime: Handle) -> Self {
         JsAgentRun {
             stream: Arc::new(Mutex::new(OnRuntime::new(stream, runtime))),
+            closed: CancellationToken::new(),
         }
     }
 }
@@ -655,23 +659,29 @@ impl JsAgentRun {
         ts_return_type = "Promise<IteratorResult<MessageOutput | MessageDeltaOutput, undefined>>"
     )]
     pub fn next<'env>(&self, env: &'env Env) -> napi::Result<PromiseRaw<'env, Json<Step>>> {
-        let stream = self.stream.clone();
+        let (stream, closed) = (self.stream.clone(), self.closed.clone());
         promise(env, async move {
             let mut guard = stream.lock().await;
             let Some(stream) = guard.value.as_mut() else {
                 return Ok(Json(DONE));
             };
-            match stream.next().await {
-                Some(item) => Ok(Json(Step {
-                    value: Some(item?),
-                    done: false,
-                })),
-                None => {
-                    // Let go of the agent now rather than when this object is collected.
-                    guard.value.take();
-                    Ok(Json(DONE))
-                }
+            let item = tokio::select! {
+                biased;
+                () = closed.cancelled() => None,
+                item = stream.next() => item,
+            };
+            if !matches!(item, Some(Ok(_))) {
+                // Let go of the agent now rather than when this object is collected: `for await`
+                // does not call `return()` after an error.
+                guard.value.take();
             }
+            Ok(Json(match item.transpose()? {
+                Some(item) => Step {
+                    value: Some(item),
+                    done: false,
+                },
+                None => DONE,
+            }))
         })
     }
 
@@ -681,6 +691,7 @@ impl JsAgentRun {
         ts_return_type = "Promise<IteratorResult<MessageOutput | MessageDeltaOutput, undefined>>"
     )]
     pub fn finish<'env>(&self, env: &'env Env) -> napi::Result<PromiseRaw<'env, Json<Step>>> {
+        self.closed.cancel();
         let stream = self.stream.clone();
         promise(env, async move {
             stream.lock().await.value.take();
