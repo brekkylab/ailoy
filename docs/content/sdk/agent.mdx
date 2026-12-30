@@ -406,7 +406,7 @@ What `run` and `run_stream` return in Python and Node.js: one turn, iterated wit
 | Method | Description |
 | --- | --- |
 | `__anext__()` / `next()` | Moves the turn forward and returns the next output. |
-| `aclose()` (Python) / `return()` (Node.js) | Stops the turn early, and [what it waits for](/docs/guides/running/#stop-a-turn-early), even while the next output is awaited. Breaking out of the loop does the same, in Python once nothing refers to the run. So does cancelling the Python task that awaits the next output. In Python, `aclose()` returns once the `async` functions it cancelled have cleaned up. |
+| `aclose()` (Python) / `return()` (Node.js) | Stops the turn early, and [what it waits for](/docs/guides/running/#stop-a-turn-early), even while the next output is awaited. Breaking out of the loop does the same, in Python once nothing refers to the run. So does cancelling the Python task that awaits the next output. In Python, `aclose()` returns once the `async` functions it cancelled have cleaned up. Called by one of those functions, it does not wait for them. |
 
 In Rust, `run` and `run_stream` return a `Stream`. Drop it to stop the turn.
 

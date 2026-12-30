@@ -1056,6 +1056,41 @@ async def test_a_tool_may_close_its_own_turn():
     assert closing[0].done()
 
 
+@pytest.mark.parametrize("own_task", [False, True])
+async def test_tools_may_close_their_turn_as_they_clean_up(own_task):
+    called, closed = [asyncio.Event(), asyncio.Event()], []
+
+    class Both:
+        async def infer(self, messages, tools, options):
+            calls = [
+                {"type": "function", "id": f"c{i}", "function": {"name": "closes", "arguments": {"city": i}}}
+                for i in range(2)
+            ]
+            message = {"role": "assistant", "contents": [], "tool_calls": calls}
+            return {"message": message, "finish_reason": {"type": "tool_call"}}
+
+    async def closes(city):
+        called[city].set()
+        try:
+            await asyncio.sleep(60)
+        finally:
+            closing = turn.aclose()
+            await (asyncio.create_task(closing) if own_task else closing)
+            closed.append(city)
+
+    ailoy.set_lang_model_provider("both", lambda org, name: Both())
+    try:
+        turn = (await AgentBuilder("both/m").tool(tool("closes", closes)).build()).run("go")
+        outputs = asyncio.create_task(drain(turn))
+        for event in called:
+            await soon(event.wait())
+        await soon(turn.aclose())
+        assert sorted(closed) == [0, 1]
+        await outputs
+    finally:
+        ailoy.remove_lang_model_provider("both")
+
+
 async def test_cancelling_the_task_that_iterates_a_turn_ends_the_turn():
     waits = Waits()
     agent = await AgentBuilder(MODEL).tool(tool("waits", waits)).build()

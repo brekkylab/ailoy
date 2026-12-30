@@ -3,7 +3,8 @@
 import asyncio
 import contextvars
 
-# The `_tasks` of the `AgentRun` being stepped, where what it awaits is kept for `aclose`.
+# The `_tasks` of the `AgentRun` being stepped, where what it awaits is kept for `aclose`. What it
+# awaits has it in its own context, and so has a task that starts.
 _tasks = contextvars.ContextVar("ailoy_tasks", default=None)
 
 
@@ -23,9 +24,13 @@ async def step(run):
 async def aclose(run):
     """Ends the `AgentRun` `run`, and waits until what it was awaiting is over."""
     await run._aclose()
-    # One of them may be what closes the run, and a run may be closed from another event loop.
-    here, loop = asyncio.current_task(), asyncio.get_running_loop()
-    if pending := {t for t in run._tasks if t is not here and t.get_loop() is loop}:
+    # What the run awaits may be what closes it. Waiting for the rest, which may close it too, or for
+    # what waits for this, would never end.
+    if _tasks.get() is run._tasks:
+        return
+    # A run may be closed from another event loop.
+    loop = asyncio.get_running_loop()
+    if pending := {t for t in run._tasks.copy() if t.get_loop() is loop}:
         await asyncio.wait(pending)
 
 

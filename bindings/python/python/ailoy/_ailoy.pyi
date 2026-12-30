@@ -142,7 +142,8 @@ class AgentRun(Generic[_T]):
     async def __anext__(self) -> _T: ...
     async def aclose(self) -> None:
         """End the turn where it stands, cancelling what it waits on, and return once the coroutines
-        cancelled have cleaned up. Cancelling the task that waits for the next output ends the turn
+        cancelled have cleaned up. Called by one of those, as by a tool that ends its own turn, it
+        does not wait for them. Cancelling the task that waits for the next output ends the turn
         too, without waiting."""
         ...
 
