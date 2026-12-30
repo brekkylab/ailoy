@@ -301,7 +301,7 @@ tool_func!(|_args: Value, id: String| -> Message {
 </TabItem>
 </Tabs>
 
-In Python and Node.js, Ailoy sets the message's `id` for you. An object with the role `"tool"` and `contents` is always read as a message, and the model gets an error if its contents are not [parts](/docs/guides/message-format/). Models that take tool results only as text see a label instead of the image, as with [`imgread`](#shell-and-file-tools).
+In Python and Node.js, Ailoy sets the message's `id` for you. An object with the role `"tool"` and `contents` is always read as a message, and the model gets an error if its contents are not [parts](/docs/guides/message-format/). Embed the image as above: Gemini and Bedrock take no image URLs, and the model is told that such an image was refused. Models that take tool results only as text see a label instead of the image, as with [`imgread`](#shell-and-file-tools).
 
 ### Run commands in the sandbox from your function
 

@@ -721,7 +721,7 @@ mod tests {
     use crate::{
         datatype::Bytes,
         message::{Role, TokenUsage},
-        model::{LangModelProvider, set_lang_model_provider},
+        model::{BedrockApiModel, GeminiApiModel, LangModelProvider, set_lang_model_provider},
         suppress_panics, to_value,
         tool::{ToolDescBuilder, ToolProvider, set_tool_provider},
         tool_func,
@@ -1358,6 +1358,36 @@ mod tests {
             None
         );
         assert_eq!(diagnose("API key not valid"), None);
+    }
+
+    /// Neither model reaches its API: each refuses the image while building the request.
+    #[tokio::test]
+    async fn test_an_image_a_backend_does_not_take_is_mended() {
+        let gemini = GeminiApiModel::new("any", "key");
+        let bedrock = BedrockApiModel::new("any", "key", "us-east-1");
+        let models: [(&dyn InferLangModel, &str); 5] = [
+            (&gemini, "https://example.com/a.png"),
+            (&gemini, "data:image/png;base64"),
+            (&gemini, "data:application/octet-stream,AQID"),
+            (&bedrock, "https://example.com/a.png"),
+            (&bedrock, "data:image/png;base64,AQID"),
+        ];
+        for (model, url) in models {
+            let mut history = vec![
+                user("hi"),
+                calls(&[("c1", "shot")]).unwrap().message,
+                Message::new(Role::Tool)
+                    .with_contents([Part::text("the page"), Part::image_url(url.into()).unwrap()])
+                    .with_id("c1"),
+            ];
+            let error = model
+                .infer(&history, &[], &LangModelOptions::default())
+                .await
+                .unwrap_err();
+            assert!(mend_refusal(&mut history, &error).is_some(), "{error}");
+            assert_eq!(images_in(&history), 0);
+            assert!(text_of(&history[2]).contains(url));
+        }
     }
 
     #[tokio::test]

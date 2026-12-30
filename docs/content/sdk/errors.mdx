@@ -89,7 +89,7 @@ fn main() {
 
 ## Refused requests
 
-In Rust, when a model's API rejects the request itself, with a 4xx that isn't about load or credentials, the error is an `ailoy::model::RequestRefused`. Sending the same request again won't help; what's in it has to change. Find it with `err.downcast_ref::<RequestRefused>()`, which has the `status` and `message`.
+In Rust, when a model's API rejects the request itself, with a 4xx that isn't about load or credentials, the error is an `ailoy::model::RequestRefused`. So is the error for an image the API doesn't take, such as a URL for Gemini or Bedrock, which Ailoy reports with status 400 without calling the API. Sending the same request again won't help; what's in it has to change. Find it with `err.downcast_ref::<RequestRefused>()`, which has the `status` and `message`.
 
 ## Deltas that can't be joined
 
