@@ -207,6 +207,22 @@ impl JsAgentBuilder {
         })
     }
 
+    /// Ask `hook` whether the turn goes on each time every call of the model's reply has its result.
+    /// Hooks are asked in the order added, and the first to return `TurnVerdict.end()` ends the
+    /// turn. One that throws ends it with an error.
+    #[napi]
+    pub fn turn_hook<'env>(
+        &mut self,
+        env: &Env,
+        this: This<'env>,
+        #[napi(ts_arg_type = "TurnHook")] hook: Unknown<'_>,
+    ) -> Result<This<'env>> {
+        let cb = tool::turn_callback(env, hook)?;
+        self.update(this, |b| {
+            Ok(b.turn_hook(Arc::new(tool::JsTurnHook::new(cb))))
+        })
+    }
+
     /// `engines` by name — `'Google'`, `'DuckDuckGo'`, … — or every engine when empty.
     #[napi]
     pub fn web_search_tool<'env>(

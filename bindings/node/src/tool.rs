@@ -1,5 +1,5 @@
-//! JavaScript functions bridged into Rust: a tool's [`ToolFunc`], and a tool call's
-//! [`ToolPreHook`] and [`ToolPostHook`].
+//! JavaScript functions bridged into Rust: a tool's [`ToolFunc`], a tool call's [`ToolPreHook`] and
+//! [`ToolPostHook`], and a turn's [`TurnHook`].
 //!
 //! A tool func is called with the model's arguments as one object, whose fields the tool's
 //! parameters schema names, then the run's context, `undefined` if it was given none, and then
@@ -8,16 +8,19 @@
 //! a string, or an array or object of those. A JavaScript tool is not handed the sandbox; one that
 //! runs commands holds its own `Sandbox`.
 //!
-//! A hook is called with the tool call, the run's context and [`CallOptions`], and a post-hook also
-//! with the result; see the hook types below for what each returns. Each is bridged the same way a
-//! tool func is.
+//! A hook is called with the tool call, the run's context and [`CallOptions`], a post-hook also with
+//! the result, and a turn hook with an array of calls and their results in place of the one; see the
+//! hook types below for what each returns. Each is bridged the same way a tool func is.
 
 use std::sync::Arc;
 
 use ailoy::{
     datatype::Value,
     message::{FinishReason, Message, MessageOutput, Part, Role},
-    tool::{ToolCall, ToolEnv, ToolFunc, ToolPostHook, ToolPreHook, ToolVerdict, Turn},
+    tool::{
+        CallResult, ToolCall, ToolEnv, ToolFunc, ToolPostHook, ToolPreHook, ToolVerdict, TurnHook,
+        TurnVerdict,
+    },
 };
 use futures::{FutureExt as _, StreamExt as _, future::BoxFuture, stream};
 use napi::{
@@ -133,9 +136,9 @@ pub fn tool_func(func: Callback) -> ToolFunc {
     let func = Arc::new(func);
     ToolFunc::new(move |args, id, env| {
         let func = func.clone();
-        let (context, turn) = (env.context::<Context>().cloned(), env.turn());
+        let context = env.context::<Context>().cloned();
         stream::once(async move {
-            let (options, abort) = call_options(Some(turn));
+            let (options, abort) = call_options();
             let result = call(&func, ToolArgs(args, context, options)).await;
             abort.done();
             let contents =
@@ -256,6 +259,46 @@ impl JsToolVerdict {
     }
 }
 
+/// What `TurnVerdict.proceed()` and `TurnVerdict.end()` make: `'proceed'` or `'end'`. Anything else a
+/// turn hook returns fails to read as one, which ends the turn with an error.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase", try_from = "Value")]
+pub enum TurnDecision {
+    Proceed,
+    End,
+}
+
+impl TryFrom<Value> for TurnDecision {
+    type Error = &'static str;
+
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            Some("proceed") => Ok(TurnDecision::Proceed),
+            Some("end") => Ok(TurnDecision::End),
+            _ => Err("not a TurnVerdict"),
+        }
+    }
+}
+
+/// A turn hook's say over whether the turn goes on. A turn hook returns one, or nothing to proceed.
+#[napi(js_name = "TurnVerdict")]
+pub struct JsTurnVerdict {}
+
+#[napi]
+impl JsTurnVerdict {
+    /// Ask the model again, with the results.
+    #[napi(ts_return_type = "TurnDecision")]
+    pub fn proceed() -> Json<TurnDecision> {
+        Json(TurnDecision::Proceed)
+    }
+
+    /// End the turn with the results, without a reply to them.
+    #[napi(ts_return_type = "TurnDecision")]
+    pub fn end() -> Json<TurnDecision> {
+        Json(TurnDecision::End)
+    }
+}
+
 /// Called with `(call, context, options)`; returns a `ToolVerdict`, or nothing to allow.
 pub type PreCallback = ThreadsafeFunction<
     FnArgs<(Json<ToolCall>, Context, CallOptions)>,
@@ -272,6 +315,16 @@ pub type PostCallback = ThreadsafeFunction<
     FnArgs<(Json<ToolCall>, Json<Message>, Context, CallOptions)>,
     Returned<Json<Option<Message>>>,
     FnArgs<(Json<ToolCall>, Json<Message>, Context, CallOptions)>,
+    Status,
+    false,
+    true,
+>;
+
+/// Called with `(results, context, options)`; returns a `TurnVerdict`, or nothing to proceed.
+pub type TurnCallback = ThreadsafeFunction<
+    FnArgs<(Json<Vec<CallResult>>, Context, CallOptions)>,
+    Returned<Json<Option<TurnDecision>>>,
+    FnArgs<(Json<Vec<CallResult>>, Context, CallOptions)>,
     Status,
     false,
     true,
@@ -294,9 +347,9 @@ impl ToolPreHook for JsPreHook {
     fn before(&self, call: &ToolCall, env: ToolEnv<'_>) -> BoxFuture<'static, ToolVerdict> {
         let cb = self.0.clone();
         let call = call.clone();
-        let (context, turn) = (Context::of(env), env.turn());
+        let context = Context::of(env);
         async move {
-            match call_pre(&cb, call, context, turn).await {
+            match call_pre(&cb, call, context).await {
                 Ok(Some(Verdict::Deny(reason))) => ToolVerdict::Deny(reason),
                 Ok(Some(Verdict::Allow) | None) => ToolVerdict::Allow,
                 Err(_) => ToolVerdict::Deny(FAILED.to_owned()),
@@ -325,12 +378,43 @@ impl ToolPostHook for JsPostHook {
     ) -> BoxFuture<'static, Message> {
         let cb = self.0.clone();
         let call = call.clone();
-        let (context, turn) = (Context::of(env), env.turn());
+        let context = Context::of(env);
         async move {
-            match call_post(&cb, call.clone(), result.clone(), context, turn).await {
+            match call_post(&cb, call.clone(), result.clone(), context).await {
                 Ok(Some(message)) => message,
                 Ok(None) => result,
                 Err(_) => call.post_hook_failed(),
+            }
+        }
+        .boxed()
+    }
+}
+
+/// A JavaScript function asked whether the turn goes on once every call of the model's reply has its
+/// result. One that throws, or returns something that is not a verdict, ends the turn with that
+/// error, which goes to the program and not to the model.
+pub struct JsTurnHook(Arc<TurnCallback>);
+
+impl JsTurnHook {
+    pub fn new(cb: TurnCallback) -> Self {
+        JsTurnHook(Arc::new(cb))
+    }
+}
+
+impl TurnHook for JsTurnHook {
+    fn after_calls(
+        &self,
+        results: &[CallResult],
+        env: ToolEnv<'_>,
+    ) -> BoxFuture<'static, anyhow::Result<TurnVerdict>> {
+        let cb = self.0.clone();
+        let results = results.to_vec();
+        let context = Context::of(env);
+        async move {
+            match call_turn(&cb, results, context).await {
+                Ok(Some(TurnDecision::End)) => Ok(TurnVerdict::End),
+                Ok(Some(TurnDecision::Proceed) | None) => Ok(TurnVerdict::Proceed),
+                Err(error) => Err(anyhow::anyhow!(error)),
             }
         }
         .boxed()
@@ -341,9 +425,8 @@ async fn call_pre(
     cb: &PreCallback,
     call: ToolCall,
     context: Context,
-    turn: Turn,
 ) -> Result<Option<Verdict>, String> {
-    let (options, abort) = call_options(Some(turn));
+    let (options, abort) = call_options();
     let called = cb.call_async_catch((Json(call), context, options).into());
     let verdict = async { called.await.map_err(reason)?.settle().await }.await;
     abort.done();
@@ -355,13 +438,24 @@ async fn call_post(
     call: ToolCall,
     result: Message,
     context: Context,
-    turn: Turn,
 ) -> Result<Option<Message>, String> {
-    let (options, abort) = call_options(Some(turn));
+    let (options, abort) = call_options();
     let called = cb.call_async_catch((Json(call), Json(result), context, options).into());
     let message = async { called.await.map_err(reason)?.settle().await }.await;
     abort.done();
     message.map(|message| message.0)
+}
+
+async fn call_turn(
+    cb: &TurnCallback,
+    results: Vec<CallResult>,
+    context: Context,
+) -> Result<Option<TurnDecision>, String> {
+    let (options, abort) = call_options();
+    let called = cb.call_async_catch((Json(results), context, options).into());
+    let decision = async { called.await.map_err(reason)?.settle().await }.await;
+    abort.done();
+    decision.map(|decision| decision.0)
 }
 
 /// The JavaScript function `func` as a threadsafe callback, or the error that it is not a function.
@@ -380,5 +474,10 @@ pub fn pre_callback(env: &Env, func: Unknown<'_>) -> error::Result<PreCallback> 
 
 /// A JavaScript post-hook function as its threadsafe callback.
 pub fn post_callback(env: &Env, func: Unknown<'_>) -> error::Result<PostCallback> {
+    callback(env, func)
+}
+
+/// A JavaScript turn hook function as its threadsafe callback.
+pub fn turn_callback(env: &Env, func: Unknown<'_>) -> error::Result<TurnCallback> {
     callback(env, func)
 }

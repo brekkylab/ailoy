@@ -51,8 +51,8 @@ fn remove_tool_provider(name: String) -> bool {
 /// Build the tool `desc` describes by calling `func`, and hand `desc` back.
 ///
 /// `desc` is `{"name": ..., "description": ..., "parameters": <JSON schema>}`; the name is
-/// what the model calls and what the provider is set under. A `context`, `cancelled` or `end_turn`
-/// among the parameters is the model's to give, so `func` is then passed the model's.
+/// what the model calls and what the provider is set under. A `context` or `cancelled` among the
+/// parameters is the model's to give, so `func` is then passed the model's.
 #[pyfunction]
 fn register_tool<'py>(desc: Bound<'py, PyAny>, func: Py<PyAny>) -> PyResult<Bound<'py, PyAny>> {
     let py = desc.py();

@@ -10,7 +10,7 @@ import pytest
 from virtx import Client
 
 import ailoy
-from ailoy import AgentBuilder, AiloyError, LangModel, ToolVerdict
+from ailoy import AgentBuilder, AiloyError, LangModel, ToolVerdict, TurnVerdict
 
 
 def content_text(content):
@@ -762,9 +762,71 @@ async def test_a_context_the_model_is_asked_for_stays_the_models():
 
 
 def test_a_hook_has_to_be_callable():
-    for add in [AgentBuilder(MODEL).tool_pre_hook, AgentBuilder(MODEL).tool_post_hook]:
+    for hook in ["tool_pre_hook", "tool_post_hook", "turn_hook"]:
         with pytest.raises(ValueError, match="a hook has to be callable"):
-            add(42)
+            getattr(AgentBuilder(MODEL), hook)(42)
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("later", [False, True])
+async def test_a_turn_hook_ends_the_turn_once_the_answer_is_handed_over(streamed, later):
+    def submit(city, context):
+        context["answer"] = city
+
+    asked = []
+
+    def answered(results, context):
+        asked.append(results)
+        return TurnVerdict.end() if "answer" in context else TurnVerdict.proceed()
+
+    async def answered_later(results, context):
+        await asyncio.sleep(0)
+        return answered(results, context)
+
+    hook = answered_later if later else answered
+    agent = await AgentBuilder(MODEL).tool(tool("submit", submit)).turn_hook(hook).build()
+    context = {}
+    start = agent.run_stream if streamed else agent.run
+    async for _ in start('submit {"city": "Paris"}', context=context):
+        pass
+    assert context == {"answer": "Paris"}
+    assert [m["role"] for m in agent.history] == ["user", "assistant", "tool"]
+    [[asked]] = asked
+    assert asked["call"] == {"id": "call_1", "name": "submit", "args": {"city": "Paris"}}
+    assert asked["result"] == agent.history[-1]
+
+
+@pytest.mark.parametrize("verdict", [None, TurnVerdict.proceed()])
+async def test_a_turn_goes_on_unless_its_hook_ends_it(verdict):
+    contexts = []
+
+    def hook(results, context):
+        contexts.append(context)
+        return verdict
+
+    agent = await AgentBuilder(MODEL).tool(tool("weather", lambda city: "sunny")).turn_hook(hook).build()
+    assert "tool said sunny" in texts(await run(agent, 'weather {"city": "Paris"}'))
+    # Not asked again of the answer, which calls no tool.
+    assert contexts == [None]
+
+
+async def test_a_turn_hook_that_fails_ends_the_turn_with_its_error():
+    def raises(results, context):
+        raise RuntimeError("no budget")
+
+    async def raises_later(results, context):
+        raise RuntimeError("no budget")
+
+    for hook, error in [
+        (raises, "a turn hook failed: RuntimeError: no budget"),
+        (raises_later, "a turn hook failed: RuntimeError: no budget"),
+        (lambda results, context: True, "a turn hook returns"),
+        (lambda results, context: ToolVerdict.allow(), "a turn hook returns"),
+    ]:
+        agent = await AgentBuilder(MODEL).tool(tool("weather", lambda city: "sunny")).turn_hook(hook).build()
+        with pytest.raises(AiloyError, match=error):
+            await run(agent, 'weather {"city": "Paris"}')
+        assert agent.history[-1]["role"] == "tool"
 
 
 # ---- stopping a turn ---------------------------------------------------------------------
@@ -823,7 +885,7 @@ async def test_cancelling_the_task_that_iterates_a_turn_ends_the_turn():
     assert "interrupted before it returned" in result["contents"][0]["text"]
 
 
-@pytest.mark.parametrize("hook", ["tool_pre_hook", "tool_post_hook"])
+@pytest.mark.parametrize("hook", ["tool_pre_hook", "tool_post_hook", "turn_hook"])
 async def test_stopping_a_turn_cancels_its_hook(hook):
     waits = Waits()
     builder = AgentBuilder(MODEL).tool(tool("quick", lambda city: city))
@@ -882,39 +944,6 @@ async def test_a_synchronous_tool_is_told_when_its_turn_is_stopped():
     assert await asyncio.to_thread(told.wait, 5)
     await outputs
     assert not events[0].is_set()
-
-
-@pytest.mark.parametrize("by", ["tool", "async tool", "pre-hook", "post-hook"])
-async def test_a_tool_or_a_hook_ends_the_turn(by):
-    def weather(city, end_turn):
-        if by == "tool":
-            end_turn()
-        return "sunny"
-
-    async def later(city, end_turn):
-        await asyncio.sleep(0)
-        end_turn()
-        return "sunny"
-
-    def before(call, context, end_turn):
-        if by == "pre-hook":
-            end_turn()
-            return ToolVerdict.deny("enough")
-
-    async def after(call, result, context, *, end_turn):
-        if by == "post-hook":
-            end_turn()
-
-    desc = tool("weather", later if by == "async tool" else weather)
-    agent = await AgentBuilder(MODEL).tool(desc).tool_pre_hook(before).tool_post_hook(after).build()
-    outputs = await run(agent, 'weather {"city": "Paris"}')
-    assert [o["message"]["role"] for o in outputs] == ["assistant", "tool"]
-    result = outputs[-1]["message"]["contents"][0]
-    assert ("enough" in result["text"]) if by == "pre-hook" else (result["value"] == "sunny")
-    assert agent.history[-1]["role"] == "tool"
-
-    outputs = await run(agent, "hello")
-    assert [o["message"]["role"] for o in outputs] == ["assistant"]
 
 
 async def test_a_cancelled_argument_of_the_models_own_is_the_models():

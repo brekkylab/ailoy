@@ -31,7 +31,7 @@ A turn is one query from you and everything the agent does to answer it:
 2. The model receives the history and the descriptions of the agent's tools, and writes a message.
 3. If the message is an answer, the turn ends.
 4. If the message asks for tools, all the calls run at the same time. Sandbox tools run in the sandbox; the rest run in your program.
-5. Each call returns one result, even when it fails, so the model can see what went wrong and try something else. The results are added to the history, and the agent goes back to step 2.
+5. Each call returns one result, even when it fails, so the model can see what went wrong and try something else. The results are added to the history, and the agent goes back to step 2, unless a [turn hook](/docs/guides/tools/#end-the-turn) of yours ends the turn.
 
 Every message is returned to your code as it completes, and stays in the history. The next query continues the same conversation. [Run an agent](/docs/guides/running/) shows how to read these messages, stream them, and handle errors.
 

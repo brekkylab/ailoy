@@ -1,10 +1,4 @@
-use std::{
-    any::Any,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use std::{any::Any, sync::Arc};
 
 use futures::{
     StreamExt,
@@ -26,33 +20,14 @@ pub(crate) fn tool_error(id: String, reason: impl std::fmt::Display) -> Message 
         .with_id(id)
 }
 
-/// The turn a call is made in, for a tool or a hook to [`end`](Self::end).
-#[derive(Clone, Debug, Default)]
-pub struct Turn(Arc<AtomicBool>);
-
-impl Turn {
-    /// End the turn once each call of the model's reply has its result. The results stay in the
-    /// history and the model is not asked again, so the turn ends without a reply to them.
-    ///
-    /// For the call to make before it is over: by the next reply it does nothing.
-    pub fn end(&self) {
-        self.0.store(true, Ordering::Release);
-    }
-
-    pub fn is_ended(&self) -> bool {
-        self.0.load(Ordering::Acquire)
-    }
-}
-
-/// What an agent lends a tool, and the hooks around it, for one call: its sandbox, the run's
-/// context, the signal that the call was stopped, and the turn, to end it. Each reads what it
-/// needs; a tool that needs something it was not lent reports that as its own error.
+/// What an agent lends a tool or a hook for one call of it: its sandbox, the run's context, and the
+/// signal that the call was stopped. Each reads what it needs; a tool that needs something it was
+/// not lent reports that as its own error.
 #[derive(Clone, Copy)]
 pub struct ToolEnv<'a> {
     sandbox: Option<&'a Sandbox>,
     context: Option<&'a (dyn Any + Send + Sync)>,
     cancellation: Option<&'a CancellationToken>,
-    turn: Option<&'a Turn>,
 }
 
 impl<'a> ToolEnv<'a> {
@@ -78,7 +53,6 @@ impl<'a> ToolEnv<'a> {
             sandbox,
             context,
             cancellation: None,
-            turn: None,
         }
     }
 
@@ -86,14 +60,6 @@ impl<'a> ToolEnv<'a> {
     pub fn with_cancellation(self, token: &'a CancellationToken) -> Self {
         Self {
             cancellation: Some(token),
-            ..self
-        }
-    }
-
-    /// The same env, whose [`turn`](Self::turn) is `turn`.
-    pub fn with_turn(self, turn: &'a Turn) -> Self {
-        Self {
-            turn: Some(turn),
             ..self
         }
     }
@@ -115,12 +81,6 @@ impl<'a> ToolEnv<'a> {
     /// is for what a drop does not reach: a thread, as `spawn_blocking` gives, or a spawned task.
     pub fn cancellation(&self) -> CancellationToken {
         self.cancellation.cloned().unwrap_or_default()
-    }
-
-    /// The turn the call is made in, to [`end`](Turn::end). Outside an agent's run, one that
-    /// nothing reads.
-    pub fn turn(&self) -> Turn {
-        self.turn.cloned().unwrap_or_default()
     }
 }
 

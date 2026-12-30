@@ -3,36 +3,38 @@
 //!
 //! A tool func's arguments, a dict whose keys the tool's parameters schema names, are passed as
 //! keyword arguments; non-object arguments as the one positional argument. A parameter named
-//! `context` is passed the run's context, one named `cancelled` a `threading.Event` set when the
-//! turn is stopped before the callable returned, and one named `end_turn` a function that ends the
-//! turn, as [`Turn::end`] does. The callable returns the result or an awaitable of it, and the
-//! result must be a tool message, whose parts the model gets as they are, or what a message can
-//! hold: `None`, a bool, a number, a string, or a list or dict of those. A Python tool is not handed
-//! the sandbox; one that runs commands holds its own `virtx.Sandbox`.
+//! `context` is passed the run's context, and one named `cancelled` a `threading.Event` set when
+//! the turn is stopped before the callable returned. The callable returns the result or an awaitable
+//! of it, and the result must be a tool message, whose parts the model gets as they are, or what a
+//! message can hold: `None`, a bool, a number, a string, or a list or dict of those. A Python tool
+//! is not handed the sandbox; one that runs commands holds its own `virtx.Sandbox`.
 //!
-//! A hook is called with the tool call and the run's context, and a post-hook also with the
-//! result; see the hook types below for what each returns. One with a parameter named `end_turn`
-//! is passed that too. Each is bridged the same way a tool func is.
+//! A hook is called with the tool call and the run's context, a post-hook also with the result, and
+//! a turn hook with a list of calls and their results in place of the one; see the hook types below
+//! for what each returns. Each is bridged the same way a tool func is.
 
 use std::sync::Arc;
 
 use ailoy::{
     datatype::Value,
     message::{FinishReason, Message, MessageOutput, Part, Role},
-    tool::{ToolCall, ToolEnv, ToolFunc, ToolPostHook, ToolPreHook, ToolVerdict, Turn},
+    tool::{
+        CallResult, ToolCall, ToolEnv, ToolFunc, ToolPostHook, ToolPreHook, ToolVerdict, TurnHook,
+        TurnVerdict,
+    },
 };
 use futures::{FutureExt as _, StreamExt as _, future::BoxFuture, stream};
 use pyo3::{
     exceptions::PyValueError,
     prelude::*,
-    types::{PyCFunction, PyDict, PyTuple},
+    types::{PyDict, PyTuple},
 };
 use pyo3_async_runtimes::{TaskLocals, into_future_with_locals, tokio::get_current_locals};
 
 use crate::convert::{from_py, to_py};
 
-/// `func` as a tool. A parameter named `context`, `cancelled` or `end_turn` is given as
-/// [`crate::tool`] says, unless `schema`, the parameters the model gives, has one of that name.
+/// `func` as a tool. A parameter named `context` or `cancelled` is given as [`crate::tool`] says,
+/// unless `schema`, the parameters the model gives, has one of that name.
 pub fn tool_func(py: Python<'_>, func: Py<PyAny>, schema: Option<&Value>) -> ToolFunc {
     let param = |name: &str| match schema.and_then(|s| s.pointer(&format!("/properties/{name}"))) {
         Some(_) => None,
@@ -41,14 +43,13 @@ pub fn tool_func(py: Python<'_>, func: Py<PyAny>, schema: Option<&Value>) -> Too
     let takes = Takes {
         context: param("context"),
         cancelled: param("cancelled").is_some(),
-        end_turn: param("end_turn").is_some(),
     };
     let func = Arc::new(func);
     ToolFunc::new(move |args, id, env| {
         let func = func.clone();
-        let (context, turn) = (context_of(env), env.turn());
+        let context = context_of(env);
         stream::once(async move {
-            let contents = call(func, args, takes, context, turn)
+            let contents = call(func, args, takes, context)
                 .await
                 .unwrap_or_else(|error| vec![Part::text(format!("error: {error}"))]);
             MessageOutput {
@@ -66,7 +67,6 @@ pub fn tool_func(py: Python<'_>, func: Py<PyAny>, schema: Option<&Value>) -> Too
 struct Takes {
     context: Option<Param>,
     cancelled: bool,
-    end_turn: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -96,12 +96,6 @@ fn param(func: &Bound<'_, PyAny>, name: &str) -> Option<Param> {
     find().ok().flatten()
 }
 
-/// The function a callable ends `turn` with.
-fn end_turn(py: Python<'_>, turn: Turn) -> PyResult<Bound<'_, PyCFunction>> {
-    let end = move |_: &Bound<'_, PyTuple>, _: Option<&Bound<'_, PyDict>>| turn.end();
-    PyCFunction::new_closure(py, Some(c"end_turn"), None, end)
-}
-
 /// A `threading.Event`, set when dropped before the call it was given to is over.
 struct Cancelled(Option<Py<PyAny>>);
 
@@ -125,7 +119,6 @@ async fn call(
     args: Value,
     takes: Takes,
     context: Option<Py<PyAny>>,
-    turn: Turn,
 ) -> PyResult<Vec<Part>> {
     let event = match takes.cancelled {
         true => Some(Python::attach(|py| -> PyResult<_> {
@@ -142,9 +135,6 @@ async fn call(
         };
         if let Some(event) = event {
             kwargs.set_item("cancelled", event)?;
-        }
-        if takes.end_turn {
-            kwargs.set_item("end_turn", end_turn(py, turn)?)?;
         }
         if let Some(param) = takes.context {
             match context {
@@ -330,9 +320,38 @@ impl PyToolVerdict {
     }
 }
 
-/// Registers [`PyToolVerdict`].
+/// A turn hook's say over whether the turn goes on: [`proceed`](Self::proceed) asks the model again,
+/// and [`end`](Self::end) does not. A turn hook returns one, or `None` to proceed.
+#[pyclass(name = "TurnVerdict", module = "ailoy", frozen, from_py_object)]
+#[derive(Clone)]
+pub struct PyTurnVerdict(TurnVerdict);
+
+#[pymethods]
+impl PyTurnVerdict {
+    /// Ask the model again, with the results.
+    #[staticmethod]
+    fn proceed() -> Self {
+        PyTurnVerdict(TurnVerdict::Proceed)
+    }
+
+    /// End the turn with the results, without a reply to them.
+    #[staticmethod]
+    fn end() -> Self {
+        PyTurnVerdict(TurnVerdict::End)
+    }
+
+    fn __repr__(&self) -> &'static str {
+        match self.0 {
+            TurnVerdict::Proceed => "TurnVerdict.proceed()",
+            TurnVerdict::End => "TurnVerdict.end()",
+        }
+    }
+}
+
+/// Registers the verdicts.
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyToolVerdict>()?;
+    m.add_class::<PyTurnVerdict>()?;
     Ok(())
 }
 
@@ -346,63 +365,26 @@ fn context_of(env: ToolEnv<'_>) -> Option<Py<PyAny>> {
         .map(|c| Python::attach(|py| c.0.clone_ref(py)))
 }
 
-/// A hook's callable, and whether it has a parameter `end_turn`.
-#[derive(Clone)]
-struct Hook {
-    cb: Arc<Py<PyAny>>,
-    end_turn: bool,
-}
-
-impl Hook {
-    fn new(py: Python<'_>, cb: Py<PyAny>) -> Self {
-        let end_turn = param(cb.bind(py), "end_turn").is_some();
-        let cb = Arc::new(cb);
-        Hook { cb, end_turn }
-    }
-
-    /// Call it with `args`, then the run's context.
-    async fn call(
-        self,
-        args: impl FnOnce(Python<'_>) -> PyResult<Vec<Bound<'_, PyAny>>> + Send + 'static,
-        context: Option<Py<PyAny>>,
-        turn: Turn,
-    ) -> PyResult<Py<PyAny>> {
-        call_py(move |py| {
-            let mut args = args(py)?;
-            args.push(match context {
-                Some(context) => context.into_bound(py),
-                None => py.None().into_bound(py),
-            });
-            let kwargs = PyDict::new(py);
-            if self.end_turn {
-                kwargs.set_item("end_turn", end_turn(py, turn)?)?;
-            }
-            self.cb.call(py, PyTuple::new(py, args)?, Some(&kwargs))
-        })
-        .await
-    }
-}
-
 /// The reason a call is refused with when a pre-hook fails.
 const FAILED: &str = "a hook failed";
 
 /// A Python callable asked before each tool call runs. One that raises, or returns something that
 /// is not a verdict, refuses the call with [`FAILED`], since the error may hold a secret.
-pub struct PyPreHook(Hook);
+pub struct PyPreHook(Arc<Py<PyAny>>);
 
 impl PyPreHook {
-    pub fn new(py: Python<'_>, cb: Py<PyAny>) -> Self {
-        PyPreHook(Hook::new(py, cb))
+    pub fn new(cb: Py<PyAny>) -> Self {
+        PyPreHook(Arc::new(cb))
     }
 }
 
 impl ToolPreHook for PyPreHook {
     fn before(&self, call: &ToolCall, env: ToolEnv<'_>) -> BoxFuture<'static, ToolVerdict> {
-        let hook = self.0.clone();
+        let cb = self.0.clone();
         let call = call.clone();
-        let (context, turn) = (context_of(env), env.turn());
+        let context = context_of(env);
         async move {
-            match call_pre(hook, call, context, turn).await {
+            match call_pre(cb, call, context).await {
                 Ok(Some(reason)) => ToolVerdict::Deny(reason),
                 Ok(None) => ToolVerdict::Allow,
                 Err(_) => ToolVerdict::Deny(FAILED.to_owned()),
@@ -414,11 +396,11 @@ impl ToolPreHook for PyPreHook {
 
 /// A Python callable asked after each tool call that was not refused. One that raises, or returns
 /// something that is not a message, withholds the result.
-pub struct PyPostHook(Hook);
+pub struct PyPostHook(Arc<Py<PyAny>>);
 
 impl PyPostHook {
-    pub fn new(py: Python<'_>, cb: Py<PyAny>) -> Self {
-        PyPostHook(Hook::new(py, cb))
+    pub fn new(cb: Py<PyAny>) -> Self {
+        PyPostHook(Arc::new(cb))
     }
 }
 
@@ -429,11 +411,11 @@ impl ToolPostHook for PyPostHook {
         result: Message,
         env: ToolEnv<'_>,
     ) -> BoxFuture<'static, Message> {
-        let hook = self.0.clone();
+        let cb = self.0.clone();
         let call = call.clone();
-        let (context, turn) = (context_of(env), env.turn());
+        let context = context_of(env);
         async move {
-            match call_post(hook, call.clone(), result.clone(), context, turn).await {
+            match call_post(cb, call.clone(), result.clone(), context).await {
                 Ok(Some(message)) => message,
                 Ok(None) => result,
                 Err(_) => call.post_hook_failed(),
@@ -443,17 +425,45 @@ impl ToolPostHook for PyPostHook {
     }
 }
 
-/// The reason `hook` refuses `call` with, or `None` when it allows it.
+/// A Python callable asked whether the turn goes on once every call of the model's reply has its
+/// result. One that raises, or returns something that is not a verdict, ends the turn with that
+/// error, which goes to the program and not to the model.
+pub struct PyTurnHook(Arc<Py<PyAny>>);
+
+impl PyTurnHook {
+    pub fn new(cb: Py<PyAny>) -> Self {
+        PyTurnHook(Arc::new(cb))
+    }
+}
+
+impl TurnHook for PyTurnHook {
+    fn after_calls(
+        &self,
+        results: &[CallResult],
+        env: ToolEnv<'_>,
+    ) -> BoxFuture<'static, anyhow::Result<TurnVerdict>> {
+        let cb = self.0.clone();
+        let results = results.to_vec();
+        let context = context_of(env);
+        async move { Ok(call_turn(cb, results, context).await?) }.boxed()
+    }
+}
+
+/// The reason `cb` refuses `call` with, or `None` when it allows it.
 async fn call_pre(
-    hook: Hook,
+    cb: Arc<Py<PyAny>>,
     call: ToolCall,
     context: Option<Py<PyAny>>,
-    turn: Turn,
 ) -> Result<Option<String>, String> {
-    let returned = hook
-        .call(move |py| Ok(vec![to_py(py, &call)?]), context, turn)
-        .await
-        .map_err(|e| e.to_string())?;
+    let returned = call_py(move |py| {
+        let call = to_py(py, &call)?;
+        let context = context
+            .map(|c| c.into_bound(py))
+            .unwrap_or_else(|| py.None().into_bound(py));
+        cb.call1(py, (call, context))
+    })
+    .await
+    .map_err(|e| e.to_string())?;
     Python::attach(|py| -> PyResult<Option<String>> {
         let returned = returned.bind(py);
         if returned.is_none() {
@@ -468,20 +478,43 @@ async fn call_pre(
 }
 
 async fn call_post(
-    hook: Hook,
+    cb: Arc<Py<PyAny>>,
     call: ToolCall,
     result: Message,
     context: Option<Py<PyAny>>,
-    turn: Turn,
 ) -> Result<Option<Message>, String> {
-    let returned = hook
-        .call(
-            move |py| Ok(vec![to_py(py, &call)?, to_py(py, &result)?]),
-            context,
-            turn,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+    let returned = call_py(move |py| {
+        let call = to_py(py, &call)?;
+        let result = to_py(py, &result)?;
+        let context = context
+            .map(|c| c.into_bound(py))
+            .unwrap_or_else(|| py.None().into_bound(py));
+        cb.call1(py, (call, result, context))
+    })
+    .await
+    .map_err(|e| e.to_string())?;
     Python::attach(|py| from_py::<Option<Message>>(returned.bind(py), "a message or None"))
         .map_err(|e| e.to_string())
+}
+
+async fn call_turn(
+    cb: Arc<Py<PyAny>>,
+    results: Vec<CallResult>,
+    context: Option<Py<PyAny>>,
+) -> PyResult<TurnVerdict> {
+    let returned = call_py(move |py| {
+        let context = context.unwrap_or_else(|| py.None());
+        cb.call1(py, (to_py(py, &results)?, context))
+    })
+    .await?;
+    Python::attach(|py| {
+        let returned = returned.bind(py);
+        if returned.is_none() {
+            return Ok(TurnVerdict::Proceed);
+        }
+        let verdict: PyTurnVerdict = returned.extract().map_err(|_| {
+            PyValueError::new_err("a turn hook returns ailoy.TurnVerdict.proceed()/end() or None")
+        })?;
+        Ok(verdict.0)
+    })
 }

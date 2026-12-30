@@ -301,6 +301,17 @@ One tool call, as a [hook](/docs/guides/tools/#hooks) is asked of it.
 
 Rust: `ailoy::tool::ToolCall`.
 
+## CallResult
+
+One call the model made and the result it got, as a [turn hook](/docs/guides/tools/#end-the-turn) is given them.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `call` | [`ToolCall`](#toolcall) | The call. |
+| `result` | [`Message`](#message) | Its result, as the history has it. |
+
+Rust: `ailoy::tool::CallResult`.
+
 ## AgentSpec
 
 An agent's definition as JSON, for [`Agent.from_spec`](/docs/sdk/agent/#from_spec).

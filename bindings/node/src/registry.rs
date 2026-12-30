@@ -36,7 +36,7 @@ fn tool_callback(env: &Env, func: Unknown<'_>) -> Result<Callback> {
 pub fn set_tool_provider(
     env: &Env,
     #[napi(ts_arg_type = "string")] name: Unknown<'_>,
-    #[napi(ts_arg_type = "(args: any, context: any, options: ToolCallOptions) => unknown")]
+    #[napi(ts_arg_type = "(args: any, context: any, options: CallOptions) => unknown")]
     func: Unknown<'_>,
 ) -> Result<()> {
     let name = string(name, "name")?;
@@ -61,7 +61,7 @@ pub fn remove_tool_provider(#[napi(ts_arg_type = "string")] name: Unknown<'_>) -
 pub fn register_tool(
     env: &Env,
     #[napi(ts_arg_type = "ToolDesc")] desc: Unknown<'_>,
-    #[napi(ts_arg_type = "(args: any, context: any, options: ToolCallOptions) => unknown")]
+    #[napi(ts_arg_type = "(args: any, context: any, options: CallOptions) => unknown")]
     func: Unknown<'_>,
 ) -> Result<Json<ToolDesc>> {
     let func = tool_callback(env, func)?;

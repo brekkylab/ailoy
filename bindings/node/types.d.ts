@@ -120,8 +120,17 @@ export interface ToolCall {
   args: Value
 }
 
+/** One call of the model's reply and the result it got, as a turn hook is asked of them. */
+export interface CallResult {
+  call: ToolCall
+  result: Message
+}
+
 /** What `ToolVerdict.allow()` and `ToolVerdict.deny(reason)` make. */
 export type Verdict = 'allow' | { deny: string }
+
+/** What `TurnVerdict.proceed()` and `TurnVerdict.end()` make. */
+export type TurnDecision = 'proceed' | 'end'
 
 /** The last argument of each function of yours that a turn calls. */
 export interface CallOptions {
@@ -129,20 +138,11 @@ export interface CallOptions {
   signal: AbortSignal
 }
 
-/** The last argument of a tool or a hook of yours. */
-export interface ToolCallOptions extends CallOptions {
-  /**
-   * End the turn once every call of the model's reply has its result: the model is not asked again,
-   * and the run ends without a reply. For the function to call before it is done.
-   */
-  endTurn: () => void
-}
-
 /** Whether a call runs: a verdict, or nothing to let it. `context` is the run's, or `null`. */
 export type ToolPreHook = (
   call: ToolCall,
   context: any,
-  options: ToolCallOptions,
+  options: CallOptions,
 ) => Verdict | null | undefined | void | Promise<Verdict | null | undefined | void>
 
 /** The message to use as the call's result, or nothing to keep it. One that throws withholds it. */
@@ -150,8 +150,19 @@ export type ToolPostHook = (
   call: ToolCall,
   result: Message,
   context: any,
-  options: ToolCallOptions,
+  options: CallOptions,
 ) => Message | null | undefined | void | Promise<Message | null | undefined | void>
+
+/**
+ * Whether the turn goes on: a verdict, or nothing to ask the model again. Asked each time every call
+ * of the model's reply has its result, so any number of times in a turn. One that throws ends the
+ * turn with an error.
+ */
+export type TurnHook = (
+  results: Array<CallResult>,
+  context: any,
+  options: CallOptions,
+) => TurnDecision | null | undefined | void | Promise<TurnDecision | null | undefined | void>
 
 export type ThinkingEffort = 'low' | 'medium' | 'high'
 

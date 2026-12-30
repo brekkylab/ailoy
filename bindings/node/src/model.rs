@@ -205,7 +205,7 @@ impl InferLangModel for JsModel {
         options: &LangModelOptions,
     ) -> BoxFuture<'static, anyhow::Result<MessageOutput>> {
         let infer = self.infer.clone();
-        let (call, abort) = call_options(None);
+        let (call, abort) = call_options();
         let args = infer_args_of(messages, tools, options, call);
         Box::pin(async move {
             let called = infer.call_async_catch(args);
@@ -224,7 +224,7 @@ impl InferLangModel for JsModel {
         let Some(infer_stream) = self.infer_stream.clone() else {
             return ailoy::model::stream_infer_output(self.infer(messages, tools, options));
         };
-        let (call, abort) = call_options(None);
+        let (call, abort) = call_options();
         let args = infer_args_of(messages, tools, options, call);
         async_stream::try_stream! {
             // A model that failed is done.

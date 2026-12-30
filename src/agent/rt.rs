@@ -20,8 +20,9 @@ use crate::{
     message::{Delta as _, FinishReason, Message, MessageDeltaOutput, MessageOutput, Part, Role},
     model::{InferLangModel, LangModelOptions, RequestRefused, create_lang_model},
     tool::{
-        CancellationToken, ToolCall, ToolDesc, ToolEnv, ToolFunc, ToolPostHook, ToolPreHook,
-        ToolVerdict, Turn, create_tool, r#impl::get_web_search_tool_factory, tool_error,
+        CallResult, CancellationToken, ToolCall, ToolDesc, ToolEnv, ToolFunc, ToolPostHook,
+        ToolPreHook, ToolVerdict, TurnHook, TurnVerdict, create_tool,
+        r#impl::get_web_search_tool_factory, tool_error,
     },
 };
 
@@ -48,11 +49,15 @@ pub struct Agent {
     tools: HashMap<String, ToolFunc>,
 
     /// Asked, in order, whether each tool call runs; the first to deny stops it. These and the
-    /// post-hooks are the agent's own, so they hold when `state` is replaced.
+    /// hooks below are the agent's own, so they hold when `state` is replaced.
     tool_pre_hooks: Vec<Arc<dyn ToolPreHook>>,
 
     /// Each tool result passes through these, in order, before it reaches the history.
     tool_post_hooks: Vec<Arc<dyn ToolPostHook>>,
+
+    /// Asked, in order, whether the turn goes on once a reply's calls have their results; the first
+    /// to end it does.
+    turn_hooks: Vec<Arc<dyn TurnHook>>,
 
     pub state: AgentState,
 
@@ -139,6 +144,7 @@ impl Agent {
             tools,
             tool_pre_hooks: std::mem::take(&mut state.tool_pre_hooks),
             tool_post_hooks: std::mem::take(&mut state.tool_post_hooks),
+            turn_hooks: std::mem::take(&mut state.turn_hooks),
             state,
             context_manager: None,
         })
@@ -196,7 +202,7 @@ impl Agent {
     /// in it, `query` is taken back out of the history, so the agent can be run again. What
     /// the model's API refuses in a tool result goes back to the model as an error saying so,
     /// once per batch. A reply the model's output limit cut short is yielded and then ends the
-    /// turn with an error.
+    /// turn with an error. A [`TurnHook`] may end the turn after the tool results, without a reply.
     pub fn run(
         &mut self,
         query: impl Into<Message>,
@@ -263,14 +269,13 @@ impl Agent {
                     break;
                 }
 
-                let turn = Turn::default();
-                let mut results = self.call_tools(calls, context.clone(), turn.clone());
+                let mut results = self.call_tools(calls, context.clone());
                 while let Some(message) = results.next().await {
                     let message = message?;
                     self.state.history.push(message.clone());
                     yield tool_output(message);
                 }
-                if turn.is_ended() {
+                if self.turn_verdict(context.as_deref()).await? == TurnVerdict::End {
                     break;
                 }
             }
@@ -358,14 +363,13 @@ impl Agent {
                     break;
                 }
 
-                let turn = Turn::default();
-                let mut results = self.call_tools(calls, context.clone(), turn.clone());
+                let mut results = self.call_tools(calls, context.clone());
                 while let Some(message) = results.next().await {
                     let message = message?;
                     self.state.history.push(message.clone());
                     yield tool_output(message).into();
                 }
-                if turn.is_ended() {
+                if self.turn_verdict(context.as_deref()).await? == TurnVerdict::End {
                     break;
                 }
             }
@@ -388,6 +392,34 @@ impl Agent {
         self.manage_context();
     }
 
+    /// Whether the turn goes on from the tool results that end the history.
+    async fn turn_verdict(
+        &self,
+        context: Option<&(dyn Any + Send + Sync)>,
+    ) -> anyhow::Result<TurnVerdict> {
+        if self.turn_hooks.is_empty() {
+            return Ok(TurnVerdict::Proceed);
+        }
+        let results = last_results(&self.state.history);
+        let cancellation = CancellationToken::new();
+        let stopped = cancellation.clone().drop_guard();
+        let env =
+            ToolEnv::new(self.state.sandbox.as_ref(), context).with_cancellation(&cancellation);
+        let mut verdict = Ok(TurnVerdict::Proceed);
+        for hook in &self.turn_hooks {
+            let asked = AssertUnwindSafe(async { hook.after_calls(&results, env).await });
+            verdict = match asked.catch_unwind().await {
+                Ok(verdict) => verdict.context("a turn hook failed"),
+                Err(_) => Err(anyhow::anyhow!("a turn hook panicked")),
+            };
+            if !matches!(verdict, Ok(TurnVerdict::Proceed)) {
+                break;
+            }
+        }
+        stopped.disarm();
+        verdict
+    }
+
     /// Connects this agent's browser now rather than on its first use. This is when the browser
     /// asks the person, so call it while they are at their screen. A no-op once connected.
     pub async fn start_browser(&mut self) -> anyhow::Result<()> {
@@ -405,7 +437,6 @@ impl Agent {
         &self,
         calls: Vec<Part>,
         context: Option<Arc<dyn Any + Send + Sync>>,
-        turn: Turn,
     ) -> BoxStream<'static, anyhow::Result<Message>> {
         let sandbox = self.state.sandbox.clone();
         let pre_hooks = self.tool_pre_hooks.clone();
@@ -422,7 +453,6 @@ impl Agent {
                     tool,
                     sandbox.clone(),
                     context.clone(),
-                    turn.clone(),
                     pre_hooks.clone(),
                     post_hooks.clone(),
                 )
@@ -431,6 +461,22 @@ impl Agent {
             .map(Ok)
             .boxed()
     }
+}
+
+/// The calls the last assistant message of `history` makes, in its order, each with its result.
+fn last_results(history: &[Message]) -> Vec<CallResult> {
+    let Some(at) = history.iter().rposition(|m| m.role == Role::Assistant) else {
+        return Vec::new();
+    };
+    let (calls, results) = (history[at].tool_calls.iter().flatten(), &history[at + 1..]);
+    calls
+        .filter_map(Part::as_function)
+        .filter_map(|(id, name, args)| {
+            let result = results.iter().find(|m| m.id.as_deref() == Some(id))?;
+            let call = ToolCall::new(id, name, args.clone());
+            Some(CallResult::new(call, result.clone()))
+        })
+        .collect()
 }
 
 /// The tool calls `output` stops at; empty when the model has answered.
@@ -589,16 +635,13 @@ async fn call_tool(
     tool: Option<ToolFunc>,
     sandbox: Option<Sandbox>,
     context: Option<Arc<dyn Any + Send + Sync>>,
-    turn: Turn,
     pre_hooks: Vec<Arc<dyn ToolPreHook>>,
     post_hooks: Vec<Arc<dyn ToolPostHook>>,
 ) -> Message {
     let call = ToolCall::new(id.clone(), name.clone(), args.clone());
     let cancellation = CancellationToken::new();
     let stopped = cancellation.clone().drop_guard();
-    let env = ToolEnv::new(sandbox.as_ref(), context.as_deref())
-        .with_cancellation(&cancellation)
-        .with_turn(&turn);
+    let env = ToolEnv::new(sandbox.as_ref(), context.as_deref()).with_cancellation(&cancellation);
     let mut message = match refusal(&pre_hooks, &call, env).await {
         Some(reason) => tool_error(
             id.clone(),
@@ -732,6 +775,7 @@ mod tests {
     use std::{collections::VecDeque, sync::Mutex as StdMutex};
 
     use futures::{
+        TryStreamExt as _,
         future::BoxFuture,
         stream::{self, BoxStream},
     };
@@ -1297,51 +1341,48 @@ mod tests {
         );
     }
 
-    /// Ends the turn from the hook its context names, denying the call from a pre-hook.
-    struct Ends;
+    /// A turn hook from a closure over the results and the env.
+    struct AfterCalls<F>(F);
 
-    impl ToolPreHook for Ends {
-        fn before(&self, call: &ToolCall, env: ToolEnv<'_>) -> BoxFuture<'static, ToolVerdict> {
-            let ends = call.name == "quick" && env.context::<&str>() == Some(&"pre");
-            let turn = env.turn();
-            Box::pin(async move {
-                if !ends {
-                    return ToolVerdict::Allow;
-                }
-                turn.end();
-                ToolVerdict::Deny("enough".to_owned())
-            })
-        }
-    }
-
-    impl ToolPostHook for Ends {
-        fn after(
+    impl<F> TurnHook for AfterCalls<F>
+    where
+        F: Fn(&[CallResult], ToolEnv<'_>) -> anyhow::Result<TurnVerdict> + Send + Sync,
+    {
+        fn after_calls(
             &self,
-            call: &ToolCall,
-            result: Message,
+            results: &[CallResult],
             env: ToolEnv<'_>,
-        ) -> BoxFuture<'static, Message> {
-            if call.name == "quick" && env.context::<&str>() == Some(&"post") {
-                env.turn().end();
-            }
-            Box::pin(std::future::ready(result))
+        ) -> BoxFuture<'static, anyhow::Result<TurnVerdict>> {
+            Box::pin(std::future::ready((self.0)(results, env)))
         }
     }
 
+    /// Runs one turn with `context`, and gives its error if it failed.
+    async fn drive(
+        agent: &mut Agent,
+        stream: bool,
+        context: Arc<dyn Any + Send + Sync>,
+    ) -> anyhow::Result<()> {
+        match stream {
+            false => {
+                agent
+                    .run_with_ctx("go", context)
+                    .try_for_each(async |_| Ok(()))
+                    .await
+            }
+            true => {
+                agent
+                    .run_stream_with_ctx("go", context)
+                    .try_for_each(async |_| Ok(()))
+                    .await
+            }
+        }
+    }
+
+    /// The hook is asked after each batch, with every result as the history has it in the order of
+    /// the calls, and its verdict decides whether the model is asked again.
     #[tokio::test]
-    async fn test_a_tool_or_a_hook_ends_the_turn_once_every_call_has_its_result() {
-        set_tool_provider(
-            "quick",
-            ToolProvider::from(ToolFunc::new(|_args, id, env: ToolEnv<'_>| {
-                if env.context::<&str>() == Some(&"tool") {
-                    env.turn().end();
-                }
-                stream::once(std::future::ready(tool_output(
-                    Message::new(Role::Tool).with_id(id),
-                )))
-                .boxed()
-            })),
-        );
+    async fn test_a_turn_hook_ends_the_turn_once_every_call_has_its_result() {
         set_tool_provider(
             "slow",
             ToolProvider::from(tool_func!(async |_args: Value| -> Value {
@@ -1349,52 +1390,104 @@ mod tests {
                 Value::string("slow is over")
             })),
         );
-        let both = || calls(&[("c1", "quick"), ("c2", "slow")]);
         for stream in [false, true] {
-            for by in ["tool", "pre", "post"] {
-                let script = [both(), answer("after")];
-                let (model, spec) = scripted(&format!("test-agent-ends-{by}-{stream}"), script);
-                let spec = ["quick", "slow"].into_iter().fold(spec, |spec, name| {
-                    spec.tool(ToolDescBuilder::new(name).build())
-                });
-                let state = AgentState::new()
-                    .with_tool_pre_hook(Arc::new(Ends))
-                    .with_tool_post_hook(Arc::new(Ends));
-                let mut agent = Agent::try_with_state(spec, state).await.unwrap();
+            let script = [
+                calls(&[("c1", "echo")]),
+                calls(&[("c2", "slow"), ("c3", "echo")]),
+                answer("after"),
+            ];
+            let (model, spec) = scripted(&format!("test-agent-turn-hook-{stream}"), script);
+            let mut agent = crate::agent::AgentBuilder::new(spec.model)
+                .tools(spec.tools)
+                .tool(ToolDescBuilder::new("slow").build())
+                .tool_post_hook(Arc::new(After(|mut result: Message| {
+                    result.contents.push(Part::text("[after]"));
+                    result
+                })))
+                .turn_hook(Arc::new(AfterCalls(
+                    |results: &[CallResult], env: ToolEnv<'_>| {
+                        let asked = env.context::<StdMutex<Vec<Vec<CallResult>>>>().unwrap();
+                        asked.lock().unwrap().push(results.to_vec());
+                        let ends = results.iter().any(|r| r.call.name == "slow");
+                        Ok(if ends {
+                            TurnVerdict::End
+                        } else {
+                            TurnVerdict::Proceed
+                        })
+                    },
+                )))
+                .build()
+                .await
+                .unwrap();
 
-                let context: Arc<dyn Any + Send + Sync> = Arc::new(by);
-                let failed = match stream {
-                    false => {
-                        agent
-                            .run_with_ctx("go", context)
-                            .any(async |o| o.is_err())
-                            .await
-                    }
-                    true => {
-                        agent
-                            .run_stream_with_ctx("go", context)
-                            .any(async |o| o.is_err())
-                            .await
-                    }
-                };
-                assert!(!failed);
+            let asked = Arc::new(StdMutex::new(Vec::<Vec<CallResult>>::new()));
+            drive(&mut agent, stream, asked.clone()).await.unwrap();
+            assert_eq!(model.seen.lock().unwrap().len(), 2);
+            assert_eq!(
+                roles(&agent.history()[agent.history().len() - 3..]),
+                [Role::Assistant, Role::Tool, Role::Tool]
+            );
+            let ids = |results: &Vec<CallResult>| -> Vec<String> {
+                results.iter().map(|r| r.call.id.clone()).collect()
+            };
+            {
+                let asked = asked.lock().unwrap();
                 assert_eq!(
-                    model.seen.lock().unwrap().len(),
-                    1,
-                    "{by}: the model is not asked again"
+                    asked.iter().map(ids).collect::<Vec<_>>(),
+                    [vec!["c1"], vec!["c2", "c3"]]
                 );
-                let roles: Vec<_> = agent.history().iter().map(|m| m.role.clone()).collect();
-                assert_eq!(
-                    roles[2..],
-                    [Role::Assistant, Role::Tool, Role::Tool],
-                    "{by}"
-                );
-                let over = Part::value(Value::string("slow is over"));
-                assert!(agent.history().iter().any(|m| m.contents.contains(&over)));
-
-                agent.run("go on").count().await;
-                assert_eq!(text_of(agent.history().last().unwrap()), "after");
+                let slow = &asked[1][0].result;
+                assert_eq!(slow.id.as_deref(), Some("c2"));
+                assert_eq!(slow.contents[0], Part::value(Value::string("slow is over")));
+                assert_eq!(text_of(slow), "[after]");
             }
+
+            // The next turn continues from the results, and a reply without calls asks no hook.
+            drive(&mut agent, stream, asked.clone()).await.unwrap();
+            assert_eq!(text_of(agent.history().last().unwrap()), "after");
+            assert_eq!(asked.lock().unwrap().len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_the_first_turn_hook_to_end_the_turn_or_fail_is_the_last_asked() {
+        suppress_panics!();
+        type Say = fn() -> anyhow::Result<TurnVerdict>;
+        let cases: [(&str, Say, Option<&str>); 3] = [
+            ("end", || Ok(TurnVerdict::End), None),
+            (
+                "fail",
+                || anyhow::bail!("no budget"),
+                Some("a turn hook failed: no budget"),
+            ),
+            ("panic", || panic!("boom"), Some("a turn hook panicked")),
+        ];
+        for (case, say, error) in cases {
+            let script = [calls(&[("c1", "echo")]), answer("after")];
+            let (model, spec) = scripted(&format!("test-agent-turn-hooks-{case}"), script);
+            let asked = Arc::new(StdMutex::new(Vec::new()));
+            let hook = |name: &'static str, say: Say| {
+                let asked = asked.clone();
+                Arc::new(AfterCalls(move |_: &[CallResult], _: ToolEnv<'_>| {
+                    asked.lock().unwrap().push(name);
+                    say()
+                }))
+            };
+            let state = AgentState::new()
+                .with_turn_hook(hook("first", || Ok(TurnVerdict::Proceed)))
+                .with_turn_hook(hook("second", say))
+                .with_turn_hook(hook("third", || Ok(TurnVerdict::Proceed)));
+            let mut agent = Agent::try_with_state(spec, state).await.unwrap();
+
+            let ended = drive(&mut agent, false, Arc::new(())).await;
+            assert_eq!(
+                ended.err().map(|e| format!("{e:#}")).as_deref(),
+                error,
+                "{case}"
+            );
+            assert_eq!(*asked.lock().unwrap(), ["first", "second"], "{case}");
+            assert_eq!(model.seen.lock().unwrap().len(), 1, "{case}");
+            assert_eq!(agent.history().last().unwrap().role, Role::Tool, "{case}");
         }
     }
 

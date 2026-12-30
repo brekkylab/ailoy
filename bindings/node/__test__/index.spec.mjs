@@ -20,6 +20,7 @@ const {
   setLangModelProvider,
   setToolProvider,
   ToolVerdict,
+  TurnVerdict,
 } = ailoy
 const { Client } = virtx
 
@@ -751,6 +752,70 @@ test('a hook reads the context the run was given', async (t) => {
   }
 })
 
+/** One turn of `start` that calls `add`, under `hook` as a turn hook: its error, if any, and the history. */
+async function underTurnHook(t, hook, start = 'run') {
+  const server = await fakeModel()
+  t.after(() => server.close())
+  serve('fake', server)
+  const desc = registerTool(ADD, ({ a, b }) => a + b)
+  const agent = await new AgentBuilder('fake/model').tool(desc).turnHook(hook).build()
+  try {
+    const error = await drain(agent[start]('what is 2 + 3?', { context: { limit: 1 } })).then(() => null, (e) => e)
+    return { error, history: agent.history }
+  } finally {
+    await agent.close()
+  }
+}
+
+test('a turn hook ends the turn once every call has its result', async (t) => {
+  for (const start of ['run', 'runStream']) {
+    for (const verdict of [() => TurnVerdict.end(), async () => TurnVerdict.end()]) {
+      const asked = []
+      const hook = (results, context) => {
+        asked.push({ results, context })
+        return verdict()
+      }
+      const { error, history } = await underTurnHook(t, hook, start)
+      assert.equal(error, null)
+      assert.deepEqual(history.map((m) => m.role), ['user', 'assistant', 'tool'])
+      assert.equal(asked.length, 1)
+      assert.deepEqual(asked[0].context, { limit: 1 })
+      const [{ call, result }] = asked[0].results
+      assert.equal(call.name, ADD.name)
+      assert.deepEqual(call.args, { a: 2, b: 3 })
+      assert.deepEqual(result, history.at(-1))
+    }
+  }
+})
+
+test('a turn goes on unless its hook ends it', async (t) => {
+  for (const verdict of [undefined, null, TurnVerdict.proceed()]) {
+    let asked = 0
+    const hook = () => {
+      asked += 1
+      return verdict
+    }
+    const { error, history } = await underTurnHook(t, hook)
+    assert.equal(error, null)
+    assert.equal(history.at(-1).role, 'assistant')
+    assert.equal(asked, 1) // not of the answer, which calls no tool
+  }
+})
+
+test('a turn hook that fails ends the turn with its error', async (t) => {
+  const fails = [
+    [() => { throw new Error('no budget') }, /a turn hook failed: .*no budget/],
+    [async () => { throw new Error('no budget') }, /a turn hook failed: .*no budget/],
+    ...[true, 'stop', ToolVerdict.allow(), { end: undefined }].map((v) => [() => v, /not a TurnVerdict/]),
+  ]
+  for (const [hook, message] of fails) {
+    const { error, history } = await underTurnHook(t, hook)
+    assert.equal(error?.code, 'AILOY_ERROR')
+    assert.match(error.message, message)
+    assert.equal(history.at(-1).role, 'tool')
+  }
+})
+
 /** One turn under `hook` as a pre-hook: whether `add` ran, and the text of its result, if any. */
 async function gated(t, hook) {
   const server = await fakeModel()
@@ -1007,7 +1072,7 @@ test('return() ends a step under way and aborts what it waits on', { timeout: 20
   const tool = waits()
   await stop(await builder().tool(desc(tool.func)).build(), tool)
 
-  for (const hook of ['toolPreHook', 'toolPostHook']) {
+  for (const hook of ['toolPreHook', 'toolPostHook', 'turnHook']) {
     const waiting = waits()
     await stop(await builder().tool(desc(() => 'x'))[hook](waiting.func).build(), waiting)
   }
@@ -1024,36 +1089,6 @@ test('return() ends a step under way and aborts what it waits on', { timeout: 20
   setLangModelProvider('stopping', () => ({ infer: model.func, inferStream }))
   await stop(await builder().build(), streaming, (a) => a.runStream('go'))
 })
-
-for (const by of ['tool', 'pre-hook', 'post-hook']) {
-  test(`a ${by} ends the turn`, async (t) => {
-    const server = await fakeModel()
-    t.after(() => server.close())
-    serve('fake', server)
-    const add = async ({ a, b }, _context, { endTurn }) => {
-      if (by === 'tool') endTurn()
-      return a + b
-    }
-    const agent = await new AgentBuilder('fake/model')
-      .tool(registerTool(ADD, add))
-      .toolPreHook((_call, _context, { endTurn }) => {
-        if (by !== 'pre-hook') return
-        endTurn()
-        return ToolVerdict.deny('enough')
-      })
-      .toolPostHook((_call, _result, _context, { endTurn }) => {
-        if (by === 'post-hook') endTurn()
-      })
-      .build()
-    try {
-      const outputs = await drain(agent.run('what is 2 + 3?'))
-      assert.deepEqual(outputs.map((o) => o.message.role), ['assistant', 'tool'])
-      assert.equal(agent.history.at(-1).role, 'tool')
-    } finally {
-      await agent.close()
-    }
-  })
-}
 
 test('the signal of a call that was over is not aborted', async (t) => {
   setLangModelProvider('stopping', () => callsOnce('quick'))
