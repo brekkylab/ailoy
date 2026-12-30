@@ -37,7 +37,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     console,
     convert::{Json, from_js, object, options_of, query, string},
-    error::{self, Result, invalid, promise, thrown, unsigned},
+    error::{self, Failure, Result, invalid, promise, thrown, unsigned},
     tool, turn_hook,
 };
 
@@ -497,17 +497,20 @@ pub enum Item {
     Delta(MessageDeltaOutput),
 }
 
+/// What a step of a turn gives.
+pub type Outcome = std::result::Result<Item, Failure>;
+
 /// One turn's stream, from the agent's owned guard: `'static`, so a promise can hold it.
 fn turn(
     agent: Held,
     query: Message,
     mode: Mode,
     context: Option<tool::Context>,
-) -> BoxStream<'static, Result<Item>> {
+) -> BoxStream<'static, Outcome> {
     async_stream::stream! {
         let mut guard = agent.lock_owned().await;
         let Some(agent) = guard.value.as_mut() else {
-            yield Err(closed());
+            yield Err(closed().into());
             return;
         };
         let context = context.map(|c| Arc::new(c) as Arc<dyn Any + Send + Sync>);
@@ -645,7 +648,7 @@ impl JsAgent {
     }
 }
 
-type Stream = OnRuntime<BoxStream<'static, Result<Item>>>;
+type Stream = OnRuntime<BoxStream<'static, Outcome>>;
 
 /// A turn, iterated with `for await`.
 ///
@@ -660,7 +663,7 @@ pub struct JsAgentRun {
 
 impl JsAgentRun {
     /// Iterate `stream`, let go of on `runtime`.
-    pub fn new(stream: BoxStream<'static, Result<Item>>, runtime: Handle) -> Self {
+    pub fn new(stream: BoxStream<'static, Outcome>, runtime: Handle) -> Self {
         JsAgentRun {
             stream: Arc::new(Mutex::new(OnRuntime::new(stream, runtime))),
             closed: CancellationToken::new(),

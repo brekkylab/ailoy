@@ -442,15 +442,18 @@ impl Agent {
         let sandbox = self.state.sandbox.clone();
         let pre_hooks = self.tool_pre_hooks.clone();
         let post_hooks = self.tool_post_hooks.clone();
-        calls
+        let calls: Arc<[ToolCall]> = calls
             .iter()
             .filter_map(Part::as_function)
-            .map(|(id, name, args)| {
+            .map(|(id, name, args)| ToolCall::new(id, name, args.clone()))
+            .collect();
+        (0..calls.len())
+            .map(|i| {
+                let ToolCall { name, .. } = &calls[i];
                 let tool = self.tools.get(name).cloned();
                 call_tool(
-                    id.to_owned(),
-                    name.to_owned(),
-                    args.clone(),
+                    calls.clone(),
+                    i,
                     tool,
                     sandbox.clone(),
                     context.clone(),
@@ -615,19 +618,21 @@ fn restore_results(history: &mut [Message], saved: Vec<Message>) {
 /// result, so the model gets exactly one per call and can recover.
 #[allow(clippy::too_many_arguments)]
 async fn call_tool(
-    id: String,
-    name: String,
-    args: Value,
+    calls: Arc<[ToolCall]>,
+    i: usize,
     tool: Option<ToolFunc>,
     sandbox: Option<Sandbox>,
     context: Option<Arc<dyn Any + Send + Sync>>,
     pre_hooks: Vec<Arc<dyn ToolPreHook>>,
     post_hooks: Vec<Arc<dyn ToolPostHook>>,
 ) -> Message {
-    let call = ToolCall::new(id.clone(), name.clone(), args.clone());
+    let call = calls[i].clone();
+    let ToolCall { id, name, args, .. } = call.clone();
     let cancellation = CancellationToken::new();
     let stopped = cancellation.clone().drop_guard();
-    let env = ToolEnv::new(sandbox.as_ref(), context.as_deref()).with_cancellation(&cancellation);
+    let env = ToolEnv::new(sandbox.as_ref(), context.as_deref())
+        .with_cancellation(&cancellation)
+        .with_calls(&calls);
     let mut message = match refusal(&pre_hooks, &call, env).await {
         Some(reason) => tool_error(
             id.clone(),
@@ -1157,6 +1162,41 @@ mod tests {
         let withheld = "error: a hook failed on the result of 'shot', which is withheld";
         assert_eq!(text_of(&results["c2"]), withheld);
         assert_eq!(images_in(&[results["c2"].clone()]), 0);
+    }
+
+    /// Lets only the first call of a reply run.
+    struct OneAtATime;
+
+    impl ToolPreHook for OneAtATime {
+        fn before(&self, call: &ToolCall, env: ToolEnv<'_>) -> BoxFuture<'static, ToolVerdict> {
+            let ids: Vec<_> = env.calls().iter().map(|c| c.id.as_str()).collect();
+            let verdict = match ids.first() == Some(&call.id.as_str()) {
+                true => ToolVerdict::Allow,
+                false => ToolVerdict::Deny(format!("one of {}", ids.join(" "))),
+            };
+            Box::pin(std::future::ready(verdict))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_a_hook_is_lent_every_call_of_the_reply() {
+        let script = [
+            calls(&[("c1", "echo"), ("c2", "shot"), ("c3", "missing")]),
+            calls(&[("c4", "echo")]),
+            answer("done"),
+        ];
+        let (_model, spec) = scripted("test-agent-calls-of-reply", script);
+        let state = AgentState::new().with_tool_pre_hook(Arc::new(OneAtATime));
+        let mut agent = Agent::try_with_state(spec, state).await.unwrap();
+        agent.run("go").count().await;
+
+        let results = results_by_id(agent.history());
+        for id in ["c1", "c4"] {
+            assert!(results[id].contains("echoed"), "{}", results[id]);
+        }
+        for id in ["c2", "c3"] {
+            assert!(results[id].contains("refused: one of c1 c2 c3"));
+        }
     }
 
     /// Refuses a call when the run's context says so.

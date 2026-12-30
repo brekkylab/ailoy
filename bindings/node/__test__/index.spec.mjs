@@ -562,12 +562,39 @@ test('a removed tool provider no longer builds', async (t) => {
   await assert.rejects(new AgentBuilder('tooled/x').tool(desc).build(), { message: /fleeting/ })
 })
 
-test('a factory that throws fails the build', async (t) => {
+// What `promise` is rejected with.
+const rejection = (promise) => promise.then(() => assert.fail('it did not reject'), (e) => e)
+
+test('a factory that throws fails the build with its error', async (t) => {
+  const error = new RangeError('no models today')
   setLangModelProvider('broken', () => {
-    throw new Error('no models today')
+    throw error
   })
   t.after(() => removeLangModelProvider('broken'))
-  await assert.rejects(new AgentBuilder('broken/x').build(), { message: /no models today/ })
+  assert.equal(await rejection(new AgentBuilder('broken/x').build()), error)
+})
+
+test("a model of the program's own that fails ends the turn with its error", async (t) => {
+  t.after(() => removeLangModelProvider('broken'))
+  const error = Object.assign(new RangeError('rate limit'), { code: 'SLOW_DOWN' })
+  const fail = () => {
+    throw error
+  }
+  const infer = () => {}
+  const failing = [
+    ['run', { infer: fail }],
+    ['run', { infer: async () => fail() }],
+    ['runStream', { infer, inferStream: fail }],
+    ['runStream', { infer, inferStream: async function* () { fail() } }], // prettier-ignore
+  ]
+  for (const [start, model] of failing) {
+    setLangModelProvider('broken', () => model)
+    const agent = await new AgentBuilder('broken/x').build()
+    assert.equal(await rejection(drain(agent[start]('hi'))), error)
+  }
+  setLangModelProvider('broken', () => ({ infer: () => ({ message: 1 }) }))
+  const agent = await new AgentBuilder('broken/x').build()
+  assert.equal((await rejection(drain(agent.run('hi')))).code, 'AILOY_ERROR')
 })
 
 // ---- the caller's sandbox, against the server virtx starts by default ---------------------
@@ -817,10 +844,21 @@ test('a turn goes on unless its hook ends it', async (t) => {
   }
 })
 
-test('a turn hook that fails ends the turn with its error', async (t) => {
+test('a turn hook that throws ends the turn with its error', async (t) => {
+  // The second is a `DOMException`, as of a `fetch` that timed out.
+  for (const thrown of [new RangeError('no budget'), AbortSignal.abort().reason]) {
+    for (const hook of [() => { throw thrown }, async () => { throw thrown }]) { // prettier-ignore
+      const { error, history } = await underTurnHook(t, hook)
+      assert.equal(error, thrown)
+      assert.equal(history.at(-1).role, 'tool')
+    }
+  }
+})
+
+test('a turn hook that throws no Error, or returns no verdict, ends the turn with ours', async (t) => {
   const fails = [
-    [() => { throw new Error('no budget') }, /a turn hook failed: .*no budget/],
-    [async () => { throw new Error('no budget') }, /a turn hook failed: .*no budget/],
+    [() => { throw 'no budget' }, /a turn hook failed: .*no budget/],
+    [async () => { throw 'no budget' }, /a turn hook failed: .*no budget/],
     ...[true, 'end', ToolVerdict.allow(), { ends: true }, Object.create(TurnVerdict.prototype)].map((v) => [() => v, /not a TurnVerdict/]),
   ]
   for (const [hook, message] of fails) {
@@ -1106,6 +1144,57 @@ const stop = async (agent, waiting, start = (a) => a.run('go')) => {
   assert.equal((await run.next()).done, true)
   assert.equal(agent.history[0].role, 'user')
 }
+
+test('a pre-hook is given every call of the reply', async (t) => {
+  const replies = [['first', 'second'], ['second'], []]
+  const infer = () => {
+    const tool_calls = replies
+      .shift()
+      .map((name, i) => ({ type: 'function', id: `c${i}`, function: { name, arguments: { i } } }))
+    const type = tool_calls.length ? 'tool_call' : 'stop'
+    return { message: { role: 'assistant', contents: [], tool_calls }, finish_reason: { type } }
+  }
+  setLangModelProvider('twice', () => ({ infer }))
+  t.after(() => removeLangModelProvider('twice'))
+  const ran = []
+  const seen = []
+  const builder = new AgentBuilder('twice/m').toolPreHook((call, _context, { signal, calls }) => {
+    assert.equal(signal.aborted, false)
+    seen.push(calls)
+    if (call.id !== calls[0].id) return ToolVerdict.deny('one at a time')
+  })
+  for (const name of ['first', 'second']) {
+    builder.tool(registerTool({ name, parameters: { type: 'object' } }, () => ran.push(name)))
+  }
+  await drain((await builder.build()).run('go'))
+  assert.deepEqual(ran, ['first', 'second'])
+  const first = { id: 'c0', name: 'first', args: { i: 0 } }
+  const second = { id: 'c1', name: 'second', args: { i: 1 } }
+  assert.deepEqual(seen, [[first, second], [first, second], [{ ...second, id: 'c0', args: { i: 0 } }]])
+})
+
+test('the model is told the message of whatever a tool throws', async (t) => {
+  setLangModelProvider('throwing', () => callsOnce('throws'))
+  t.after(() => removeLangModelProvider('throwing'))
+  const nameless = Object.create(null)
+  const throws = [
+    [new TypeError('no such city'), 'no such city'],
+    // Its message is a getter, as is that of what a `fetch` that timed out throws.
+    [new DOMException('took too long', 'TimeoutError'), 'took too long'],
+    ['no such city', 'no such city'],
+    [404, '404'],
+    [undefined, 'undefined'],
+    [nameless, ''],
+  ]
+  for (const [thrown, message] of throws) {
+    for (const func of [() => { throw thrown }, async () => { throw thrown }]) { // prettier-ignore
+      const desc = registerTool({ name: 'throws', parameters: { type: 'object' } }, func)
+      const outputs = await drain((await new AgentBuilder('throwing/m').tool(desc).build()).run('go'))
+      assert.deepEqual(outputs[1].message.contents, [{ type: 'text', text: `error: ${message}` }])
+      assert.equal(outputs.length, 3)
+    }
+  }
+})
 
 test('return() ends a step under way and aborts what it waits on', { timeout: 20000 }, async (t) => {
   setLangModelProvider('stopping', () => callsOnce('slow'))

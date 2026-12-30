@@ -496,14 +496,47 @@ async def test_a_custom_provider_may_hand_back_a_built_in_model():
     ailoy.remove_lang_model_provider("alias")
 
 
-async def test_a_factory_that_raises_fails_the_build():
+class Raised(Exception):
+    """An error of the program's own."""
+
+
+async def test_a_factory_that_raises_fails_the_build_with_its_error():
+    error = Raised("no models today")
+
     def factory(org, name):
-        raise RuntimeError("no models today")
+        raise error
 
     ailoy.set_lang_model_provider("broken", factory)
-    with pytest.raises(AiloyError, match="no models today"):
+    with pytest.raises(Raised) as raised:
         await AgentBuilder("broken/x").build()
+    assert raised.value is error
     ailoy.remove_lang_model_provider("broken")
+
+
+@pytest.mark.parametrize("start", ["run", "run_stream"])
+async def test_a_model_of_the_programs_own_that_fails_ends_the_turn_with_its_error(start):
+    error = Raised("rate limit")
+
+    class Broken:
+        async def infer(self, messages, tools, options):
+            raise error
+
+    class Wrong:
+        async def infer(self, messages, tools, options):
+            return {"message": 1}
+
+    try:
+        ailoy.set_lang_model_provider("broken", lambda org, name: Broken())
+        agent = await AgentBuilder("broken/x").build()
+        with pytest.raises(Raised) as raised:
+            await drain(getattr(agent, start)("hi"))
+        assert raised.value is error
+        ailoy.set_lang_model_provider("broken", lambda org, name: Wrong())
+        agent = await AgentBuilder("broken/x").build()
+        with pytest.raises(AiloyError, match="not a message output"):
+            await drain(getattr(agent, start)("hi"))
+    finally:
+        ailoy.remove_lang_model_provider("broken")
 
 
 def test_a_provider_is_a_backend_or_a_factory():
@@ -650,6 +683,41 @@ async def gated(hook):
     agent = await AgentBuilder(MODEL).tool(tool("weather", weather)).tool_pre_hook(hook).build()
     said = texts(await run(agent, 'weather {"city": "Paris"}'))
     return bool(ran), said
+
+
+async def test_a_pre_hook_with_a_calls_parameter_is_given_every_call_of_the_reply():
+    class Twice:
+        def __init__(self):
+            self.replies = [["first", "second"], ["second"], []]
+
+        async def infer(self, messages, tools, options):
+            calls = [
+                {"type": "function", "id": f"c{i}", "function": {"name": name, "arguments": {"city": "a"}}}
+                for i, name in enumerate(self.replies.pop(0))
+            ]
+            message = {"role": "assistant", "contents": [], "tool_calls": calls}
+            return {"message": message, "finish_reason": {"type": "tool_call" if calls else "stop"}}
+
+    ran, seen = [], []
+
+    def first_only(call, context, calls):
+        seen.append((call["name"], [(c["id"], c["name"], c["args"]) for c in calls]))
+        if call["id"] != calls[0]["id"]:
+            return ToolVerdict.deny("one at a time")
+
+    ailoy.set_lang_model_provider("twice", lambda org, name: Twice())
+    try:
+        builder = AgentBuilder("twice/m").tool_pre_hook(lambda call, context: None).tool_pre_hook(first_only)
+        for name in ["first", "second"]:
+            builder.tool(tool(name, lambda city, name=name: ran.append(name)))
+        agent = await builder.build()
+        await drain(agent.run("go"))
+    finally:
+        ailoy.remove_lang_model_provider("twice")
+    assert ran == ["first", "second"]
+    both = [("c0", "first", {"city": "a"}), ("c1", "second", {"city": "a"})]
+    assert sorted(seen[:2]) == [("first", both), ("second", both)]
+    assert seen[2] == ("second", [("c0", "second", {"city": "a"})])
 
 
 async def test_a_pre_hook_that_denies_raises_or_returns_anything_else_refuses_the_call():
@@ -834,21 +902,42 @@ async def test_a_turn_goes_on_unless_its_hook_ends_it(verdict):
     assert contexts == [None]
 
 
-async def test_a_turn_hook_that_fails_ends_the_turn_with_its_error():
+async def test_a_turn_hook_that_raises_ends_the_turn_with_its_error():
+    error = Raised("no budget")
+
     def raises(messages, context):
-        raise RuntimeError("no budget")
+        raise error
 
     async def raises_later(messages, context):
-        raise RuntimeError("no budget")
+        raise error
 
-    for hook, error in [
-        (raises, "a turn hook failed: RuntimeError: no budget"),
-        (raises_later, "a turn hook failed: RuntimeError: no budget"),
-        (lambda messages, context: True, "a turn hook returns"),
-        (lambda messages, context: ToolVerdict.allow(), "a turn hook returns"),
-    ]:
+    for hook in [raises, raises_later]:
         agent = await AgentBuilder(MODEL).tool(tool("weather", lambda city: "sunny")).turn_hook(hook).build()
-        with pytest.raises(AiloyError, match=error):
+        with pytest.raises(Raised) as raised:
+            await run(agent, 'weather {"city": "Paris"}')
+        assert raised.value is error
+        assert agent.history[-1]["role"] == "tool"
+
+
+async def test_a_turn_hooks_error_is_not_taken_for_the_loops_own():
+    async def raises(messages, context):
+        raise context
+
+    # Raised as they are, these would end the loop quietly, or look like its task was cancelled.
+    for error, message in [
+        (StopAsyncIteration("over"), "a turn hook failed: .*over"),
+        (asyncio.CancelledError("over"), "a turn hook failed: .*over"),
+    ]:
+        agent = await AgentBuilder(MODEL).tool(tool("weather", lambda city: "sunny")).turn_hook(raises).build()
+        with pytest.raises(AiloyError, match=message):
+            await soon(drain(agent.run('weather {"city": "Paris"}', context=error)))
+
+
+async def test_a_turn_hook_that_returns_no_verdict_ends_the_turn():
+    for verdict in [True, ToolVerdict.allow()]:
+        hook = lambda messages, context: verdict  # noqa: B023, E731
+        agent = await AgentBuilder(MODEL).tool(tool("weather", lambda city: "sunny")).turn_hook(hook).build()
+        with pytest.raises(AiloyError, match="a turn hook returns"):
             await run(agent, 'weather {"city": "Paris"}')
         assert agent.history[-1]["role"] == "tool"
 
@@ -891,6 +980,126 @@ async def test_aclose_ends_a_step_under_way_and_cancels_its_tool():
     assert len(await soon(outputs)) == 1
     assert [m["role"] for m in agent.history] == ["user", "assistant"]
     assert await soon(drain(run)) == []
+
+
+class Tidies:
+    """An async callable that never returns, and takes a moment to clean up when cancelled."""
+
+    def __init__(self):
+        self.called, self.tidied = asyncio.Event(), False
+
+    async def __call__(self, *args, **kwargs):
+        self.called.set()
+        try:
+            await asyncio.sleep(60)
+        finally:
+            await asyncio.sleep(0.05)
+            self.tidied = True
+
+
+@pytest.mark.parametrize("where", ["tool", "tool_pre_hook", "tool_post_hook", "turn_hook", "model", "stream"])
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_aclose_waits_until_what_it_cancelled_is_over(where, cancel):
+    tidies = Tidies()
+
+    class Model:
+        async def infer(self, messages, tools, options):
+            await tidies()
+
+        async def infer_stream(self, messages, tools, options):
+            yield {"delta": {"role": "assistant", "contents": [], "tool_calls": []}}
+            await tidies()
+
+    ailoy.set_lang_model_provider("tidying", lambda org, name: Model())
+    try:
+        builder = AgentBuilder("tidying/m" if where in ("model", "stream") else MODEL)
+        builder.tool(tool("quick", tidies if where == "tool" else lambda city: city))
+        if where.endswith("hook"):
+            getattr(builder, where)(tidies)
+        agent = await builder.build()
+        query = 'quick {"city": "a"}'
+        turn = agent.run_stream(query) if where == "stream" else agent.run(query)
+        outputs = asyncio.create_task(drain(turn))
+        await soon(tidies.called.wait())
+        if cancel:
+            outputs.cancel()
+            await asyncio.wait([outputs])
+        await soon(turn.aclose())
+        assert tidies.tidied
+        await asyncio.wait([outputs])
+    finally:
+        ailoy.remove_lang_model_provider("tidying")
+
+
+async def test_aclose_waits_for_a_generator_left_at_a_yield_to_close():
+    closed = []
+
+    class Model:
+        async def infer_stream(self, messages, tools, options):
+            try:
+                yield {"delta": {"role": "assistant", "contents": [], "tool_calls": []}}
+                yield {"delta": {"contents": [], "tool_calls": []}, "finish_reason": {"type": "stop"}}
+            finally:
+                await asyncio.sleep(0.05)
+                closed.append(True)
+
+    ailoy.set_lang_model_provider("tidying", lambda org, name: Model())
+    try:
+        turn = (await AgentBuilder("tidying/m").build()).run_stream("go")
+        await soon(turn.__anext__())
+        await soon(turn.aclose())
+        assert closed == [True]
+    finally:
+        ailoy.remove_lang_model_provider("tidying")
+
+
+async def test_a_tool_may_close_its_own_turn():
+    closing = []
+
+    async def leave(city):
+        closing.append(asyncio.current_task())
+        await turn.aclose()
+
+    agent = await AgentBuilder(MODEL).tool(tool("leave", leave)).build()
+    turn = agent.run('leave {"city": "a"}')
+    assert len(await soon(drain(turn))) == 1
+    await asyncio.wait(closing, timeout=5)
+    assert closing[0].done()
+
+
+@pytest.mark.parametrize("own_task", [False, True])
+async def test_tools_may_close_their_turn_as_they_clean_up(own_task):
+    called, closed = [asyncio.Event(), asyncio.Event()], []
+
+    class Both:
+        async def infer(self, messages, tools, options):
+            calls = [
+                {"type": "function", "id": f"c{i}", "function": {"name": "closes", "arguments": {"city": i}}}
+                for i in range(2)
+            ]
+            message = {"role": "assistant", "contents": [], "tool_calls": calls}
+            return {"message": message, "finish_reason": {"type": "tool_call"}}
+
+    async def closes(city):
+        called[city].set()
+        try:
+            await asyncio.sleep(60)
+        finally:
+            closing = turn.aclose()
+            await (asyncio.create_task(closing) if own_task else closing)
+            closed.append(city)
+
+    ailoy.set_lang_model_provider("both", lambda org, name: Both())
+    try:
+        turn = (await AgentBuilder("both/m").tool(tool("closes", closes)).build()).run("go")
+        outputs = asyncio.create_task(drain(turn))
+        for event in called:
+            await soon(event.wait())
+        await soon(turn.aclose())
+        assert sorted(closed) == [0, 1]
+        await outputs
+    finally:
+        ailoy.remove_lang_model_provider("both")
 
 
 async def test_cancelling_the_task_that_iterates_a_turn_ends_the_turn():

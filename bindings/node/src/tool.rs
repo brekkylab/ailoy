@@ -34,7 +34,7 @@ use napi_derive::napi;
 use crate::{
     abort::{CallOptions, call_options},
     convert::Json,
-    error,
+    error::{self, MessageOf},
 };
 
 /// Called with [`ToolArgs`] (not error-first). Threadsafe because a JavaScript function runs
@@ -109,10 +109,10 @@ pub enum Returned<T: FromNapiValue + Send + 'static> {
 
 impl<T: FromNapiValue + Send + 'static> Returned<T> {
     /// The result, once a promise of it settles.
-    pub async fn settle(self) -> Result<T, String> {
+    pub async fn settle(self) -> napi::Result<T> {
         match self {
             Returned::Ready(value) => Ok(value),
-            Returned::Pending(promise) => promise.await.map_err(reason),
+            Returned::Pending(promise) => promise.await,
         }
     }
 }
@@ -129,17 +129,23 @@ impl<T: FromNapiValue + Send + 'static> FromNapiValue for Returned<T> {
     }
 }
 
-pub fn tool_func(func: Callback) -> ToolFunc {
-    let func = Arc::new(func);
+pub fn tool_func(func: Callback, message_of: MessageOf) -> ToolFunc {
+    let func = Arc::new((func, message_of));
     ToolFunc::new(move |args, id, env| {
         let func = func.clone();
         let context = env.context::<Context>().cloned();
         stream::once(async move {
+            let (func, message_of) = &*func;
             let (options, abort) = call_options();
-            let result = call(&func, ToolArgs(args, context, options)).await;
+            let result = call(func, ToolArgs(args, context, options)).await;
             abort.done();
-            let contents =
-                result.unwrap_or_else(|error| vec![Part::text(format!("error: {error}"))]);
+            let contents = match result {
+                Ok(contents) => contents,
+                Err(error) => {
+                    let message = message_of.read(error).await;
+                    vec![Part::text(format!("error: {message}"))]
+                }
+            };
             MessageOutput {
                 message: Message::new(Role::Tool).with_contents(contents).with_id(id),
                 finish_reason: FinishReason::Stop {},
@@ -150,23 +156,9 @@ pub fn tool_func(func: Callback) -> ToolFunc {
     })
 }
 
-async fn call(func: &Callback, args: ToolArgs) -> Result<Vec<Part>, String> {
-    func.call_async_catch(args)
-        .await
-        .map_err(reason)?
-        .settle()
-        .await
-        .map(|result| result.0)
-}
-
-/// The error's own message. A rejection comes back wrapped once more, as
-/// `"GenericFailure, <message>"`, which is napi's bookkeeping rather than the tool's.
-pub fn reason(error: napi::Error) -> String {
-    let reason = error.reason.as_str();
-    reason
-        .strip_prefix("GenericFailure, ")
-        .unwrap_or(reason)
-        .to_string()
+async fn call(func: &Callback, args: ToolArgs) -> napi::Result<Vec<Part>> {
+    let result = func.call_async_catch(args).await?.settle().await?;
+    Ok(result.0)
 }
 
 /// The run's context, which `run` and `runStream` were given, as the text `JSON.stringify` makes of
@@ -296,11 +288,23 @@ impl<T: Verdict> FromNapiValue for Said<T> {
     }
 }
 
+/// The last argument of a pre-hook: [`CallOptions`], and as `calls` every call of the reply.
+pub struct PreHookOptions(CallOptions, Vec<ToolCall>);
+
+impl ToNapiValue for PreHookOptions {
+    unsafe fn to_napi_value(env: sys::napi_env, val: Self) -> napi::Result<sys::napi_value> {
+        let options = unsafe { CallOptions::to_napi_value(env, val.0)? };
+        let mut options = unsafe { Object::from_napi_value(env, options)? };
+        options.set_named_property("calls", Json(val.1))?;
+        unsafe { Object::to_napi_value(env, options) }
+    }
+}
+
 /// Called with `(call, context, options)`; returns a `ToolVerdict`, or nothing to allow.
 pub type PreCallback = ThreadsafeFunction<
-    FnArgs<(Json<ToolCall>, Context, CallOptions)>,
+    FnArgs<(Json<ToolCall>, Context, PreHookOptions)>,
     Returned<Said<JsToolVerdict>>,
-    FnArgs<(Json<ToolCall>, Context, CallOptions)>,
+    FnArgs<(Json<ToolCall>, Context, PreHookOptions)>,
     Status,
     false,
     true,
@@ -334,9 +338,10 @@ impl ToolPreHook for JsPreHook {
     fn before(&self, call: &ToolCall, env: ToolEnv<'_>) -> BoxFuture<'static, ToolVerdict> {
         let cb = self.0.clone();
         let call = call.clone();
+        let calls = env.calls().to_vec();
         let context = Context::of(env);
         async move {
-            match call_pre(&cb, call, context).await {
+            match call_pre(&cb, call, calls, context).await {
                 Ok(Some(said)) => said.verdict,
                 Ok(None) => ToolVerdict::Allow,
                 Err(_) => ToolVerdict::Deny(FAILED.to_owned()),
@@ -380,11 +385,13 @@ impl ToolPostHook for JsPostHook {
 async fn call_pre(
     cb: &PreCallback,
     call: ToolCall,
+    calls: Vec<ToolCall>,
     context: Context,
-) -> Result<Option<JsToolVerdict>, String> {
+) -> napi::Result<Option<JsToolVerdict>> {
     let (options, abort) = call_options();
+    let options = PreHookOptions(options, calls);
     let called = cb.call_async_catch((Json(call), context, options).into());
-    let verdict = async { called.await.map_err(reason)?.settle().await }.await;
+    let verdict = async { called.await?.settle().await }.await;
     abort.done();
     verdict.map(|verdict| verdict.0)
 }
@@ -394,10 +401,10 @@ async fn call_post(
     call: ToolCall,
     result: Message,
     context: Context,
-) -> Result<Option<Message>, String> {
+) -> napi::Result<Option<Message>> {
     let (options, abort) = call_options();
     let called = cb.call_async_catch((Json(call), Json(result), context, options).into());
-    let message = async { called.await.map_err(reason)?.settle().await }.await;
+    let message = async { called.await?.settle().await }.await;
     abort.done();
     message.map(|message| message.0)
 }

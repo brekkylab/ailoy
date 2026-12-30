@@ -1,16 +1,44 @@
 """Awaiting between Python and Rust, either of which may stop waiting for the other."""
 
 import asyncio
+import contextvars
+
+# The `_tasks` of the `AgentRun` being stepped, where what it awaits is kept for `aclose`. What it
+# awaits has it in its own context, and so has a task that starts.
+_tasks = contextvars.ContextVar("ailoy_tasks", default=None)
 
 
 async def step(run):
     """The next output of the `AgentRun` `run`, which ends when this is cancelled."""
+    token = _tasks.set(run._tasks)
     try:
         return await run._next()
     except asyncio.CancelledError:
         # The output may have been ready, and lost: Rust does not see that cancellation.
         run._close()
         raise
+    finally:
+        _tasks.reset(token)
+
+
+async def aclose(run):
+    """Ends the `AgentRun` `run`, and waits until what it was awaiting is over."""
+    await run._aclose()
+    # What the run awaits may be what closes it. Waiting for the rest, which may close it too, or for
+    # what waits for this, would never end.
+    if _tasks.get() is run._tasks:
+        return
+    # A run may be closed from another event loop.
+    loop = asyncio.get_running_loop()
+    if pending := {t for t in run._tasks.copy() if t.get_loop() is loop}:
+        await asyncio.wait(pending)
+
+
+def _keep(task, tasks):
+    """Has `aclose` wait for `task`, given the `_tasks` of its run, if it is in one."""
+    if tasks is not None:
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
 
 
 def _soon(loop, callback):
@@ -36,6 +64,7 @@ class Awaited:
                 close()
             raise asyncio.CancelledError
         self._task = asyncio.current_task()
+        _keep(self._task, _tasks.get())
         return await self._awaitable
 
     def stop(self, loop):
@@ -57,9 +86,11 @@ class Deltas:
     def __init__(self, iterator):
         self._iterator = iterator
         self._task = None
+        self._tasks = None
 
     def __await__(self):
         self._task = asyncio.current_task()
+        self._tasks = _tasks.get()
         return (yield from self._iterator.__anext__().__await__())
 
     def stop(self, loop):
@@ -72,6 +103,7 @@ class Deltas:
         closing = asyncio.ensure_future(self._close())
         self._closing.add(closing)
         closing.add_done_callback(self._closing.discard)
+        _keep(closing, self._tasks)
 
     async def _close(self):
         if self._task is not None:

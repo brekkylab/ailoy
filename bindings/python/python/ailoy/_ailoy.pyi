@@ -58,8 +58,9 @@ class TurnVerdict:
 
 #: A pre-hook: given the call and the run's ``context``, return ``ToolVerdict.deny(reason)`` to
 #: refuse the call, or ``ToolVerdict.allow()`` / ``None`` to let it run. One that raises refuses
-#: the call. May be a coroutine.
-ToolPreHook = Callable[[ToolCall, Any], ToolVerdict | None | Awaitable[ToolVerdict | None]]
+#: the call. May be a coroutine. One with a parameter ``calls`` is also given, as ``calls=``, every
+#: call of the model's reply, this one included, in the model's order.
+ToolPreHook = Callable[..., ToolVerdict | None | Awaitable[ToolVerdict | None]]
 #: A post-hook: given the call, its result, and the run's ``context``, return a message to put in
 #: the result's place, or ``None`` to keep it. One that raises withholds it from the
 #: model, which gets an error instead. May be a coroutine.
@@ -67,7 +68,7 @@ ToolPostHook = Callable[[ToolCall, Message, Any], Message | None | Awaitable[Mes
 #: A turn hook, asked each time every call of the model's reply has its result, so any number of
 #: times in a turn: given the turn's messages so far, from its query to those results, and the run's
 #: ``context``, return ``TurnVerdict.end()`` to end the turn, or ``TurnVerdict.proceed()`` /
-#: ``None`` to ask the model again. One that raises ends the turn with an error. May be a coroutine.
+#: ``None`` to ask the model again. One that raises ends the turn with its error. May be a coroutine.
 TurnHook = Callable[[list[Message], Any], TurnVerdict | None | Awaitable[TurnVerdict | None]]
 
 class AgentBuilder:
@@ -142,8 +143,10 @@ class AgentRun(Generic[_T]):
     def __aiter__(self) -> Self: ...
     async def __anext__(self) -> _T: ...
     async def aclose(self) -> None:
-        """End the turn where it stands, cancelling what it waits on. Cancelling the task that waits
-        for the next output does the same."""
+        """End the turn where it stands, cancelling what it waits on, and return once the coroutines
+        cancelled have cleaned up. Called by one of those, as by a tool that ends its own turn, it
+        does not wait for them. Cancelling the task that waits for the next output ends the turn
+        too, without waiting."""
         ...
 
 class Agent:
