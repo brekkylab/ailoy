@@ -232,7 +232,7 @@ impl InferLangModel for JsModel {
                 abort.done();
                 anyhow::Error::msg(reason)
             };
-            let Iterator(next) = infer_stream
+            let Iterator { next, open } = infer_stream
                 .call_async_catch(args)
                 .await
                 .map_err(|e| failed(reason(e)))?;
@@ -245,6 +245,7 @@ impl InferLangModel for JsModel {
                     .await
                     .map_err(failed)?;
                 if step.done {
+                    open.ended();
                     break;
                 }
                 yield step
@@ -266,7 +267,33 @@ struct Step {
 }
 
 /// The iterator `inferStream` returned, as its `next` method.
-struct Iterator(Tsfn<(), Returned<Step>>);
+struct Iterator {
+    next: Tsfn<(), Returned<Step>>,
+    open: Open,
+}
+
+/// An iterator's `return` method, if it has one, called when dropped before the iterator ended: the
+/// `finally` of a generator left at a `yield` runs only then.
+struct Open(Option<Tsfn<(), Returned<Step>>>);
+
+impl Open {
+    fn ended(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        if let (Some(close), Ok(runtime)) = (self.0.take(), Handle::try_current()) {
+            runtime.spawn(async move {
+                // Nobody is left to tell of an error.
+                if let Ok(returned) = close.call_async_catch(()).await {
+                    let _ = returned.settle().await;
+                }
+            });
+        }
+    }
+}
 
 impl FromNapiValue for Iterator {
     unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> napi::Result<Self> {
@@ -287,7 +314,11 @@ impl FromNapiValue for Iterator {
         let next: Function<(), Returned<Step>> = iterator
             .get("next")?
             .ok_or_else(|| napi::Error::new(Status::InvalidArg, "not an async iterable"))?;
-        Ok(Iterator(bound(next, iterator)?))
+        let close = iterator.get::<Function<(), Returned<Step>>>("return")?;
+        Ok(Iterator {
+            next: bound(next, iterator)?,
+            open: Open(close.map(|close| bound(close, iterator)).transpose()?),
+        })
     }
 }
 

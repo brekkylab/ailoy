@@ -486,6 +486,15 @@ impl PyAgentRun {
             closed: CancellationToken::new(),
         }
     }
+
+    /// Ends a step under way, and then the turn.
+    fn close(&self) -> impl Future<Output = ()> + Send + use<> {
+        self.closed.cancel();
+        let stream = self.stream.clone();
+        async move {
+            stream.lock().await.0.take();
+        }
+    }
 }
 
 #[pymethods]
@@ -494,7 +503,13 @@ impl PyAgentRun {
         slf
     }
 
-    fn __anext__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    fn __anext__(slf: Bound<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+        let awaited = slf.py().import("ailoy._awaited")?;
+        awaited.getattr("step")?.call1((slf,))
+    }
+
+    /// What `__anext__` awaits.
+    fn _next<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let (stream, closed) = (self.stream.clone(), self.closed.clone());
         future_into_py(py, async move {
             let mut step = Step {
@@ -517,12 +532,16 @@ impl PyAgentRun {
     }
 
     fn aclose<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.closed.cancel();
-        let stream = self.stream.clone();
+        let closed = self.close();
         future_into_py(py, async move {
-            stream.lock().await.0.take();
+            closed.await;
             Ok(())
         })
+    }
+
+    /// `aclose()` for who does not wait for it.
+    fn _close(&self) {
+        get_runtime().spawn(self.close());
     }
 }
 

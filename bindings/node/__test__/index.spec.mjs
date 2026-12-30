@@ -1012,3 +1012,24 @@ test('a turn that failed lets go of the agent, and aborts no signal', { timeout:
     assert.deepEqual(signals.map((signal) => signal.aborted), [false, false])
   }
 })
+
+test('a generator of a stopped turn is closed', { timeout: 20000 }, async (t) => {
+  t.after(() => removeLangModelProvider('closing'))
+  // A `finally` that throws reaches nobody, as an unhandled rejection would.
+  for (const failing of [false, true]) {
+    const closed = later()
+    const inferStream = async function* () {
+      try {
+        for (;;) yield { delta: { role: 'assistant', contents: [], tool_calls: [] } }
+      } finally {
+        closed.resolve()
+        if (failing) throw new Error('closing failed')
+      }
+    }
+    setLangModelProvider('closing', () => ({ infer() {}, inferStream }))
+    const agent = await new AgentBuilder('closing/m').build()
+    for await (const _ of agent.runStream('go')) break
+    await closed.promise
+    await new Promise((r) => setTimeout(r, 50))
+  }
+})

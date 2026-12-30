@@ -41,7 +41,7 @@ use crate::{
     agent::{OnRuntime, PyAgentRun, item},
     convert::{from_py, to_py},
     error,
-    tool::{awaited, call_py, event_loop},
+    tool::{Unfinished, awaited, call_py, event_loop},
 };
 
 /// A model built from its desc, as an `Agent` builds one, run on a conversation directly.
@@ -182,14 +182,20 @@ impl InferLangModel for PyModel {
                 Ok(iterable.bind(py).call_method0("__aiter__")?.unbind())
             })
             .await?;
+            let (deltas, unfinished) = Python::attach(|py| -> PyResult<_> {
+                let deltas = py.import("ailoy._awaited")?.getattr("Deltas")?;
+                let deltas = deltas.call1((iterator,))?;
+                let unfinished = Unfinished::new(&deltas, &event_loop(locals.as_ref())?);
+                Ok((deltas.unbind(), unfinished))
+            })?;
             loop {
                 let next = Python::attach(|py| {
-                    let awaitable = iterator.bind(py).call_method0("__anext__")?;
-                    awaited(&awaitable, &event_loop(locals.as_ref())?)
+                    awaited(deltas.bind(py), &event_loop(locals.as_ref())?)
                 })?;
                 let delta = match next.await {
                     Ok(delta) => delta,
                     Err(e) if Python::attach(|py| e.is_instance_of::<PyStopAsyncIteration>(py)) => {
+                        unfinished.done();
                         break;
                     }
                     Err(e) => Err(e)?,

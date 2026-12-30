@@ -3,6 +3,7 @@ import inspect
 import json
 import os
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -889,3 +890,68 @@ async def test_a_turn_that_failed_lets_go_of_the_agent(streamed):
         assert await soon(drain(failed)) == []
     finally:
         ailoy.remove_lang_model_provider("flaky")
+
+
+async def test_a_timeout_that_meets_a_ready_output_ends_the_turn():
+    class Model(Echo):
+        def infer(self, messages, tools, options):
+            time.sleep(0.05)
+            return super().infer(messages, tools, options)
+
+    ailoy.set_lang_model_provider("ready", lambda org, name: Model(name))
+    try:
+        agent = await AgentBuilder("ready/m").build()
+        run = agent.run("go")
+        # The loop is busy while the output comes in and the timeout passes.
+        asyncio.get_running_loop().call_later(0.01, time.sleep, 0.2)
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(run.__anext__(), 0.1)
+        assert await soon(drain(agent.run("go on")))
+        assert await soon(drain(run)) == []
+    finally:
+        ailoy.remove_lang_model_provider("ready")
+
+
+async def test_a_step_cancelled_before_it_starts_takes_nothing_from_the_turn():
+    agent = await AgentBuilder(MODEL).build()
+    run = agent.run("hi")
+    step = asyncio.create_task(run.__anext__())
+    step.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await step
+    assert texts(await soon(drain(run))) == ["hello"]
+
+
+@pytest.mark.parametrize("waiting", [False, True])
+async def test_a_generator_of_a_stopped_turn_is_closed(waiting):
+    waits, closed = Waits(), asyncio.Event()
+
+    class Model(Echo):
+        async def infer_stream(self, messages, tools, options):
+            try:
+                yield {"delta": {"role": "assistant", "contents": [], "tool_calls": []}}
+                try:
+                    await waits()
+                except asyncio.CancelledError:
+                    # Left at a `yield`, for the output nobody waits for.
+                    yield {"delta": {"contents": [], "tool_calls": []}}
+            finally:
+                await asyncio.sleep(0)
+                closed.set()
+
+    ailoy.set_lang_model_provider("closing", lambda org, name: Model(name))
+    try:
+        agent = await AgentBuilder("closing/m").build()
+        run = agent.run_stream("go")
+        await soon(run.__anext__())
+        if waiting:
+            step = asyncio.create_task(run.__anext__())
+            await soon(waits.called.wait())
+            await soon(run.aclose())
+            with pytest.raises(StopAsyncIteration):
+                await step
+        else:
+            await soon(run.aclose())
+        await soon(closed.wait())
+    finally:
+        ailoy.remove_lang_model_provider("closing")

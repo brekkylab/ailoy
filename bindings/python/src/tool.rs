@@ -218,7 +218,7 @@ pub fn awaited(
         .getattr("Awaited")?
         .call1((awaitable,))?;
     let result = into_future_with_locals(locals, awaited.call_method0("run")?)?;
-    let unfinished = Unfinished(Some((awaited.unbind(), locals.event_loop(py).unbind())));
+    let unfinished = Unfinished::new(&awaited, locals);
     Ok(async move {
         let result = result.await;
         unfinished.done();
@@ -226,19 +226,24 @@ pub fn awaited(
     })
 }
 
-/// An `Awaited` and its event loop, stopped when dropped before it is done.
-struct Unfinished(Option<(Py<PyAny>, Py<PyAny>)>);
+/// An object of `ailoy._awaited` and its event loop, stopped when dropped before it is done.
+pub struct Unfinished(Option<(Py<PyAny>, Py<PyAny>)>);
 
 impl Unfinished {
-    fn done(mut self) {
+    pub fn new(object: &Bound<'_, PyAny>, locals: &TaskLocals) -> Self {
+        let event_loop = locals.event_loop(object.py()).unbind();
+        Unfinished(Some((object.clone().unbind(), event_loop)))
+    }
+
+    pub fn done(mut self) {
         self.0 = None;
     }
 }
 
 impl Drop for Unfinished {
     fn drop(&mut self) {
-        if let Some((awaited, event_loop)) = self.0.take() {
-            Python::try_attach(|py| awaited.call_method1(py, "stop", (event_loop,)).ok());
+        if let Some((object, event_loop)) = self.0.take() {
+            Python::try_attach(|py| object.call_method1(py, "stop", (event_loop,)).ok());
         }
     }
 }
