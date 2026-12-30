@@ -31,7 +31,7 @@ pub trait TurnHook: Send + Sync {
     /// `context` is what the run was given
     /// ([`Agent::run_with_ctx`](super::Agent::run_with_ctx)), if anything. Both are lent until this
     /// returns: what the future needs of them is cloned out first.
-    fn after_calls(
+    fn decide(
         &self,
         messages: &[Message],
         context: Option<&(dyn Any + Send + Sync)>,

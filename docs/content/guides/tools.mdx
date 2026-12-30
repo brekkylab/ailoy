@@ -630,7 +630,7 @@ struct Answer(OnceLock<String>);
 struct Answered;
 
 impl TurnHook for Answered {
-    fn after_calls(
+    fn decide(
         &self,
         messages: &[Message],
         context: Option<&(dyn Any + Send + Sync)>,

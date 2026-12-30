@@ -87,7 +87,7 @@ impl JsTurnHook {
 }
 
 impl TurnHook for JsTurnHook {
-    fn after_calls(
+    fn decide(
         &self,
         messages: &[Message],
         context: Option<&(dyn Any + Send + Sync)>,

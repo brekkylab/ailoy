@@ -63,7 +63,7 @@ impl PyTurnHook {
 }
 
 impl TurnHook for PyTurnHook {
-    fn after_calls(
+    fn decide(
         &self,
         messages: &[Message],
         context: Option<&(dyn Any + Send + Sync)>,

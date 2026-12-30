@@ -402,7 +402,7 @@ impl Agent {
     ) -> anyhow::Result<TurnVerdict> {
         let messages = &self.state.history[start..];
         for hook in &self.turn_hooks {
-            let asked = AssertUnwindSafe(async { hook.after_calls(messages, context).await });
+            let asked = AssertUnwindSafe(async { hook.decide(messages, context).await });
             match asked.catch_unwind().await {
                 Ok(verdict) => match verdict.context("a turn hook failed")? {
                     TurnVerdict::Proceed => {}
@@ -1320,15 +1320,15 @@ mod tests {
     }
 
     /// A turn hook from a closure over the messages and the context.
-    struct AfterCalls<F>(F);
+    struct Decides<F>(F);
 
-    impl<F> TurnHook for AfterCalls<F>
+    impl<F> TurnHook for Decides<F>
     where
         F: Fn(&[Message], Option<&(dyn Any + Send + Sync)>) -> anyhow::Result<TurnVerdict>
             + Send
             + Sync,
     {
-        fn after_calls(
+        fn decide(
             &self,
             messages: &[Message],
             context: Option<&(dyn Any + Send + Sync)>,
@@ -1386,7 +1386,7 @@ mod tests {
                     result.contents.push(Part::text("[after]"));
                     result
                 })))
-                .turn_hook(Arc::new(AfterCalls(
+                .turn_hook(Arc::new(Decides(
                     |messages: &[Message], context: Option<&(dyn Any + Send + Sync)>| {
                         let asked = context.unwrap().downcast_ref::<Asked>().unwrap();
                         asked.lock().unwrap().push(messages.to_vec());
@@ -1456,7 +1456,7 @@ mod tests {
             let asked = Arc::new(StdMutex::new(Vec::new()));
             let hook = |name: &'static str, say: Say| {
                 let asked = asked.clone();
-                Arc::new(AfterCalls(
+                Arc::new(Decides(
                     move |_: &[Message], _: Option<&(dyn Any + Send + Sync)>| {
                         asked.lock().unwrap().push(name);
                         say()
