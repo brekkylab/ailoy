@@ -510,9 +510,9 @@ fn close_dangling_calls(history: &mut Vec<Message>) {
 /// the rest name the refusals a mend is known for, and are ignored until they have one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Refused {
-    /// An image in the tool results ending the history.
+    /// An image in the tool results the model has not replied to yet.
     LastImages,
-    /// Text or values in the tool results ending the history, too large in all though each
+    /// Text or values in the tool results the model has not replied to yet, too large in all though each
     /// part is within [`MAX_TOOL_RESULT_CHARS`]. Mend: cut the largest down.
     #[allow(dead_code)]
     LastTexts,
@@ -554,9 +554,11 @@ impl Refused {
     }
 }
 
-/// Replace every part the tool results ending `history` hold for which `is_refused` holds
-/// by a note saying the API refused that `what`, in the API's own words, so the model learns
-/// of it. Returns those results as they were; `None` when none has such a part.
+/// Replace every part for which `is_refused` holds, in the tool results of `history` that the
+/// model has not replied to yet, by a note saying the API refused that `what`, in the API's own
+/// words, so the model learns of it. A query follows those results when the turn that made them
+/// ended without a reply. Returns the messages after the model's last as they were; `None` when
+/// no such result has such a part.
 fn replace_last_parts(
     history: &mut [Message],
     is_refused: fn(&Part) -> bool,
@@ -565,13 +567,14 @@ fn replace_last_parts(
 ) -> Option<Vec<Message>> {
     let from = history
         .iter()
-        .rposition(|m| m.role != Role::Tool)
+        .rposition(|m| m.role == Role::Assistant)
         .map_or(0, |i| i + 1);
-    let results = &mut history[from..];
-    if !results.iter().flat_map(|m| &m.contents).any(is_refused) {
+    let unread = &mut history[from..];
+    let results = unread.iter().filter(|m| m.role == Role::Tool);
+    if !results.flat_map(|m| &m.contents).any(is_refused) {
         return None;
     }
-    let saved = results.to_vec();
+    let saved = unread.to_vec();
     let text = middle_truncate(
         &format!(
             "The model's API refused this {what}, so it was dropped; return it another way, \
@@ -579,7 +582,8 @@ fn replace_last_parts(
         ),
         MAX_TOOL_RESULT_CHARS,
     );
-    for part in results.iter_mut().flat_map(|m| &mut m.contents) {
+    let results = unread.iter_mut().filter(|m| m.role == Role::Tool);
+    for part in results.flat_map(|m| &mut m.contents) {
         if is_refused(part) {
             *part = Part::text(text.clone());
         }
@@ -595,7 +599,7 @@ fn mend_refusal(history: &mut [Message], error: &anyhow::Error) -> Option<Vec<Me
     Refused::diagnose(refused)?.mend(history, refused)
 }
 
-/// Put the results `saved` by [`replace_last_parts`] back in place of their replacements.
+/// Put the messages `saved` by [`replace_last_parts`] back in place of what it left.
 fn restore_results(history: &mut [Message], saved: Vec<Message>) {
     let from = history.len() - saved.len();
     history[from..].clone_from_slice(&saved);
@@ -1705,6 +1709,41 @@ mod tests {
             &agent.history()[3].contents[..],
             [Part::Text { .. }, Part::Image { .. }]
         ));
+    }
+
+    /// The results a turn hook ended a turn with reach the model only with the next query.
+    #[tokio::test]
+    async fn test_an_image_refused_after_its_turn_ended_goes_back_as_an_error() {
+        for stream in [false, true] {
+            let script = [
+                calls(&[("c1", "shot")]),
+                refused(),
+                refused(),
+                refused(),
+                answer("done"),
+            ];
+            let (model, spec) = scripted(&format!("test-agent-refused-ended-{stream}"), script);
+            let mut agent = crate::agent::AgentBuilder::new(spec.model)
+                .tools(spec.tools)
+                .turn_hook(Arc::new(Decides(
+                    |_: &[Message], _: Option<&(dyn Any + Send + Sync)>| Ok(TurnVerdict::End),
+                )))
+                .build()
+                .await
+                .unwrap();
+            drive(&mut agent, stream, Arc::new(())).await.unwrap();
+            let ended = roles(agent.history());
+
+            // Refused without the image too: the image and the history are as they were.
+            assert!(drive(&mut agent, stream, Arc::new(())).await.is_err());
+            assert_eq!(roles(agent.history()), ended);
+            assert_eq!(images_in(agent.history()), 1);
+
+            drive(&mut agent, stream, Arc::new(())).await.unwrap();
+            assert_eq!(model.seen.lock().unwrap().len(), 5);
+            assert_eq!(images_in(agent.history()), 0);
+            assert_eq!(text_of(agent.history().last().unwrap()), "done");
+        }
     }
 
     #[tokio::test]
