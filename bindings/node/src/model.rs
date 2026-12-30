@@ -177,7 +177,7 @@ where
 
 /// A model of JavaScript's own, as a factory returned it.
 struct JsModel {
-    infer: Arc<Tsfn<InferArgs, Returned<MessageOutput>>>,
+    infer: Arc<Tsfn<InferArgs, Returned<Json<MessageOutput>>>>,
     infer_stream: Option<Arc<Tsfn<InferArgs, Iterator>>>,
 }
 
@@ -211,7 +211,7 @@ impl InferLangModel for JsModel {
             let called = infer.call_async_catch(args);
             let output = async { called.await.map_err(reason)?.settle().await }.await;
             abort.done();
-            output.map_err(anyhow::Error::msg)
+            output.map(|output| output.0).map_err(anyhow::Error::msg)
         })
     }
 
@@ -237,7 +237,7 @@ impl InferLangModel for JsModel {
                 .await
                 .map_err(|e| failed(reason(e)))?;
             loop {
-                let step = next
+                let Json(step) = next
                     .call_async_catch(())
                     .await
                     .map_err(|e| failed(reason(e)))?
@@ -268,13 +268,13 @@ struct Step {
 
 /// The iterator `inferStream` returned, as its `next` method.
 struct Iterator {
-    next: Tsfn<(), Returned<Step>>,
+    next: Tsfn<(), Returned<Json<Step>>>,
     open: Open,
 }
 
 /// An iterator's `return` method, if it has one, called when dropped before the iterator ended: the
 /// `finally` of a generator left at a `yield` runs only then.
-struct Open(Option<Tsfn<(), Returned<Step>>>);
+struct Open(Option<Tsfn<(), Returned<Json<Step>>>>);
 
 impl Open {
     fn ended(mut self) {
@@ -311,10 +311,10 @@ impl FromNapiValue for Iterator {
             let iterator = method.apply(iterable, ())?;
             unsafe { Object::from_napi_value(env, iterator.raw())? }
         };
-        let next: Function<(), Returned<Step>> = iterator
+        let next: Function<(), Returned<Json<Step>>> = iterator
             .get("next")?
             .ok_or_else(|| napi::Error::new(Status::InvalidArg, "not an async iterable"))?;
-        let close = iterator.get::<Function<(), Returned<Step>>>("return")?;
+        let close = iterator.get::<Function<(), Returned<Json<Step>>>>("return")?;
         Ok(Iterator {
             next: bound(next, iterator)?,
             open: Open(close.map(|close| bound(close, iterator)).transpose()?),
@@ -345,7 +345,7 @@ impl FromNapiValue for Made {
             return Ok(Made(model.model()));
         }
         let model = unsafe { Object::from_napi_value(env, napi_val)? };
-        let infer: Function<InferArgs, Returned<MessageOutput>> = model
+        let infer: Function<InferArgs, Returned<Json<MessageOutput>>> = model
             .get("infer")?
             .ok_or_else(|| napi::Error::new(Status::InvalidArg, "a model has an `infer` method"))?;
         let infer_stream = match model.get::<Function<InferArgs, Iterator>>("inferStream")? {

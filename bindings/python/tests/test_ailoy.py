@@ -71,6 +71,21 @@ class FakeModel(BaseHTTPRequestHandler):
 MODEL = "fake/model"
 
 
+class CallsOnce:
+    """A model that calls the tool ``name``, and keeps the result it is then handed."""
+
+    def __init__(self, name):
+        self.name, self.result = name, None
+
+    def infer(self, messages, tools, options):
+        if messages[-1]["role"] == "tool":
+            self.result = messages[-1]
+            return {"message": {"role": "assistant", "contents": []}, "finish_reason": {"type": "stop"}}
+        call = {"type": "function", "id": "c1", "function": {"name": self.name, "arguments": {}}}
+        message = {"role": "assistant", "contents": [], "tool_calls": [call]}
+        return {"message": message, "finish_reason": {"type": "tool_call"}}
+
+
 @pytest.fixture(scope="module", autouse=True)
 def fake_model():
     server = ThreadingHTTPServer(("127.0.0.1", 0), FakeModel)
@@ -507,6 +522,47 @@ async def test_the_agent_runs_in_the_callers_sandbox():
         await sandbox.remove()
         outputs = await run(later, 'shell {"cmd": "true"}')
         assert "404" in json.dumps(outputs[1]["message"]["contents"])
+
+
+async def test_a_tool_shows_the_model_the_parts_of_the_message_it_returns():
+    text = {"type": "text", "text": "the page"}
+    image = {"type": "image", "image": {"type": "embedded", "mime_type": "image/png", "data": b"\x89PNG"}}
+    model = CallsOnce("shot")
+    ailoy.set_lang_model_provider("shooting", lambda org, name: model)
+    try:
+        for returned, got in [
+            ({"role": "tool", "id": "mine", "contents": [text, image]}, [text, image]),
+            ({"role": "tool"}, [{"type": "value", "value": {"role": "tool"}}]),
+            (text, [{"type": "value", "value": text}]),
+            (["tool", [text]], [{"type": "value", "value": ["tool", [text]]}]),
+            ({"role": "tool", "id": 5, "contents": [text, image]}, [text, image]),
+        ]:
+            agent = await AgentBuilder("shooting/m").tool(tool("shot", lambda r=returned: r)).build()
+            async for _ in agent.run("go"):
+                pass
+            assert (model.result["id"], model.result["contents"]) == ("c1", got)
+
+        untyped = {"type": "image", "image": {"type": "embedded", "data": b"\x89PNG"}}
+        malformed = {"role": "tool", "contents": [text, untyped]}
+        agent = await AgentBuilder("shooting/m").tool(tool("shot", lambda: malformed)).build()
+        async for _ in agent.run("go"):
+            pass
+        assert "not a tool message: missing field `mime_type`" in model.result["contents"][0]["text"]
+
+        # A post-hook gets the parts, and what it returns keeps the image; the tool still gets the
+        # context.
+        def shot(context):
+            return {"role": "tool", "contents": [{"type": "text", "text": context}, image]}
+
+        def label(call, result, context):
+            return {**result, "contents": [*result["contents"], text]}
+
+        agent = await AgentBuilder("shooting/m").tool(tool("shot", shot)).tool_post_hook(label).build()
+        async for _ in agent.run("go", context="home"):
+            pass
+        assert model.result["contents"] == [{"type": "text", "text": "home"}, image, text]
+    finally:
+        ailoy.remove_lang_model_provider("shooting")
 
 
 # ---- tool hooks -----------------------------------------------------------------------------

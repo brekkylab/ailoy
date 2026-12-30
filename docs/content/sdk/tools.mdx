@@ -58,7 +58,7 @@ let desc = ToolDescBuilder::new("order_status")
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `desc` | [`ToolDesc`](/docs/sdk/types/#tooldesc) | The tool's `name`, `description` and `parameters` (a JSON schema). |
-| `func` | function | Python: called with keyword arguments named as in the schema, and the turn's [context](/docs/guides/tools/#the-run-context) if it has a `context` parameter; may be `async`. Node.js: called with one object, the turn's [context](/docs/guides/tools/#the-run-context) or `undefined`, and `{ signal }`; may return a promise. Must return JSON-compatible data. |
+| `func` | function | Python: called with keyword arguments named as in the schema, and the turn's [context](/docs/guides/tools/#the-run-context) if it has a `context` parameter; may be `async`. Node.js: called with one object, the turn's [context](/docs/guides/tools/#the-run-context) or `undefined`, and `{ signal }`; may return a promise. Must return JSON-compatible data or a [tool message](/docs/guides/tools/#show-the-model-an-image). |
 
 **Returns** the `ToolDesc`. Registering a name that already exists replaces its function for every agent built afterwards. If `func` raises, the model receives the error as the tool result.
 
@@ -168,7 +168,7 @@ set_tool_provider("order_status", tool_func!(|args: Value| -> Value { /* ... */ 
 <Tabs syncKey="lang">
 <TabItem label="Python" icon="seti:python">
 
-A function, or an `async` function, called with the arguments as keyword arguments. A parameter named `context` gets the turn's [context](/docs/guides/tools/#the-run-context). One named `cancelled` gets a `threading.Event`, set when the [turn is stopped](/docs/guides/tools/#stop-your-function-with-the-turn). `set_tool_provider` sees no schema, so for a tool whose schema has an argument of either name, use `register_tool`, which passes the model's. Return JSON-compatible data.
+A function, or an `async` function, called with the arguments as keyword arguments. A parameter named `context` gets the turn's [context](/docs/guides/tools/#the-run-context). One named `cancelled` gets a `threading.Event`, set when the [turn is stopped](/docs/guides/tools/#stop-your-function-with-the-turn). `set_tool_provider` sees no schema, so for a tool whose schema has an argument of either name, use `register_tool`, which passes the model's. Return JSON-compatible data or a [tool message](/docs/guides/tools/#show-the-model-an-image).
 
 ```python
 async def order_status(order_id: str):
@@ -178,7 +178,7 @@ async def order_status(order_id: str):
 </TabItem>
 <TabItem label="Node.js" icon="seti:javascript">
 
-A function called with the arguments as one object, the turn's [context](/docs/guides/tools/#the-run-context) or `undefined`, and `{ signal }`, whose `AbortSignal` is aborted when the [turn is stopped](/docs/guides/tools/#stop-your-function-with-the-turn). It may return a promise. Return JSON-compatible data.
+A function called with the arguments as one object, the turn's [context](/docs/guides/tools/#the-run-context) or `undefined`, and `{ signal }`, whose `AbortSignal` is aborted when the [turn is stopped](/docs/guides/tools/#stop-your-function-with-the-turn). It may return a promise. Return JSON-compatible data or a [tool message](/docs/guides/tools/#show-the-model-an-image).
 
 ```js
 async function orderStatus({ order_id }) {

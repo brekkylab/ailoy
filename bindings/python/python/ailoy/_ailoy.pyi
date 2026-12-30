@@ -197,7 +197,10 @@ def register_tool(desc: ToolDesc, func: Callable[..., Any | Awaitable[Any]]) -> 
 
     A parameter of ``func`` named ``context`` gets the run's context, and one named ``cancelled`` a
     ``threading.Event`` set when the turn is stopped before ``func`` returned, unless ``desc`` has
-    a parameter of that name."""
+    a parameter of that name.
+
+    ``func`` returns JSON-compatible data, or a tool message (``{"role": "tool", "contents":
+    [...]}``) whose parts, images included, the model gets as they are."""
     ...
 async def register_mcp_stdio(prefix: str, command: str, args: list[str] = ...) -> list[ToolDesc]: ...
 async def register_mcp_streamable_http(prefix: str, url: str) -> list[ToolDesc]: ...

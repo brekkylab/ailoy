@@ -54,7 +54,9 @@ pub fn remove_tool_provider(#[napi(ts_arg_type = "string")] name: Unknown<'_>) -
 
 /// Build the tool `desc` describes by calling `func`, and hand `desc` back.
 ///
-/// `desc.name` is what the model calls and what the provider is set under.
+/// `desc.name` is what the model calls and what the provider is set under. `func` returns
+/// JSON-compatible data, or a tool message (`{ role: 'tool', contents: [...] }`) whose parts, images
+/// included, the model gets as they are.
 #[napi(ts_return_type = "ToolDesc")]
 pub fn register_tool(
     env: &Env,

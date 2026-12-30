@@ -3,9 +3,10 @@
 //!
 //! A tool func is called with the model's arguments as one object, whose fields the tool's
 //! parameters schema names, then the run's context, `undefined` if it was given none, and then
-//! [`CallOptions`]. It returns the result or a promise of it. The result must be what a message can
-//! hold: `null`, a boolean, a number, a string, or an array or object of those. A JavaScript tool is
-//! not handed the sandbox; one that runs commands holds its own `Sandbox`.
+//! [`CallOptions`]. It returns the result or a promise of it. The result must be a tool message,
+//! whose parts the model gets as they are, or what a message can hold: `null`, a boolean, a number,
+//! a string, or an array or object of those. A JavaScript tool is not handed the sandbox; one that
+//! runs commands holds its own `Sandbox`.
 //!
 //! A hook is called with the tool call, the run's context and [`CallOptions`], and a post-hook also
 //! with the result; see the hook types below for what each returns. Each is bridged the same way a
@@ -15,11 +16,10 @@ use std::sync::Arc;
 
 use ailoy::{
     datatype::Value,
-    message::Message,
+    message::{FinishReason, Message, MessageOutput, Part, Role},
     tool::{ToolCall, ToolEnv, ToolFunc, ToolPostHook, ToolPreHook, ToolVerdict},
-    tool_func,
 };
-use futures::{FutureExt as _, future::BoxFuture};
+use futures::{FutureExt as _, StreamExt as _, future::BoxFuture, stream};
 use napi::{
     Env, JsValue, Status, ValueType,
     bindgen_prelude::{
@@ -30,7 +30,6 @@ use napi::{
     threadsafe_function::ThreadsafeFunction,
 };
 use napi_derive::napi;
-use serde::de::DeserializeOwned;
 
 use crate::{
     abort::{CallOptions, call_options},
@@ -41,7 +40,8 @@ use crate::{
 /// Called with [`ToolArgs`] (not error-first). Threadsafe because a JavaScript function runs
 /// only on the JavaScript thread, which a turn leaves free as promises iterate it; weak so a
 /// registered tool does not keep the process alive.
-pub type Callback = ThreadsafeFunction<ToolArgs, Returned<Value>, ToolArgs, Status, false, true>;
+pub type Callback =
+    ThreadsafeFunction<ToolArgs, Returned<ToolResult>, ToolArgs, Status, false, true>;
 
 /// `(args, context, options)`, with an `undefined` context when the run was given none, so that a
 /// default the tool has for its second parameter stands.
@@ -59,53 +59,104 @@ impl JsValuesTupleIntoVec for ToolArgs {
     }
 }
 
-/// What calling a JavaScript function returned: the result, or a promise of it.
-pub enum Returned<T: DeserializeOwned + Send + 'static> {
-    Ready(T),
-    Pending(Promise<Json<T>>),
+/// The parts a tool returned: a tool message's own, or anything else as one value.
+pub struct ToolResult(Vec<Part>);
+
+impl FromNapiValue for ToolResult {
+    unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> napi::Result<Self> {
+        let returned = unsafe { Unknown::from_napi_value(env, napi_val)? };
+        if let Some(contents) = message_contents(&returned)? {
+            let Json(parts) = unsafe { Json::from_napi_value(env, contents.raw()) }
+                .map_err(|e| invalid("a tool message", e))?;
+            return Ok(Self(parts));
+        }
+        let Json(value) = unsafe { Json::<Value>::from_napi_value(env, napi_val) }
+            .map_err(|e| invalid("a tool result a message can hold", e))?;
+        Ok(Self(vec![Part::value(value)]))
+    }
 }
 
-impl<T: DeserializeOwned + Send + 'static> Returned<T> {
+fn invalid(what: &str, error: napi::Error) -> napi::Error {
+    napi::Error::new(Status::InvalidArg, format!("not {what}: {}", error.reason))
+}
+
+/// The `contents` of an object with the role `'tool'`; `None` for anything else.
+fn message_contents<'env>(returned: &Unknown<'env>) -> napi::Result<Option<Unknown<'env>>> {
+    if returned.get_type()? != ValueType::Object {
+        return Ok(None);
+    }
+    let object: Object<'env> = unsafe { returned.cast()? };
+    if object.is_array()? || !object.has_named_property("contents")? {
+        return Ok(None);
+    }
+    match object.get::<Unknown>("role")? {
+        Some(role) if role.get_type()? == ValueType::String => {
+            let role: String = unsafe { role.cast()? };
+            if role != "tool" {
+                return Ok(None);
+            }
+            object.get_named_property_unchecked("contents").map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// What calling a JavaScript function returned: the result, or a promise of it.
+pub enum Returned<T: FromNapiValue + Send + 'static> {
+    Ready(T),
+    Pending(Promise<T>),
+}
+
+impl<T: FromNapiValue + Send + 'static> Returned<T> {
     /// The result, once a promise of it settles.
     pub async fn settle(self) -> Result<T, String> {
         match self {
             Returned::Ready(value) => Ok(value),
-            Returned::Pending(promise) => promise.await.map(|json| json.0).map_err(reason),
+            Returned::Pending(promise) => promise.await.map_err(reason),
         }
     }
 }
 
-impl<T: DeserializeOwned + Send + 'static> FromNapiValue for Returned<T> {
+impl<T: FromNapiValue + Send + 'static> FromNapiValue for Returned<T> {
     unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> napi::Result<Self> {
         let mut is_promise = false;
         napi::check_status!(unsafe { sys::napi_is_promise(env, napi_val, &mut is_promise) })?;
         Ok(if is_promise {
             Returned::Pending(unsafe { Promise::from_napi_value(env, napi_val)? })
         } else {
-            Returned::Ready(unsafe { Json::<T>::from_napi_value(env, napi_val)? }.0)
+            Returned::Ready(unsafe { T::from_napi_value(env, napi_val)? })
         })
     }
 }
 
 pub fn tool_func(func: Callback) -> ToolFunc {
     let func = Arc::new(func);
-    tool_func!(
-        async |args: Value, env: ToolEnv| -> Result<Value, String>
-            with [func = func.clone(), context = env.context::<Context>().cloned()] {
+    ToolFunc::new(move |args, id, env| {
+        let func = func.clone();
+        let context = env.context::<Context>().cloned();
+        stream::once(async move {
             let (options, abort) = call_options();
             let result = call(&func, ToolArgs(args, context, options)).await;
             abort.done();
-            result
-        }
-    )
+            let contents =
+                result.unwrap_or_else(|error| vec![Part::text(format!("error: {error}"))]);
+            MessageOutput {
+                message: Message::new(Role::Tool).with_contents(contents).with_id(id),
+                finish_reason: FinishReason::Stop {},
+                usage: None,
+            }
+        })
+        .boxed()
+    })
 }
 
-async fn call(func: &Callback, args: ToolArgs) -> Result<Value, String> {
+async fn call(func: &Callback, args: ToolArgs) -> Result<Vec<Part>, String> {
     func.call_async_catch(args)
         .await
         .map_err(reason)?
         .settle()
         .await
+        .map(|result| result.0)
 }
 
 /// The error's own message. A rejection comes back wrapped once more, as
@@ -208,7 +259,7 @@ impl JsToolVerdict {
 /// Called with `(call, context, options)`; returns a `ToolVerdict`, or nothing to allow.
 pub type PreCallback = ThreadsafeFunction<
     FnArgs<(Json<ToolCall>, Context, CallOptions)>,
-    Returned<Option<Verdict>>,
+    Returned<Json<Option<Verdict>>>,
     FnArgs<(Json<ToolCall>, Context, CallOptions)>,
     Status,
     false,
@@ -219,7 +270,7 @@ pub type PreCallback = ThreadsafeFunction<
 /// it.
 pub type PostCallback = ThreadsafeFunction<
     FnArgs<(Json<ToolCall>, Json<Message>, Context, CallOptions)>,
-    Returned<Option<Message>>,
+    Returned<Json<Option<Message>>>,
     FnArgs<(Json<ToolCall>, Json<Message>, Context, CallOptions)>,
     Status,
     false,
@@ -295,7 +346,7 @@ async fn call_pre(
     let called = cb.call_async_catch((Json(call), context, options).into());
     let verdict = async { called.await.map_err(reason)?.settle().await }.await;
     abort.done();
-    verdict
+    verdict.map(|verdict| verdict.0)
 }
 
 async fn call_post(
@@ -308,7 +359,7 @@ async fn call_post(
     let called = cb.call_async_catch((Json(call), Json(result), context, options).into());
     let message = async { called.await.map_err(reason)?.settle().await }.await;
     abort.done();
-    message
+    message.map(|message| message.0)
 }
 
 /// The JavaScript function `func` as a threadsafe callback, or the error that it is not a function.
