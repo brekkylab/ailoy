@@ -4,6 +4,8 @@
 // here only so that an editor can say what the keys are. Nothing checks an object against
 // these at runtime; the Rust side does, when the object arrives.
 
+import type { ToolVerdict, TurnVerdict } from './binding'
+
 export type Role = 'system' | 'user' | 'assistant' | 'tool'
 
 /** Anything JSON can hold. */
@@ -120,12 +122,6 @@ export interface ToolCall {
   args: Value
 }
 
-/** What `ToolVerdict.allow()` and `ToolVerdict.deny(reason)` make. */
-export type Verdict = 'allow' | { deny: string }
-
-/** What `TurnVerdict.proceed()` and `TurnVerdict.end()` make. */
-export type TurnDecision = 'proceed' | 'end'
-
 /** The last argument of each function of yours that a turn calls. */
 export interface CallOptions {
   /** Aborted when the turn is stopped before the function is done. */
@@ -137,7 +133,7 @@ export type ToolPreHook = (
   call: ToolCall,
   context: any,
   options: CallOptions,
-) => Verdict | null | undefined | void | Promise<Verdict | null | undefined | void>
+) => ToolVerdict | null | undefined | void | Promise<ToolVerdict | null | undefined | void>
 
 /** The message to use as the call's result, or nothing to keep it. One that throws withholds it. */
 export type ToolPostHook = (
@@ -156,7 +152,7 @@ export type TurnHook = (
   messages: Array<Message>,
   context: any,
   options: CallOptions,
-) => TurnDecision | null | undefined | void | Promise<TurnDecision | null | undefined | void>
+) => TurnVerdict | null | undefined | void | Promise<TurnVerdict | null | undefined | void>
 
 export type ThinkingEffort = 'low' | 'medium' | 'high'
 

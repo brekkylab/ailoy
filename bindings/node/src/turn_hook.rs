@@ -7,7 +7,6 @@ use std::{any::Any, sync::Arc};
 
 use ailoy::{
     agent::{TurnHook, TurnVerdict},
-    datatype::Value,
     message::Message,
 };
 use futures::{FutureExt as _, future::BoxFuture};
@@ -22,53 +21,47 @@ use crate::{
     abort::{CallOptions, call_options},
     convert::Json,
     error,
-    tool::{Context, Returned, callback, reason},
+    tool::{Context, Returned, Said, Verdict, callback, reason},
 };
-
-/// What `TurnVerdict.proceed()` and `TurnVerdict.end()` make: `'proceed'` or `'end'`. Anything else a
-/// turn hook returns fails to read as one, which ends the turn with an error.
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase", try_from = "Value")]
-pub enum TurnDecision {
-    Proceed,
-    End,
-}
-
-impl TryFrom<Value> for TurnDecision {
-    type Error = &'static str;
-
-    fn try_from(value: Value) -> Result<Self, Self::Error> {
-        match value.as_str() {
-            Some("proceed") => Ok(TurnDecision::Proceed),
-            Some("end") => Ok(TurnDecision::End),
-            _ => Err("not a TurnVerdict"),
-        }
-    }
-}
 
 /// A turn hook's say over whether the turn goes on. A turn hook returns one, or nothing to proceed.
 #[napi(js_name = "TurnVerdict")]
-pub struct JsTurnVerdict {}
+#[derive(Clone)]
+pub struct JsTurnVerdict {
+    verdict: TurnVerdict,
+}
 
 #[napi]
 impl JsTurnVerdict {
     /// Ask the model again, with the tool results.
-    #[napi(ts_return_type = "TurnDecision")]
-    pub fn proceed() -> Json<TurnDecision> {
-        Json(TurnDecision::Proceed)
+    #[napi(factory)]
+    pub fn proceed() -> Self {
+        let verdict = TurnVerdict::Proceed;
+        Self { verdict }
     }
 
     /// End the turn with the tool results, without a reply to them.
-    #[napi(ts_return_type = "TurnDecision")]
-    pub fn end() -> Json<TurnDecision> {
-        Json(TurnDecision::End)
+    #[napi(factory)]
+    pub fn end() -> Self {
+        let verdict = TurnVerdict::End;
+        Self { verdict }
     }
+
+    /// Whether the turn ends.
+    #[napi(getter)]
+    pub fn ends(&self) -> bool {
+        self.verdict == TurnVerdict::End
+    }
+}
+
+impl Verdict for JsTurnVerdict {
+    const NAME: &'static str = "TurnVerdict";
 }
 
 /// Called with `(messages, context, options)`; returns a `TurnVerdict`, or nothing to proceed.
 pub type TurnCallback = ThreadsafeFunction<
     FnArgs<(Json<Vec<Message>>, Context, CallOptions)>,
-    Returned<Json<Option<TurnDecision>>>,
+    Returned<Said<JsTurnVerdict>>,
     FnArgs<(Json<Vec<Message>>, Context, CallOptions)>,
     Status,
     false,
@@ -97,8 +90,8 @@ impl TurnHook for JsTurnHook {
         let context = Context::or_null(context.and_then(|c| c.downcast_ref()));
         async move {
             match call_turn(&cb, messages, context).await {
-                Ok(Some(TurnDecision::End)) => Ok(TurnVerdict::End),
-                Ok(Some(TurnDecision::Proceed) | None) => Ok(TurnVerdict::Proceed),
+                Ok(Some(said)) => Ok(said.verdict),
+                Ok(None) => Ok(TurnVerdict::Proceed),
                 Err(error) => Err(anyhow::anyhow!(error)),
             }
         }
@@ -110,12 +103,12 @@ async fn call_turn(
     cb: &TurnCallback,
     messages: Vec<Message>,
     context: Context,
-) -> Result<Option<TurnDecision>, String> {
+) -> Result<Option<JsTurnVerdict>, String> {
     let (options, abort) = call_options();
     let called = cb.call_async_catch((Json(messages), context, options).into());
-    let decision = async { called.await.map_err(reason)?.settle().await }.await;
+    let verdict = async { called.await.map_err(reason)?.settle().await }.await;
     abort.done();
-    decision.map(|decision| decision.0)
+    verdict.map(|verdict| verdict.0)
 }
 
 /// A JavaScript turn hook function as its threadsafe callback.

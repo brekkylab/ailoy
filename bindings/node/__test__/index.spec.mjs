@@ -801,7 +801,7 @@ test('a turn hook that fails ends the turn with its error', async (t) => {
   const fails = [
     [() => { throw new Error('no budget') }, /a turn hook failed: .*no budget/],
     [async () => { throw new Error('no budget') }, /a turn hook failed: .*no budget/],
-    ...[true, 'stop', ToolVerdict.allow(), { end: undefined }].map((v) => [() => v, /not a TurnVerdict/]),
+    ...[true, 'end', ToolVerdict.allow(), { ends: true }, Object.create(TurnVerdict.prototype)].map((v) => [() => v, /not a TurnVerdict/]),
   ]
   for (const [hook, message] of fails) {
     const { error, history } = await underTurnHook(t, hook)
@@ -831,6 +831,15 @@ async function gated(t, hook) {
   }
 }
 
+test('a verdict is an instance of its class', () => {
+  const [allow, deny] = [ToolVerdict.allow(), ToolVerdict.deny('no')]
+  const [proceed, end] = [TurnVerdict.proceed(), TurnVerdict.end()]
+  assert.ok([allow, deny].every((v) => v instanceof ToolVerdict))
+  assert.ok([proceed, end].every((v) => v instanceof TurnVerdict))
+  assert.deepEqual([allow.reason, deny.reason], [null, 'no'])
+  assert.deepEqual([proceed.ends, end.ends], [false, true])
+})
+
 test('a pre-hook allows a call by its verdict or by returning nothing', async (t) => {
   const allowing = [
     () => ToolVerdict.allow(),
@@ -853,6 +862,10 @@ test('a pre-hook that denies, throws or returns anything else refuses the call',
     async () => {
       throw new Error('broken')
     },
+    () => 'allow',
+    () => ({ deny: 'no' }),
+    () => TurnVerdict.proceed(),
+    () => Object.create(ToolVerdict.prototype),
     () => ({ allow: undefined }),
     async () => ({ allow: null }),
     () => ({ deny: 'no', allow: true }),
