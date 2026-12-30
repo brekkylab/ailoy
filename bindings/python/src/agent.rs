@@ -15,7 +15,7 @@ use ailoy::{
     browser::{Browser, UserBrowser},
     datatype::Value,
     message::Message,
-    model::ThinkingEffort,
+    model::{OpenAiOptions, ThinkingEffort},
     tool::{ToolDesc, WebSearchEngineKind},
 };
 use futures::{StreamExt as _, stream::BoxStream};
@@ -279,6 +279,21 @@ impl PyAgentBuilder {
     ) -> PyResult<PyRef<'py, Self>> {
         let schema: Value = from_py(&schema, "a JSON schema")?;
         Self::update(slf, |b| Ok(b.output_schema(schema)))
+    }
+
+    /// Settings only OpenAI's API takes: `service_tier`, `"default"` or `"fast"`. `build` fails
+    /// if the model does not run on that API.
+    #[pyo3(signature = (*, service_tier = None))]
+    fn openai_options<'py>(
+        slf: PyRef<'py, Self>,
+        service_tier: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<PyRef<'py, Self>> {
+        let options = OpenAiOptions {
+            service_tier: service_tier
+                .map(|tier| from_py(&tier, "a service tier"))
+                .transpose()?,
+        };
+        Self::update(slf, |b| Ok(b.openai_options(options)))
     }
 
     /// Make the agent — an awaitable, as `AgentBuilder::build` is a future: it builds the

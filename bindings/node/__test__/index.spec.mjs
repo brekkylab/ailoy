@@ -60,6 +60,26 @@ test('an unknown thinking effort is refused', () => {
   })
 })
 
+test('an unknown service tier is refused', () => {
+  new AgentBuilder('m').openaiOptions({ service_tier: 'fast' })
+  assert.throws(() => new AgentBuilder('m').openaiOptions({ service_tier: 'warp' }), {
+    code: 'INVALID_ARG',
+    message: /openai options/,
+  })
+  assert.throws(() => new AgentBuilder('m').openaiOptions({ serviceTier: 'fast' }), {
+    code: 'INVALID_ARG',
+    message: /serviceTier/,
+  })
+})
+
+test("openai options are refused off OpenAI's API", async (t) => {
+  const org = 'openai-options'
+  setLangModelProvider(org, { backend: 'self-hosted', base_url: 'http://127.0.0.1:9/v1' })
+  t.after(() => removeLangModelProvider(org))
+  const builder = new AgentBuilder(`${org}/m`).openaiOptions({ service_tier: 'fast' })
+  await assert.rejects(builder.build(), { code: 'AILOY_ERROR', message: /openai options/ })
+})
+
 test('an unregistered tool is refused', async (t) => {
   setLangModelProvider('tooled-missing', (org, name) => new Echo(name))
   t.after(() => removeLangModelProvider('tooled-missing'))
@@ -840,6 +860,22 @@ test('a verdict is an instance of its class', () => {
   assert.deepEqual([proceed.ends, end.ends], [false, true])
 })
 
+test('verdicts are deeply equal when they say the same', () => {
+  const says = [
+    () => ToolVerdict.allow(),
+    () => ToolVerdict.deny('no'),
+    () => ToolVerdict.deny('never'),
+    () => TurnVerdict.proceed(),
+    () => TurnVerdict.end(),
+  ]
+  for (const a of says) {
+    for (const b of says) {
+      const compare = a === b ? assert.deepStrictEqual : assert.notDeepStrictEqual
+      compare(a(), b())
+    }
+  }
+})
+
 test('a pre-hook allows a call by its verdict or by returning nothing', async (t) => {
   const allowing = [
     () => ToolVerdict.allow(),
@@ -1148,6 +1184,9 @@ test('a turn that failed lets go of the agent, and aborts no signal', { timeout:
 
 test('a generator of a stopped turn is closed', { timeout: 20000 }, async (t) => {
   t.after(() => removeLangModelProvider('closing'))
+  // The turn is over before its generator is closed, and closing it does not keep the process alive.
+  const alive = setTimeout(() => {}, 20000)
+  t.after(() => clearTimeout(alive))
   // A `finally` that throws reaches nobody, as an unhandled rejection would.
   for (const failing of [false, true]) {
     const closed = later()

@@ -70,6 +70,7 @@ At the start of each turn, after your message is added to the history, the agent
 
 - A turn is a user message and everything after it, up to the next user message. The last `preserve_recent_turns` turns, including the one just started, are left as they are. `1` and `0` both keep only the current turn.
 - In older turns, the content of each tool result becomes `[context truncated]`. The result keeps the id of the call it answers, because some APIs, such as Anthropic's, reject a tool call without a result.
+- Tool results the model has not replied to yet are left as they are, however old. A turn that a [turn hook](/docs/guides/tools/#end-the-turn) ended leaves such results.
 - The system message, your messages and the model's messages (tool calls included) are never changed. No message is removed.
 
 The placeholders replace the results in the agent's history, so `agent.history` shows them too.
@@ -85,6 +86,7 @@ Some limits to be aware of:
 At the start of each turn, if tool results hold more than `max_images` images, the oldest are replaced with `[image from an earlier turn removed]` until `preserve_recent_images` remain.
 
 - Only images in tool results count: screenshots, images read with `imgread`, images an MCP tool returns. Images you attach to your own messages are never replaced.
+- Images the model has not replied to yet, which a turn that a [turn hook](/docs/guides/tools/#end-the-turn) ended can leave, are not replaced either.
 - Nothing is replaced during a turn, so a turn with many screenshots sends them all until the next turn starts.
 - The cap counts images across all turns, including the most recent ones.
 

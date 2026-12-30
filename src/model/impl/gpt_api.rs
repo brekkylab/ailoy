@@ -11,6 +11,8 @@ use futures::{
     future::BoxFuture,
     stream::{self, BoxStream},
 };
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 
 use super::next_event;
 use crate::{
@@ -25,6 +27,23 @@ use crate::{
 };
 
 const API_URL: &str = "https://api.openai.com/v1/responses";
+
+/// Settings only OpenAI's API takes, as [`LangModelOptions::openai`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OpenAiOptions {
+    /// Which tier serves the call; `None` keeps the OpenAI project's setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<ServiceTier>,
+}
+
+/// How OpenAI's API schedules a call, at the price it sets for each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ServiceTier {
+    Default,
+    Fast,
+}
 
 /// Runs OpenAI models through the Responses API (`/v1/responses`).
 ///
@@ -126,6 +145,14 @@ impl GptApiModel {
         // Unstored reasoning can be replayed only in its encrypted form, which comes back
         // only when asked for. A model that does not reason takes the ask all the same.
         obj.insert("include".into(), to_value!(["reasoning.encrypted_content"]));
+
+        if let Some(tier) = options.openai.as_ref().and_then(|o| o.service_tier) {
+            let tier = match tier {
+                ServiceTier::Default => "default",
+                ServiceTier::Fast => "fast",
+            };
+            obj.insert("service_tier".into(), tier.into());
+        }
 
         if let Some(schema) = &options.output_schema {
             obj.insert(
@@ -1042,6 +1069,23 @@ mod tests {
         assert!(reasoning_items(None).is_empty());
         assert!(reasoning_items(Some("opaque-anthropic-signature")).is_empty());
         assert!(reasoning_items(Some(r#"{"type":"reasoning"}"#)).is_empty());
+    }
+
+    #[test]
+    fn the_service_tier_is_sent_only_when_set() {
+        let gpt = GptApiModel::new("gpt-6.1-terra", "k");
+        let messages = [Message::new(Role::User).with_contents([Part::text("hi")])];
+        let tier = |service_tier| {
+            let options = LangModelOptions {
+                openai: Some(OpenAiOptions { service_tier }),
+                ..Default::default()
+            };
+            let body = gpt.body(&messages, &[], &options);
+            body.get("service_tier").cloned()
+        };
+        assert_eq!(tier(None), None);
+        assert_eq!(tier(Some(ServiceTier::Default)), Some("default".into()));
+        assert_eq!(tier(Some(ServiceTier::Fast)), Some("fast".into()));
     }
 
     #[test]

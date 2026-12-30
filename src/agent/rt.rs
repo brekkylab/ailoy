@@ -9,6 +9,7 @@ use futures::{
 
 use super::{
     AgentSpec, AgentState, ContextManager,
+    context::unread_from,
     hook::{TurnHook, TurnVerdict},
     image::fit_images_off_runtime,
     memory::{memory_tool, render_memory},
@@ -19,7 +20,9 @@ use crate::{
     browser,
     datatype::Value,
     message::{Delta as _, FinishReason, Message, MessageDeltaOutput, MessageOutput, Part, Role},
-    model::{InferLangModel, LangModelOptions, RequestRefused, create_lang_model},
+    model::{
+        InferLangModel, LangModelOptions, RequestRefused, check_vendor_options, create_lang_model,
+    },
     tool::{
         CancellationToken, ToolCall, ToolDesc, ToolEnv, ToolFunc, ToolPostHook, ToolPreHook,
         ToolVerdict, create_tool, r#impl::get_web_search_tool_factory, tool_error,
@@ -80,10 +83,13 @@ impl Agent {
     /// the skills of the sandbox's abins and [`AgentSpec::memory`] is put first.
     ///
     /// Errors if the folders on the way to the memory cannot be made, its file cannot be read,
-    /// or `spec.tools` has a `memory` tool beside it. Async because skills are read through the
-    /// sandbox.
+    /// or `spec.tools` has a `memory` tool beside it; or if the model does not run on the API
+    /// `spec.model_options` has settings for. Async because skills are read through the sandbox.
     pub async fn try_with_state(spec: AgentSpec, mut state: AgentState) -> anyhow::Result<Self> {
         let model = create_lang_model(&spec.model).await?;
+        if let Some(options) = &spec.model_options {
+            check_vendor_options(&spec.model, options)?;
+        }
 
         if spec.memory.is_some() && spec.tools.iter().any(|d| d.name == "memory") {
             anyhow::bail!("the spec has a `memory` tool of its own beside a memory");
@@ -210,8 +216,9 @@ impl Agent {
         self.run_inner(query.into(), None)
     }
 
-    /// Like [`run`](Self::run), but lends every tool and hook of the turn `context`, which each
-    /// reads with [`ToolEnv::context`]. The agent does not keep it: the next turn has its own.
+    /// Like [`run`](Self::run), but lends every tool and hook of the turn `context`. Tools and tool
+    /// hooks read it with [`ToolEnv::context`], and a [`TurnHook`] is handed it. The agent does not
+    /// keep it: the next turn has its own.
     pub fn run_with_ctx(
         &mut self,
         query: impl Into<Message>,
@@ -565,10 +572,7 @@ fn replace_last_parts(
     what: &str,
     refused: &RequestRefused,
 ) -> Option<Vec<Message>> {
-    let from = history
-        .iter()
-        .rposition(|m| m.role == Role::Assistant)
-        .map_or(0, |i| i + 1);
+    let from = unread_from(history);
     let unread = &mut history[from..];
     let results = unread.iter().filter(|m| m.role == Role::Tool);
     if !results.flat_map(|m| &m.contents).any(is_refused) {
@@ -1744,6 +1748,30 @@ mod tests {
             assert_eq!(images_in(agent.history()), 0);
             assert_eq!(text_of(agent.history().last().unwrap()), "done");
         }
+    }
+
+    /// An image of the query's own stays when the one in the results before it is replaced.
+    #[tokio::test]
+    async fn test_a_refused_result_after_its_turn_ended_leaves_the_query_image() {
+        let script = [calls(&[("c1", "shot")]), refused(), answer("done")];
+        let (model, spec) = scripted("test-agent-refused-ended-query-image", script);
+        let state = AgentState::new().with_turn_hook(Arc::new(Decides(
+            |_: &[Message], _: Option<&(dyn Any + Send + Sync)>| Ok(TurnVerdict::End),
+        )));
+        let mut agent = Agent::try_with_state(spec, state).await.unwrap();
+        drive(&mut agent, false, Arc::new(())).await.unwrap();
+
+        let image = Part::image_embedded("image/png", Bytes::from(vec![0u8; 4])).unwrap();
+        let query = user("compare").with_contents([Part::text("compare"), image.clone()]);
+        agent
+            .run(query)
+            .try_for_each(async |_| Ok(()))
+            .await
+            .unwrap();
+        let seen = model.seen.lock().unwrap();
+        assert_eq!(images_in(&seen[1]), 2);
+        assert_eq!(images_in(&seen[2]), 1);
+        assert_eq!(seen[2].last().unwrap().contents.last(), Some(&image));
     }
 
     #[tokio::test]

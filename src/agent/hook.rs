@@ -9,7 +9,7 @@ use futures::future::BoxFuture;
 use crate::message::Message;
 
 /// Whether a turn goes on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TurnVerdict {
     /// The model is asked again, with the tool results.
     Proceed,

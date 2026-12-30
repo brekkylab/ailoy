@@ -67,7 +67,7 @@ while let Some(output) = stream.next().await {
 
 **Returns** an async iterator of [`MessageOutput`](/docs/sdk/types/#messageoutput).
 
-**Raises** while iterating, if the model fails before its first message (your query is removed from the history so you can retry), or if the model's reply is cut off at its output limit (the cut reply is returned first). A failing tool doesn't end the turn. See [Handle errors](/docs/guides/running/#handle-errors).
+**Raises** while iterating, if the model fails before its first message (your query is removed from the history so you can retry), if the model's reply is cut off at its output limit (the cut reply is returned first), or if a [turn hook](/docs/guides/tools/#end-the-turn) fails (the tool results stay in the history). A failing tool doesn't end the turn. See [Handle errors](/docs/guides/running/#handle-errors).
 
 One agent runs one turn at a time. A second `run` or `run_stream` on the same agent waits until the first turn ends. To run turns in parallel, build one agent for each. In Rust, the compiler enforces this, since `run` and `run_stream` borrow the agent mutably.
 
@@ -145,7 +145,7 @@ while let Some(output) = stream.next().await {
 
 ## run_with_ctx
 
-Rust only. Runs a turn like `run`, with a context, any `Send + Sync` value, lent to every [hook](/docs/guides/tools/#hooks) and every tool built with [`ToolFunc::new`](/docs/sdk/tools/#write-the-function). Each reads it with `env.context::<T>()`. `run_stream_with_ctx` is the streaming form. In Python and Node.js, pass `context` to [`run`](#run)/[`run_stream`](#run_stream) instead.
+Rust only. Runs a turn like `run`, with a context, any `Send + Sync` value, lent to every [hook](/docs/guides/tools/#hooks) and every tool built with [`ToolFunc::new`](/docs/sdk/tools/#write-the-function). Tools and tool hooks read it with `env.context::<T>()`, and a [turn hook](/docs/guides/tools/#end-the-turn) gets it as its `context` argument. `run_stream_with_ctx` is the streaming form. In Python and Node.js, pass `context` to [`run`](#run)/[`run_stream`](#run_stream) instead.
 
 ```rust
 fn run_with_ctx(

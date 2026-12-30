@@ -70,6 +70,7 @@ In Python and Node.js, the builder is changed in place, and `build()` empties it
 | [`context_manager`](#context_manager) | Keeps the history under the model's limits. |
 | [`thinking_effort`](#thinking_effort) | Sets how much the model reasons. |
 | [`output_schema`](#output_schema) | Makes answers match a JSON schema. |
+| [`openai_options`](#openai_options) | Sets what only OpenAI's API takes. |
 | [`history`](#history) | Starts from a saved conversation. |
 | [`build`](#build) | Creates the agent. |
 
@@ -820,6 +821,43 @@ let agent = AgentBuilder::new("anthropic/claude-haiku-5-5")
 
 </TabItem>
 </Tabs>
+
+## openai_options
+
+Settings only OpenAI's own API takes. Node.js: `openaiOptions`.
+
+<Tabs syncKey="lang">
+<TabItem label="Python" icon="seti:python">
+
+```python
+.openai_options(*, service_tier: Literal["default", "fast"] | None = None) -> AgentBuilder
+```
+
+</TabItem>
+<TabItem label="Node.js" icon="seti:javascript">
+
+```js
+.openaiOptions(options: { service_tier?: 'default' | 'fast' }): AgentBuilder
+```
+
+</TabItem>
+<TabItem label="Rust" icon="seti:rust">
+
+```rust
+use ailoy::model::{OpenAiOptions, ServiceTier};
+
+.openai_options(options: OpenAiOptions) -> AgentBuilder
+// OpenAiOptions { service_tier: Some(ServiceTier::Fast) }
+```
+
+</TabItem>
+</Tabs>
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `service_tier` | [`ServiceTier`](/docs/sdk/types/#servicetier) | Which tier serves the calls. If not set, your OpenAI project's setting. |
+
+[`build`](#build) fails unless the model is of the `openai` org on the `api` backend, or a custom model. See [Options for OpenAI's API](/docs/guides/model-providers/#options-for-openais-api).
 
 ## history
 

@@ -12,6 +12,7 @@ from .types import (
     Message,
     MessageDeltaOutput,
     MessageOutput,
+    ServiceTier,
     ThinkingEffort,
     ToolCall,
     ToolDesc,
@@ -34,6 +35,10 @@ class ToolVerdict:
     def deny(reason: str) -> ToolVerdict:
         """Refuse the call; the model gets ``reason`` as the result."""
         ...
+    @property
+    def reason(self) -> str | None:
+        """Why the call is refused, or ``None`` when it is allowed."""
+        ...
 
 class TurnVerdict:
     """A turn hook's say over whether the turn goes on."""
@@ -45,6 +50,10 @@ class TurnVerdict:
     @staticmethod
     def end() -> TurnVerdict:
         """End the turn with the tool results, without a reply to them."""
+        ...
+    @property
+    def ends(self) -> bool:
+        """Whether the turn ends."""
         ...
 
 #: A pre-hook: given the call and the run's ``context``, return ``ToolVerdict.deny(reason)`` to
@@ -124,6 +133,7 @@ class AgentBuilder:
     ) -> Self: ...
     def thinking_effort(self, effort: ThinkingEffort) -> Self: ...
     def output_schema(self, schema: dict[str, Value]) -> Self: ...
+    def openai_options(self, *, service_tier: ServiceTier | None = None) -> Self: ...
     async def build(self) -> Agent: ...
 
 class AgentRun(Generic[_T]):

@@ -21,10 +21,10 @@ use ailoy::{
 };
 use futures::{FutureExt as _, StreamExt as _, future::BoxFuture, stream};
 use napi::{
-    Env, JsValue, Status, ValueType,
+    Env, JsValue, Property, PropertyAttributes, Status, ValueType,
     bindgen_prelude::{
-        ClassInstance, FnArgs, FromNapiValue, Function, JsObjectValue, JsValuesTupleIntoVec,
-        Object, Promise, ToNapiValue, TypeTag, Unknown,
+        ClassInstance, FnArgs, FromNapiValue, Function, JavaScriptClassExt, JsObjectValue,
+        JsValuesTupleIntoVec, Object, Promise, ToNapiValue, TypeTag, Unknown,
     },
     sys,
     threadsafe_function::ThreadsafeFunction,
@@ -227,17 +227,17 @@ pub struct JsToolVerdict {
 #[napi]
 impl JsToolVerdict {
     /// Let the call run.
-    #[napi(factory)]
-    pub fn allow() -> Self {
+    #[napi]
+    pub fn allow(env: &Env) -> napi::Result<ClassInstance<'_, JsToolVerdict>> {
         let verdict = ToolVerdict::Allow;
-        Self { verdict }
+        Self { verdict }.into_js(env)
     }
 
     /// Refuse the call; the model gets `reason` as the result and can try something else.
-    #[napi(factory)]
-    pub fn deny(reason: String) -> Self {
+    #[napi]
+    pub fn deny(env: &Env, reason: String) -> napi::Result<ClassInstance<'_, JsToolVerdict>> {
         let verdict = ToolVerdict::Deny(reason);
-        Self { verdict }
+        Self { verdict }.into_js(env)
     }
 
     /// Why the call is refused, or `null` when it is allowed.
@@ -251,13 +251,36 @@ impl JsToolVerdict {
 }
 
 /// A class whose instances a hook returns.
-pub trait Verdict: Clone + TypeTag + 'static {
+pub trait Verdict: Clone + TypeTag + JavaScriptClassExt + 'static {
     /// The class's name in JavaScript.
     const NAME: &'static str;
+    /// The getter that reads what a verdict says.
+    const SAYS: &'static str;
+
+    /// What the verdict says, as [`SAYS`](Self::SAYS) reads it.
+    fn says(&self) -> impl ToNapiValue;
+
+    /// The verdict as an instance that holds what it says as a property of its own. A getter is on
+    /// the prototype, where `assert.deepStrictEqual` and `console.log` do not look: with it alone,
+    /// any two verdicts of a class are deeply equal.
+    fn into_js(self, env: &Env) -> napi::Result<ClassInstance<'_, Self>> {
+        let says = Property::new()
+            .with_utf8_name(Self::SAYS)?
+            .with_napi_value(env, self.says())?
+            .with_property_attributes(PropertyAttributes::Enumerable);
+        let verdict = self.into_instance(env)?;
+        verdict.as_object(env).define_properties(&[says])?;
+        Ok(verdict)
+    }
 }
 
 impl Verdict for JsToolVerdict {
     const NAME: &'static str = "ToolVerdict";
+    const SAYS: &'static str = "reason";
+
+    fn says(&self) -> impl ToNapiValue {
+        self.reason()
+    }
 }
 
 /// What a hook that gives a verdict returned: an instance of `T`, or nothing. Anything else fails to
