@@ -840,6 +840,22 @@ test('a verdict is an instance of its class', () => {
   assert.deepEqual([proceed.ends, end.ends], [false, true])
 })
 
+test('verdicts are deeply equal when they say the same', () => {
+  const says = [
+    () => ToolVerdict.allow(),
+    () => ToolVerdict.deny('no'),
+    () => ToolVerdict.deny('never'),
+    () => TurnVerdict.proceed(),
+    () => TurnVerdict.end(),
+  ]
+  for (const a of says) {
+    for (const b of says) {
+      const compare = a === b ? assert.deepStrictEqual : assert.notDeepStrictEqual
+      compare(a(), b())
+    }
+  }
+})
+
 test('a pre-hook allows a call by its verdict or by returning nothing', async (t) => {
   const allowing = [
     () => ToolVerdict.allow(),

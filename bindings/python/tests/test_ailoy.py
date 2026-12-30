@@ -794,6 +794,21 @@ async def test_a_turn_hook_ends_the_turn_once_the_answer_is_handed_over(streamed
     assert asked == [agent.history]
 
 
+def test_verdicts_compare_by_what_they_say():
+    says = [
+        ToolVerdict.allow,
+        lambda: ToolVerdict.deny("no"),
+        lambda: ToolVerdict.deny("never"),
+        TurnVerdict.proceed,
+        TurnVerdict.end,
+    ]
+    for i, a in enumerate(says):
+        assert [a() == b() for b in says] == [i == j for j in range(len(says))]
+    assert len({say() for say in says * 2}) == len(says)
+    assert [say().reason for say in says[:3]] == [None, "no", "never"]
+    assert [say().ends for say in says[3:]] == [False, True]
+
+
 @pytest.mark.parametrize("verdict", [None, TurnVerdict.proceed()])
 async def test_a_turn_goes_on_unless_its_hook_ends_it(verdict):
     contexts = []
