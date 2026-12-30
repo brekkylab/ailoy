@@ -131,13 +131,6 @@ class ToolCall(TypedDict):
     args: Value
 
 
-class CallResult(TypedDict):
-    """One call of the model's reply and the result it got, as a turn hook is asked of them."""
-
-    call: ToolCall
-    result: Message
-
-
 ThinkingEffort = Literal["low", "medium", "high"]
 
 

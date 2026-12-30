@@ -775,13 +775,13 @@ async def test_a_turn_hook_ends_the_turn_once_the_answer_is_handed_over(streamed
 
     asked = []
 
-    def answered(results, context):
-        asked.append(results)
+    def answered(messages, context):
+        asked.append(messages)
         return TurnVerdict.end() if "answer" in context else TurnVerdict.proceed()
 
-    async def answered_later(results, context):
+    async def answered_later(messages, context):
         await asyncio.sleep(0)
-        return answered(results, context)
+        return answered(messages, context)
 
     hook = answered_later if later else answered
     agent = await AgentBuilder(MODEL).tool(tool("submit", submit)).turn_hook(hook).build()
@@ -791,16 +791,14 @@ async def test_a_turn_hook_ends_the_turn_once_the_answer_is_handed_over(streamed
         pass
     assert context == {"answer": "Paris"}
     assert [m["role"] for m in agent.history] == ["user", "assistant", "tool"]
-    [[asked]] = asked
-    assert asked["call"] == {"id": "call_1", "name": "submit", "args": {"city": "Paris"}}
-    assert asked["result"] == agent.history[-1]
+    assert asked == [agent.history]
 
 
 @pytest.mark.parametrize("verdict", [None, TurnVerdict.proceed()])
 async def test_a_turn_goes_on_unless_its_hook_ends_it(verdict):
     contexts = []
 
-    def hook(results, context):
+    def hook(messages, context):
         contexts.append(context)
         return verdict
 
@@ -811,17 +809,17 @@ async def test_a_turn_goes_on_unless_its_hook_ends_it(verdict):
 
 
 async def test_a_turn_hook_that_fails_ends_the_turn_with_its_error():
-    def raises(results, context):
+    def raises(messages, context):
         raise RuntimeError("no budget")
 
-    async def raises_later(results, context):
+    async def raises_later(messages, context):
         raise RuntimeError("no budget")
 
     for hook, error in [
         (raises, "a turn hook failed: RuntimeError: no budget"),
         (raises_later, "a turn hook failed: RuntimeError: no budget"),
-        (lambda results, context: True, "a turn hook returns"),
-        (lambda results, context: ToolVerdict.allow(), "a turn hook returns"),
+        (lambda messages, context: True, "a turn hook returns"),
+        (lambda messages, context: ToolVerdict.allow(), "a turn hook returns"),
     ]:
         agent = await AgentBuilder(MODEL).tool(tool("weather", lambda city: "sunny")).turn_hook(hook).build()
         with pytest.raises(AiloyError, match=error):

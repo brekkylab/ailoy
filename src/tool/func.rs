@@ -20,9 +20,9 @@ pub(crate) fn tool_error(id: String, reason: impl std::fmt::Display) -> Message 
         .with_id(id)
 }
 
-/// What an agent lends a tool or a hook for one call of it: its sandbox, the run's context, and the
-/// signal that the call was stopped. Each reads what it needs; a tool that needs something it was
-/// not lent reports that as its own error.
+/// What an agent lends a tool, and the hooks around it, for one call: its sandbox, the run's
+/// context, and the signal that the call was stopped. Each reads what it needs; a tool that needs
+/// something it was not lent reports that as its own error.
 #[derive(Clone, Copy)]
 pub struct ToolEnv<'a> {
     sandbox: Option<&'a Sandbox>,

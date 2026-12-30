@@ -7,7 +7,6 @@ from virtx import Sandbox
 from .types import (
     AgentSpec,
     Backend,
-    CallResult,
     LangModelOptions,
     LangModelServer,
     Message,
@@ -41,11 +40,11 @@ class TurnVerdict:
 
     @staticmethod
     def proceed() -> TurnVerdict:
-        """Ask the model again, with the results."""
+        """Ask the model again, with the tool results."""
         ...
     @staticmethod
     def end() -> TurnVerdict:
-        """End the turn with the results, without a reply to them."""
+        """End the turn with the tool results, without a reply to them."""
         ...
 
 #: A pre-hook: given the call and the run's ``context``, return ``ToolVerdict.deny(reason)`` to
@@ -57,10 +56,10 @@ ToolPreHook = Callable[[ToolCall, Any], ToolVerdict | None | Awaitable[ToolVerdi
 #: model, which gets an error instead. May be a coroutine.
 ToolPostHook = Callable[[ToolCall, Message, Any], Message | None | Awaitable[Message | None]]
 #: A turn hook, asked each time every call of the model's reply has its result, so any number of
-#: times in a turn: given those calls with their results, and the run's ``context``, return
-#: ``TurnVerdict.end()`` to end the turn, or ``TurnVerdict.proceed()`` / ``None`` to ask the model
-#: again. One that raises ends the turn with an error. May be a coroutine.
-TurnHook = Callable[[list[CallResult], Any], TurnVerdict | None | Awaitable[TurnVerdict | None]]
+#: times in a turn: given the turn's messages so far, from its query to those results, and the run's
+#: ``context``, return ``TurnVerdict.end()`` to end the turn, or ``TurnVerdict.proceed()`` /
+#: ``None`` to ask the model again. One that raises ends the turn with an error. May be a coroutine.
+TurnHook = Callable[[list[Message], Any], TurnVerdict | None | Awaitable[TurnVerdict | None]]
 
 class AgentBuilder:
     """Filled in place and emptied by ``build()``. Every setter returns this builder."""

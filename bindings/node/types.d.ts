@@ -120,12 +120,6 @@ export interface ToolCall {
   args: Value
 }
 
-/** One call of the model's reply and the result it got, as a turn hook is asked of them. */
-export interface CallResult {
-  call: ToolCall
-  result: Message
-}
-
 /** What `ToolVerdict.allow()` and `ToolVerdict.deny(reason)` make. */
 export type Verdict = 'allow' | { deny: string }
 
@@ -155,11 +149,11 @@ export type ToolPostHook = (
 
 /**
  * Whether the turn goes on: a verdict, or nothing to ask the model again. Asked each time every call
- * of the model's reply has its result, so any number of times in a turn. One that throws ends the
- * turn with an error.
+ * of the model's reply has its result, so any number of times in a turn, with the turn's messages so
+ * far, from its query to those results. One that throws ends the turn with an error.
  */
 export type TurnHook = (
-  results: Array<CallResult>,
+  messages: Array<Message>,
   context: any,
   options: CallOptions,
 ) => TurnDecision | null | undefined | void | Promise<TurnDecision | null | undefined | void>

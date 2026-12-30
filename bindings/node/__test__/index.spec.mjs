@@ -771,19 +771,14 @@ test('a turn hook ends the turn once every call has its result', async (t) => {
   for (const start of ['run', 'runStream']) {
     for (const verdict of [() => TurnVerdict.end(), async () => TurnVerdict.end()]) {
       const asked = []
-      const hook = (results, context) => {
-        asked.push({ results, context })
+      const hook = (messages, context) => {
+        asked.push({ messages, context })
         return verdict()
       }
       const { error, history } = await underTurnHook(t, hook, start)
       assert.equal(error, null)
       assert.deepEqual(history.map((m) => m.role), ['user', 'assistant', 'tool'])
-      assert.equal(asked.length, 1)
-      assert.deepEqual(asked[0].context, { limit: 1 })
-      const [{ call, result }] = asked[0].results
-      assert.equal(call.name, ADD.name)
-      assert.deepEqual(call.args, { a: 2, b: 3 })
-      assert.deepEqual(result, history.at(-1))
+      assert.deepEqual(asked, [{ messages: history, context: { limit: 1 } }])
     }
   }
 })

@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
+use super::hook::TurnHook;
 use crate::{
     browser::BrowserSession,
     console::Sandbox,
     message::Message,
-    tool::{ToolPostHook, ToolPreHook, TurnHook},
+    tool::{ToolPostHook, ToolPreHook},
 };
 
 /// What an [`Agent`](super::Agent) carries from one turn to the next.

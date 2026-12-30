@@ -359,7 +359,7 @@ A hook lets your program watch each tool call the agent makes, refuse it, rewrit
 
 - A **pre-hook** is asked before a call runs, with the call (`id`, `name`, `args`) and the run's [context](#the-run-context). Return `ToolVerdict.deny(reason)` to refuse the call: the model gets the reason as the result and can try something else. Return `ToolVerdict.allow()`, or nothing, to let it run. Pre-hooks run in the order you add them, and the first to refuse stops the call.
 - A **post-hook** is asked after a call, one that failed included, with the call, its result, and the context. Return a message to put in the result's place, or nothing to keep it. Post-hooks run in order, each one rewriting what the last returned, and the [size limit](#how-long-tool-results-are-handled) applies after the last, so the first one reads the tool's result whole. A call a pre-hook refused is not passed to them.
-- A **turn hook** is asked whether the turn goes on, each time every call the model made in one step has its result. It can be asked many times in a turn, and isn't asked when the model answers without calling a tool. It gets those calls with their results, refused ones included, and the context. Return `TurnVerdict.end()` to [end the turn](#end-the-turn), or `TurnVerdict.proceed()`, or nothing, to ask the model again. Turn hooks run in the order you add them, and the first to end the turn is the last asked.
+- A **turn hook** is asked whether the turn goes on, each time every call the model made in one step has its result. It can be asked many times in a turn, and isn't asked when the model answers without calling a tool. It gets the messages of the turn so far, from your query to those results, and the context. Return `TurnVerdict.end()` to [end the turn](#end-the-turn), or `TurnVerdict.proceed()`, or nothing, to ask the model again. Turn hooks run in the order you add them, and the first to end the turn is the last asked.
 
 A hook may be async (Python), return a promise (Node.js), or return a `BoxFuture` (Rust). In Rust you implement the `ToolPreHook`, `ToolPostHook` or `TurnHook` trait and add it as an `Arc<dyn …>`.
 
@@ -367,7 +367,7 @@ A pre-hook that throws, or returns something that is not a verdict, refuses the 
 
 A turn hook that throws, or returns something that is not a verdict, ends the turn with an error that your loop gets. The results stay in the history.
 
-In Python and Node.js, a hook gets copies of the calls and the results. Changing one in place has no effect, so return the new message instead. In Node.js, an integer past 4,294,967,295 in either is a `BigInt`: compare it with `1767000000000n`, and give `JSON.stringify` a function that turns it into text.
+In Python and Node.js, a hook gets copies of the call, the result and the messages. Changing one in place has no effect, so return the new message instead. In Node.js, an integer past 4,294,967,295 in any of them is a `BigInt`: compare it with `1767000000000n`, and give `JSON.stringify` a function that turns it into text.
 
 :::note
 Nothing logs what a failed pre-hook or post-hook threw, and a post-hook that only records results withholds them too when it fails. Catch its errors in the hook, to log them and let the result through.
@@ -546,9 +546,9 @@ def submit_answer(answer, context):
     context["answer"] = answer
 
 
-def answered(results, context):
-    context["calls"] += len(results)
-    if "answer" in context or context["calls"] >= 20:
+def answered(messages, context):
+    calls = sum(message["role"] == "tool" for message in messages)
+    if "answer" in context or calls >= 20:
         return TurnVerdict.end()
 
 
@@ -566,7 +566,7 @@ desc = register_tool(
 )
 agent = await AgentBuilder(model).tool(desc).turn_hook(answered).build()
 
-context = {"calls": 0}
+context = {}
 async for output in agent.run("How many moons does Mars have?", context=context):
     ...
 print(context.get("answer"))
@@ -580,15 +580,15 @@ A tool and a hook each get a copy of the context, so they share a variable inste
 ```js
 const { TurnVerdict } = require('@brekkylab/ailoy')
 
-let turn
+let submitted
 const submitAnswer = ({ answer }) => {
   if (!answer) throw new Error('the answer is empty')
-  turn.answer = answer
+  submitted = answer
 }
 
-const answered = (results) => {
-  turn.calls += results.length
-  if (turn.answer || turn.calls >= 20) return TurnVerdict.end()
+const answered = (messages) => {
+  const calls = messages.filter((message) => message.role === 'tool').length
+  if (submitted || calls >= 20) return TurnVerdict.end()
 }
 
 const desc = registerTool(
@@ -605,41 +605,41 @@ const desc = registerTool(
 )
 const agent = await new AgentBuilder(model).tool(desc).turnHook(answered).build()
 
-turn = { calls: 0 }
+submitted = undefined
 for await (const output of agent.run('How many moons does Mars have?')) {
   // ...
 }
-console.log(turn.answer)
+console.log(submitted)
 ```
 
 </TabItem>
 <TabItem label="Rust" icon="seti:rust">
 
-Here `submit_answer` is built with [`ToolFunc::new`](/docs/sdk/tools/#write-the-function) and sets `answer` in the context:
+Here `submit_answer` is built with [`ToolFunc::new`](/docs/sdk/tools/#write-the-function) and sets the answer in the context:
 
 ```rust
-use std::sync::{Arc, OnceLock, atomic::{AtomicUsize, Ordering}};
+use std::{any::Any, sync::{Arc, OnceLock}};
 
-use ailoy::tool::{CallResult, ToolEnv, TurnHook, TurnVerdict};
+use ailoy::{agent::{TurnHook, TurnVerdict}, message::{Message, Role}};
 use futures::future::{BoxFuture, FutureExt as _};
 
-/// The run's context.
+/// The run's context: the answer, once it is handed over.
 #[derive(Default)]
-struct Turn {
-    answer: OnceLock<String>,
-    calls: AtomicUsize,
-}
+struct Answer(OnceLock<String>);
 
 struct Answered;
 
 impl TurnHook for Answered {
-    fn after_calls(&self, results: &[CallResult], env: ToolEnv<'_>) -> BoxFuture<'static, anyhow::Result<TurnVerdict>> {
-        let over = env.context::<Turn>().is_some_and(|turn| {
-            let calls = turn.calls.fetch_add(results.len(), Ordering::Relaxed) + results.len();
-            turn.answer.get().is_some() || calls >= 20
-        });
+    fn after_calls(
+        &self,
+        messages: &[Message],
+        context: Option<&(dyn Any + Send + Sync)>,
+    ) -> BoxFuture<'static, anyhow::Result<TurnVerdict>> {
+        let calls = messages.iter().filter(|m| m.role == Role::Tool).count();
+        let answer = context.and_then(|c| c.downcast_ref::<Answer>());
+        let answered = answer.is_some_and(|a| a.0.get().is_some());
         async move {
-            Ok(match over {
+            Ok(match answered || calls >= 20 {
                 true => TurnVerdict::End,
                 false => TurnVerdict::Proceed,
             })
@@ -654,8 +654,8 @@ let mut agent = AgentBuilder::new(model)
     .build()
     .await?;
 
-let turn = Arc::new(Turn::default());
-let mut stream = agent.run_with_ctx("How many moons does Mars have?", turn.clone());
+let answer = Arc::new(Answer::default());
+let mut stream = agent.run_with_ctx("How many moons does Mars have?", answer.clone());
 ```
 
 </TabItem>

@@ -38,7 +38,7 @@ use crate::{
     console,
     convert::{Json, from_js, object, options_of, query, string},
     error::{self, Result, invalid, promise, thrown, unsigned},
-    tool,
+    tool, turn_hook,
 };
 
 /// A value let go of on the runtime it was made on: what an agent or a turn's stream holds may
@@ -217,9 +217,9 @@ impl JsAgentBuilder {
         this: This<'env>,
         #[napi(ts_arg_type = "TurnHook")] hook: Unknown<'_>,
     ) -> Result<This<'env>> {
-        let cb = tool::turn_callback(env, hook)?;
+        let cb = turn_hook::turn_callback(env, hook)?;
         self.update(this, |b| {
-            Ok(b.turn_hook(Arc::new(tool::JsTurnHook::new(cb))))
+            Ok(b.turn_hook(Arc::new(turn_hook::JsTurnHook::new(cb))))
         })
     }
 

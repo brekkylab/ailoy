@@ -1,5 +1,5 @@
-//! JavaScript functions bridged into Rust: a tool's [`ToolFunc`], a tool call's [`ToolPreHook`] and
-//! [`ToolPostHook`], and a turn's [`TurnHook`].
+//! JavaScript functions bridged into Rust: a tool's [`ToolFunc`], and a tool call's
+//! [`ToolPreHook`] and [`ToolPostHook`].
 //!
 //! A tool func is called with the model's arguments as one object, whose fields the tool's
 //! parameters schema names, then the run's context, `undefined` if it was given none, and then
@@ -8,19 +8,16 @@
 //! a string, or an array or object of those. A JavaScript tool is not handed the sandbox; one that
 //! runs commands holds its own `Sandbox`.
 //!
-//! A hook is called with the tool call, the run's context and [`CallOptions`], a post-hook also with
-//! the result, and a turn hook with an array of calls and their results in place of the one; see the
-//! hook types below for what each returns. Each is bridged the same way a tool func is.
+//! A hook is called with the tool call, the run's context and [`CallOptions`], and a post-hook also
+//! with the result; see the hook types below for what each returns. Each is bridged the same way a
+//! tool func is.
 
 use std::sync::Arc;
 
 use ailoy::{
     datatype::Value,
     message::{FinishReason, Message, MessageOutput, Part, Role},
-    tool::{
-        CallResult, ToolCall, ToolEnv, ToolFunc, ToolPostHook, ToolPreHook, ToolVerdict, TurnHook,
-        TurnVerdict,
-    },
+    tool::{ToolCall, ToolEnv, ToolFunc, ToolPostHook, ToolPreHook, ToolVerdict},
 };
 use futures::{FutureExt as _, StreamExt as _, future::BoxFuture, stream};
 use napi::{
@@ -192,8 +189,11 @@ impl Context {
     }
 
     fn of(env: ToolEnv<'_>) -> Self {
-        let context = env.context::<Self>().cloned();
-        context.unwrap_or_else(|| Self("null".into()))
+        Self::or_null(env.context::<Self>())
+    }
+
+    pub fn or_null(context: Option<&Self>) -> Self {
+        context.cloned().unwrap_or_else(|| Self("null".into()))
     }
 }
 
@@ -259,46 +259,6 @@ impl JsToolVerdict {
     }
 }
 
-/// What `TurnVerdict.proceed()` and `TurnVerdict.end()` make: `'proceed'` or `'end'`. Anything else a
-/// turn hook returns fails to read as one, which ends the turn with an error.
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase", try_from = "Value")]
-pub enum TurnDecision {
-    Proceed,
-    End,
-}
-
-impl TryFrom<Value> for TurnDecision {
-    type Error = &'static str;
-
-    fn try_from(value: Value) -> Result<Self, Self::Error> {
-        match value.as_str() {
-            Some("proceed") => Ok(TurnDecision::Proceed),
-            Some("end") => Ok(TurnDecision::End),
-            _ => Err("not a TurnVerdict"),
-        }
-    }
-}
-
-/// A turn hook's say over whether the turn goes on. A turn hook returns one, or nothing to proceed.
-#[napi(js_name = "TurnVerdict")]
-pub struct JsTurnVerdict {}
-
-#[napi]
-impl JsTurnVerdict {
-    /// Ask the model again, with the results.
-    #[napi(ts_return_type = "TurnDecision")]
-    pub fn proceed() -> Json<TurnDecision> {
-        Json(TurnDecision::Proceed)
-    }
-
-    /// End the turn with the results, without a reply to them.
-    #[napi(ts_return_type = "TurnDecision")]
-    pub fn end() -> Json<TurnDecision> {
-        Json(TurnDecision::End)
-    }
-}
-
 /// Called with `(call, context, options)`; returns a `ToolVerdict`, or nothing to allow.
 pub type PreCallback = ThreadsafeFunction<
     FnArgs<(Json<ToolCall>, Context, CallOptions)>,
@@ -315,16 +275,6 @@ pub type PostCallback = ThreadsafeFunction<
     FnArgs<(Json<ToolCall>, Json<Message>, Context, CallOptions)>,
     Returned<Json<Option<Message>>>,
     FnArgs<(Json<ToolCall>, Json<Message>, Context, CallOptions)>,
-    Status,
-    false,
-    true,
->;
-
-/// Called with `(results, context, options)`; returns a `TurnVerdict`, or nothing to proceed.
-pub type TurnCallback = ThreadsafeFunction<
-    FnArgs<(Json<Vec<CallResult>>, Context, CallOptions)>,
-    Returned<Json<Option<TurnDecision>>>,
-    FnArgs<(Json<Vec<CallResult>>, Context, CallOptions)>,
     Status,
     false,
     true,
@@ -390,37 +340,6 @@ impl ToolPostHook for JsPostHook {
     }
 }
 
-/// A JavaScript function asked whether the turn goes on once every call of the model's reply has its
-/// result. One that throws, or returns something that is not a verdict, ends the turn with that
-/// error, which goes to the program and not to the model.
-pub struct JsTurnHook(Arc<TurnCallback>);
-
-impl JsTurnHook {
-    pub fn new(cb: TurnCallback) -> Self {
-        JsTurnHook(Arc::new(cb))
-    }
-}
-
-impl TurnHook for JsTurnHook {
-    fn after_calls(
-        &self,
-        results: &[CallResult],
-        env: ToolEnv<'_>,
-    ) -> BoxFuture<'static, anyhow::Result<TurnVerdict>> {
-        let cb = self.0.clone();
-        let results = results.to_vec();
-        let context = Context::of(env);
-        async move {
-            match call_turn(&cb, results, context).await {
-                Ok(Some(TurnDecision::End)) => Ok(TurnVerdict::End),
-                Ok(Some(TurnDecision::Proceed) | None) => Ok(TurnVerdict::Proceed),
-                Err(error) => Err(anyhow::anyhow!(error)),
-            }
-        }
-        .boxed()
-    }
-}
-
 async fn call_pre(
     cb: &PreCallback,
     call: ToolCall,
@@ -446,20 +365,8 @@ async fn call_post(
     message.map(|message| message.0)
 }
 
-async fn call_turn(
-    cb: &TurnCallback,
-    results: Vec<CallResult>,
-    context: Context,
-) -> Result<Option<TurnDecision>, String> {
-    let (options, abort) = call_options();
-    let called = cb.call_async_catch((Json(results), context, options).into());
-    let decision = async { called.await.map_err(reason)?.settle().await }.await;
-    abort.done();
-    decision.map(|decision| decision.0)
-}
-
 /// The JavaScript function `func` as a threadsafe callback, or the error that it is not a function.
-fn callback<T: FromNapiValue>(env: &Env, func: Unknown<'_>) -> error::Result<T> {
+pub fn callback<T: FromNapiValue>(env: &Env, func: Unknown<'_>) -> error::Result<T> {
     match func.get_type().map_err(|e| error::invalid(e.reason))? {
         ValueType::Function => unsafe { T::from_napi_value(env.raw(), func.raw()) }
             .map_err(|e| error::invalid(e.reason)),
@@ -474,10 +381,5 @@ pub fn pre_callback(env: &Env, func: Unknown<'_>) -> error::Result<PreCallback> 
 
 /// A JavaScript post-hook function as its threadsafe callback.
 pub fn post_callback(env: &Env, func: Unknown<'_>) -> error::Result<PostCallback> {
-    callback(env, func)
-}
-
-/// A JavaScript turn hook function as its threadsafe callback.
-pub fn turn_callback(env: &Env, func: Unknown<'_>) -> error::Result<TurnCallback> {
     callback(env, func)
 }

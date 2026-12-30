@@ -9,19 +9,16 @@
 //! message can hold: `None`, a bool, a number, a string, or a list or dict of those. A Python tool
 //! is not handed the sandbox; one that runs commands holds its own `virtx.Sandbox`.
 //!
-//! A hook is called with the tool call and the run's context, a post-hook also with the result, and
-//! a turn hook with a list of calls and their results in place of the one; see the hook types below
-//! for what each returns. Each is bridged the same way a tool func is.
+//! A hook is called with the tool call and the run's context, and a post-hook also with the
+//! result; see the hook types below for what each returns. Each is bridged the same way a tool
+//! func is.
 
 use std::sync::Arc;
 
 use ailoy::{
     datatype::Value,
     message::{FinishReason, Message, MessageOutput, Part, Role},
-    tool::{
-        CallResult, ToolCall, ToolEnv, ToolFunc, ToolPostHook, ToolPreHook, ToolVerdict, TurnHook,
-        TurnVerdict,
-    },
+    tool::{ToolCall, ToolEnv, ToolFunc, ToolPostHook, ToolPreHook, ToolVerdict},
 };
 use futures::{FutureExt as _, StreamExt as _, future::BoxFuture, stream};
 use pyo3::{
@@ -320,38 +317,9 @@ impl PyToolVerdict {
     }
 }
 
-/// A turn hook's say over whether the turn goes on: [`proceed`](Self::proceed) asks the model again,
-/// and [`end`](Self::end) does not. A turn hook returns one, or `None` to proceed.
-#[pyclass(name = "TurnVerdict", module = "ailoy", frozen, from_py_object)]
-#[derive(Clone)]
-pub struct PyTurnVerdict(TurnVerdict);
-
-#[pymethods]
-impl PyTurnVerdict {
-    /// Ask the model again, with the results.
-    #[staticmethod]
-    fn proceed() -> Self {
-        PyTurnVerdict(TurnVerdict::Proceed)
-    }
-
-    /// End the turn with the results, without a reply to them.
-    #[staticmethod]
-    fn end() -> Self {
-        PyTurnVerdict(TurnVerdict::End)
-    }
-
-    fn __repr__(&self) -> &'static str {
-        match self.0 {
-            TurnVerdict::Proceed => "TurnVerdict.proceed()",
-            TurnVerdict::End => "TurnVerdict.end()",
-        }
-    }
-}
-
-/// Registers the verdicts.
+/// Registers [`PyToolVerdict`].
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyToolVerdict>()?;
-    m.add_class::<PyTurnVerdict>()?;
     Ok(())
 }
 
@@ -425,30 +393,6 @@ impl ToolPostHook for PyPostHook {
     }
 }
 
-/// A Python callable asked whether the turn goes on once every call of the model's reply has its
-/// result. One that raises, or returns something that is not a verdict, ends the turn with that
-/// error, which goes to the program and not to the model.
-pub struct PyTurnHook(Arc<Py<PyAny>>);
-
-impl PyTurnHook {
-    pub fn new(cb: Py<PyAny>) -> Self {
-        PyTurnHook(Arc::new(cb))
-    }
-}
-
-impl TurnHook for PyTurnHook {
-    fn after_calls(
-        &self,
-        results: &[CallResult],
-        env: ToolEnv<'_>,
-    ) -> BoxFuture<'static, anyhow::Result<TurnVerdict>> {
-        let cb = self.0.clone();
-        let results = results.to_vec();
-        let context = context_of(env);
-        async move { Ok(call_turn(cb, results, context).await?) }.boxed()
-    }
-}
-
 /// The reason `cb` refuses `call` with, or `None` when it allows it.
 async fn call_pre(
     cb: Arc<Py<PyAny>>,
@@ -495,26 +439,4 @@ async fn call_post(
     .map_err(|e| e.to_string())?;
     Python::attach(|py| from_py::<Option<Message>>(returned.bind(py), "a message or None"))
         .map_err(|e| e.to_string())
-}
-
-async fn call_turn(
-    cb: Arc<Py<PyAny>>,
-    results: Vec<CallResult>,
-    context: Option<Py<PyAny>>,
-) -> PyResult<TurnVerdict> {
-    let returned = call_py(move |py| {
-        let context = context.unwrap_or_else(|| py.None());
-        cb.call1(py, (to_py(py, &results)?, context))
-    })
-    .await?;
-    Python::attach(|py| {
-        let returned = returned.bind(py);
-        if returned.is_none() {
-            return Ok(TurnVerdict::Proceed);
-        }
-        let verdict: PyTurnVerdict = returned.extract().map_err(|_| {
-            PyValueError::new_err("a turn hook returns ailoy.TurnVerdict.proceed()/end() or None")
-        })?;
-        Ok(verdict.0)
-    })
 }
