@@ -17,6 +17,7 @@ What changed in each release of Ailoy, newest first. Each release's full notes a
 - **Your own errors come back as you raised them.** What a custom model or a provider's factory raises ends the turn or `build()` as that error, not as an `AiloyError`. (#781)
 - **Python: `run.aclose()` has to be awaited** to close the turn. (#781)
 - **Rust: a `ToolFunc` takes a `ToolEnv`.** The closure of `ToolFunc::new` has it as a third argument, and `ToolFunc::call` takes it in place of `&Sandbox`. `call_pure` returns the stream itself, and `needs_sandbox` is gone. Tools written with `tool_func!` do not change. (#761)
+- **Rust: `LangModelOptions` has a new field, `openai`.** A literal that names every field needs `openai: None`, or `..Default::default()`. (#773)
 :::
 
 ### New features
@@ -42,6 +43,7 @@ What changed in each release of Ailoy, newest first. Each release's full notes a
 - OpenAI models on Bedrock take `thinking_effort`, and see the images in tool results. (#766, #768)
 - `apply_patch` changes and removes whole lines only. (#786)
 - On Windows, `browser_upload_file` keeps a sandbox file in the session's upload directory whatever the file is called. ([6988de4](https://github.com/brekkylab/ailoy/commit/6988de44ab60e94488a7ae44c3069910368733c7))
+- A Rust project on edition 2021 builds with Rust 1.95 to 1.98. Cargo gave it a version of `html-to-markdown-rs` that needs Rust 1.99. (#789)
 - `edit` refuses an empty `old_string`. (#748)
 - `read` and `read_file` point the model at the shell tool for a file over 10 MiB. (#746)
 
