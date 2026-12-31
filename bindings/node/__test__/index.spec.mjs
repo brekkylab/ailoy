@@ -145,6 +145,16 @@ test('an isolated browser has options of its own', async () => {
   })
 })
 
+test('an isolated browser opens this machine only when told', async () => {
+  serveNowhere('fake-browser')
+  const build = (options) => new AgentBuilder('fake-browser/model').browser(options).build()
+  const startUrl = 'http://localhost:3000'
+  await assert.rejects(build({ isolated: true, startUrl }), { message: /private_network/ })
+  const agent = await build({ isolated: true, privateNetwork: true, startUrl })
+  await agent.close()
+  await assert.rejects(build({ privateNetwork: true }), { message: /Browser::isolated/ })
+})
+
 test('an agent without a browser cannot start one', async () => {
   serveNowhere('fake-browser')
   const agent = await new AgentBuilder('fake-browser/model').build()

@@ -239,6 +239,17 @@ async def test_an_isolated_browser_has_options_of_its_own(tmp_path):
         await AgentBuilder(MODEL).browser(headless=True).build()
 
 
+async def test_an_isolated_browser_opens_this_machine_only_when_told():
+    local = "http://localhost:3000"
+    with pytest.raises(AiloyError, match="private_network"):
+        await AgentBuilder(MODEL).browser(isolated=True, start_url=local).build()
+    browser = AgentBuilder(MODEL).browser(isolated=True, private_network=True, start_url=local)
+    agent = await browser.build()
+    await agent.close()
+    with pytest.raises(AiloyError, match="Browser::isolated"):
+        await AgentBuilder(MODEL).browser(private_network=True).build()
+
+
 async def test_an_agent_without_a_browser_cannot_start_one():
     agent = await AgentBuilder(MODEL).build()
     with pytest.raises(AiloyError, match="no browser"):

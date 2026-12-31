@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 use super::{
     cdp::{self, CallError, Cdp},
+    reach::{self, Reach},
     snapshot,
 };
 
@@ -29,6 +30,8 @@ const SHOT_WIDTH: u32 = 1280;
 struct Tab {
     target: String,
     session: String,
+    /// The origin it shows, once [`Tabs::check_shown`] has let it.
+    cleared: Option<url::Origin>,
 }
 
 impl Tab {
@@ -83,6 +86,9 @@ impl Drop for Held {
 
 pub(super) struct Tabs {
     cdp: Arc<Cdp>,
+    reach: Reach,
+    /// How many of the documents the browser reported [`Self::leave_refused`] has been through.
+    checked: usize,
     tabs: Vec<Tab>,
     current: usize,
     /// From the last snapshot of the current tab, while it shows the document they were taken
@@ -119,9 +125,15 @@ pub(super) struct Look<'a> {
 
 impl Tabs {
     /// The agent's tabs on `cdp`, of which `targets` are those it has; the first is current.
-    pub(super) async fn new(cdp: Arc<Cdp>, targets: &[String]) -> anyhow::Result<Self> {
+    pub(super) async fn new(
+        cdp: Arc<Cdp>,
+        targets: &[String],
+        reach: Reach,
+    ) -> anyhow::Result<Self> {
         let mut tabs = Self {
             cdp,
+            reach,
+            checked: 0,
             tabs: Vec::new(),
             current: 0,
             refs: HashMap::new(),
@@ -129,6 +141,22 @@ impl Tabs {
             shot: None,
             owned: HashSet::new(),
         };
+        if reach == Reach::Public {
+            // Holds each window a page opens until its address will be reported. It is for a
+            // browser that is all the agent's: in the person's it would hold their windows too.
+            tabs.cdp
+                .call(
+                    "Target.setAutoAttach",
+                    json!({
+                        "autoAttach": true,
+                        "waitForDebuggerOnStart": true,
+                        "flatten": true,
+                        "filter": [{ "type": "page" }, { "exclude": true }],
+                    }),
+                    None,
+                )
+                .await?;
+        }
         for target in targets {
             tabs.adopt(target).await?;
         }
@@ -162,18 +190,15 @@ impl Tabs {
 
     /// Attaches to `target` and makes it the agent's current tab.
     async fn adopt(&mut self, target: &str) -> anyhow::Result<()> {
-        let attached = self
-            .cdp
-            .call(
-                "Target.attachToTarget",
-                json!({ "targetId": target, "flatten": true }),
-                None,
-            )
-            .await?;
-        let session = attached["sessionId"]
-            .as_str()
-            .context("attaching gave no session")?
-            .to_string();
+        let session = match self.cdp.page(target) {
+            Some(session) => session,
+            None => {
+                let attach = json!({ "targetId": target, "flatten": true });
+                let attached = self.cdp.call("Target.attachToTarget", attach, None).await?;
+                let session = attached["sessionId"].as_str();
+                session.context("attaching gave no session")?.to_string()
+            }
+        };
         for domain in ["Page.enable", "DOM.enable", "Accessibility.enable"] {
             self.cdp.call(domain, json!({}), Some(&session)).await?;
         }
@@ -193,6 +218,7 @@ impl Tabs {
         self.tabs.push(Tab {
             target: target.to_string(),
             session,
+            cleared: None,
         });
         self.owned.insert(target.to_string());
         self.current = self.tabs.len() - 1;
@@ -230,6 +256,125 @@ impl Tabs {
             self.activate().await;
         }
         Ok(adopted)
+    }
+
+    /// Refuses, and leaves, what the agent's tabs opened from where this browser may not go. A
+    /// page gets there with no tool asked to (by a script, a redirect, a window it opens), so this
+    /// comes before each tool's work, and after it, when what it read may be from such a page.
+    pub(super) async fn leave_refused(&mut self) -> anyhow::Result<()> {
+        let mut refused = None;
+        let mut leaving = Vec::new();
+        // Every document since the last time, as one may have come and gone again meanwhile.
+        let documents = self.cdp.documents(self.checked);
+        for document in &documents {
+            let Some(Err(e)) = document.from.map(|ip| self.reach.check_address(ip)) else {
+                continue;
+            };
+            let tab = self.tab_of(&document.session);
+            // A window the agent does not have yet is checked once it does.
+            if tab.is_none() && self.cdp.is_page(&document.session) {
+                continue;
+            }
+            refused.get_or_insert(e);
+            leaving.extend(tab);
+        }
+        // Answered by the browser, so also for a tab that a dialog or a busy page holds.
+        let all = self.cdp.call("Target.getTargets", json!({}), None).await;
+        let all = all.unwrap_or_default();
+        for i in 0..self.tabs.len() {
+            let info = all["targetInfos"]
+                .as_array()
+                .and_then(|infos| infos.iter().find(|t| t["targetId"] == *self.tabs[i].target));
+            let url = info.and_then(|t| t["url"].as_str()).unwrap_or_default();
+            if let Err(e) = self.check_shown(i, url).await {
+                refused.get_or_insert(e);
+                leaving.push(i);
+            }
+        }
+        let Some(refused) = refused else {
+            self.checked += documents.len();
+            return Ok(());
+        };
+        self.refs.clear();
+        leaving.sort_unstable();
+        leaving.dedup();
+        for i in leaving {
+            if !self.blank(&self.tabs[i].session).await {
+                return Err(refused.context("a page was refused, and its tab could not leave it"));
+            }
+        }
+        self.checked += documents.len();
+        Err(refused.context("a page was refused, and any tab it was in is blank now"))
+    }
+
+    /// The tab that `session` is of, or of a frame in.
+    fn tab_of(&self, session: &str) -> Option<usize> {
+        self.tabs.iter().position(|tab| {
+            tab.session == session || self.cdp.frames(&tab.session).iter().any(|f| f.1 == session)
+        })
+    }
+
+    /// Refuses `url`, which tab `i` shows, by itself and by where its host is. The host is looked
+    /// up when the browser gave no address for it: through a proxy, and for a page that loaded
+    /// before the agent had its tab.
+    async fn check_shown(&mut self, i: usize, url: &str) -> anyhow::Result<()> {
+        if !["http:", "https:", "file:"]
+            .iter()
+            .any(|s| url.starts_with(s))
+        {
+            return Ok(());
+        }
+        let origin = self.reach.check_url(url)?.origin();
+        if self.tabs[i].cleared.as_ref() == Some(&origin) {
+            return Ok(());
+        }
+        let mut known = false;
+        for document in self.cdp.documents(0) {
+            if document.session == self.tabs[i].session
+                && url::Url::parse(&document.url).is_ok_and(|u| u.origin() == origin)
+                && let Some(ip) = document.from
+            {
+                self.reach.check_address(ip)?;
+                known = true;
+            }
+        }
+        if !known {
+            self.reach.check(url).await?;
+        }
+        self.tabs[i].cleared = Some(origin);
+        Ok(())
+    }
+
+    /// Puts the tab of `session` on a blank page with nothing to go back to; whether it is there.
+    async fn blank(&self, session: &str) -> bool {
+        if self.cdp.dialog(session).is_some() {
+            let dismiss = json!({ "accept": false });
+            let _ = self
+                .cdp
+                .call("Page.handleJavaScriptDialog", dismiss, Some(session))
+                .await;
+        }
+        let leave = async {
+            let blank = json!({ "url": "about:blank" });
+            self.cdp.call("Page.navigate", blank, Some(session)).await?;
+            loop {
+                let tree = self
+                    .cdp
+                    .call("Page.getFrameTree", json!({}), Some(session))
+                    .await?;
+                if tree["frameTree"]["frame"]["url"] == "about:blank" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            self.cdp
+                .call("Page.resetNavigationHistory", json!({}), Some(session))
+                .await
+        };
+        matches!(
+            tokio::time::timeout(Duration::from_secs(5), leave).await,
+            Ok(Ok(_))
+        )
     }
 
     /// Brings the current tab to the front, where the person sees it.
@@ -813,12 +958,8 @@ impl Tabs {
 
     pub(super) async fn navigate(&mut self, url: &str, new_tab: bool) -> anyhow::Result<Said> {
         self.no_dialog()?;
-        let scheme = ["about:", "data:", "file:", "blob:"];
-        let url = if url.contains("://") || scheme.iter().any(|s| url.starts_with(s)) {
-            url.to_string()
-        } else {
-            format!("https://{url}")
-        };
+        let url = reach::complete(url);
+        self.reach.check(&url).await?;
         let here = self.eval("location.href").await.unwrap_or_default();
         let here = here.as_str().unwrap_or_default().to_string();
         // A tab still on a new-tab page is navigated in place.
@@ -1431,19 +1572,35 @@ impl Tabs {
         }
     }
 
-    /// The downloads the agent's tabs finished, in the order they began: each file's name and
-    /// where it is on this host.
-    pub(super) fn downloaded(&self) -> Vec<(String, PathBuf)> {
-        self.cdp
+    /// The file named `name` that the agent's tabs downloaded, the last if several: where it is on
+    /// this host. Never any other file here, nor one from where this browser may not go.
+    pub(super) async fn download(&self, name: &str) -> anyhow::Result<PathBuf> {
+        let done: Vec<(String, PathBuf, cdp::Download)> = self
+            .cdp
             .downloads()
             .into_iter()
             .filter(|(_, d)| d.state == "completed" && self.owned.contains(&d.frame))
             .filter_map(|(_, d)| {
-                let path = PathBuf::from(d.path?);
+                let path = PathBuf::from(d.path.as_ref()?);
                 let name = path.file_name()?.to_string_lossy().into_owned();
-                Some((name, path))
+                Some((name, path, d))
             })
-            .collect()
+            .collect();
+        let Some((_, path, download)) = done.iter().rev().find(|(n, ..)| n == name) else {
+            let names: Vec<&str> = done.iter().map(|(n, ..)| n.as_str()).collect();
+            if names.is_empty() {
+                bail!("nothing has been downloaded for you yet");
+            }
+            bail!(
+                "no download named {name:?}; the downloads are {}",
+                names.join(", ")
+            );
+        };
+        match download.from {
+            Some(ip) => self.reach.check_address(ip)?,
+            None => self.reach.check(&download.url).await?,
+        }
+        Ok(path.clone())
     }
 
     async fn click_node(&self, node: &Node) -> Result<(), CallError> {

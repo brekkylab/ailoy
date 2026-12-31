@@ -94,7 +94,7 @@ flate2 = "1"
 tar = "0.4"
 strum_macros = "0.28"
 thiserror = "2.0.15"
-tokio = { version = "1.0", default-features = false, features = ["io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1.0", default-features = false, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 tokio-util = { workspace = true }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }
 unicode-segmentation = "1.12.0"

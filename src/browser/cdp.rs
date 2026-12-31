@@ -2,6 +2,7 @@
 
 use std::{
     collections::HashMap,
+    net::IpAddr,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -60,12 +61,48 @@ pub(super) struct Download {
     /// The frame that began it.
     pub frame: String,
     pub name: String,
+    pub url: String,
+    /// The address it came from, as [`Document::from`].
+    pub from: Option<IpAddr>,
     pub received: u64,
     pub total: u64,
     /// `inProgress`, `completed` or `canceled`.
     pub state: String,
     /// Where it was saved, when the browser says.
     pub path: Option<String>,
+}
+
+/// A document one of the agent's tabs had from the web, whether shown or downloaded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Document {
+    /// The session it was reported on: its tab's, or that of a frame in a process of its own.
+    pub session: String,
+    pub url: String,
+    /// The address the browser had it from; `None` when that was a proxy's, or is not known.
+    pub from: Option<IpAddr>,
+}
+
+impl Document {
+    /// The document of a `Network.responseReceived` event, if it is of one.
+    fn reported(session: &str, params: &Value) -> Option<Self> {
+        let response = &params["response"];
+        let url = response["url"].as_str()?;
+        let parsed = url::Url::parse(url).ok()?;
+        if params["type"] != "Document" || !matches!(parsed.scheme(), "http" | "https") {
+            return None;
+        }
+        // Through a proxy the address is the proxy's, on a port that is not the URL's.
+        let port = parsed.port_or_known_default().map(u64::from);
+        let from = response["remoteIPAddress"]
+            .as_str()
+            .filter(|_| response["remotePort"].as_u64() == port)
+            .and_then(|ip| ip.trim_matches(['[', ']']).parse().ok());
+        Some(Self {
+            session: session.into(),
+            url: url.into(),
+            from,
+        })
+    }
 }
 
 #[derive(Default)]
@@ -80,6 +117,10 @@ struct Shared {
     frames: HashMap<String, Vec<(String, String)>>,
     /// Downloads in the order they began, by guid.
     downloads: Vec<(String, Download)>,
+    /// Sessions attached to pages, by their target.
+    pages: HashMap<String, String>,
+    /// Documents in the order they came.
+    documents: Vec<Document>,
 }
 
 pub(super) struct Cdp {
@@ -194,36 +235,52 @@ impl Cdp {
             Some("Page.javascriptDialogClosed") => {
                 self.shared.lock().unwrap().dialogs.remove(&session);
             }
-            Some("Target.attachedToTarget")
-                if value["params"]["targetInfo"]["type"] == "iframe" =>
-            {
+            Some("Target.attachedToTarget") => {
                 let params = &value["params"];
-                let (Some(frame), Some(child)) = (
+                let (Some(target), Some(child)) = (
                     params["targetInfo"]["targetId"].as_str(),
                     params["sessionId"].as_str(),
                 ) else {
                     return;
                 };
                 let mut shared = self.shared.lock().unwrap();
-                shared
-                    .frames
-                    .entry(session)
-                    .or_default()
-                    .push((frame.to_string(), child.to_string()));
+                if params["targetInfo"]["type"] == "iframe" {
+                    let frames = shared.frames.entry(session).or_default();
+                    frames.push((target.to_string(), child.to_string()));
+                } else {
+                    shared.pages.insert(target.to_string(), child.to_string());
+                }
+                drop(shared);
+                // For its events, not the bodies it would keep.
+                let network = json!({ "maxTotalBufferSize": 0, "maxResourceBufferSize": 0 });
+                self.send("Network.enable", network, Some(child));
+                if params["waitingForDebugger"] == true {
+                    self.send("Runtime.runIfWaitingForDebugger", json!({}), Some(child));
+                }
+            }
+            Some("Network.responseReceived") => {
+                if let Some(document) = Document::reported(&session, &value["params"]) {
+                    self.shared.lock().unwrap().documents.push(document);
+                }
             }
             Some("Browser.downloadWillBegin") => {
                 let params = &value["params"];
+                let url = params["url"].as_str().unwrap_or_default();
+                let mut shared = self.shared.lock().unwrap();
+                let document = shared.documents.iter().rfind(|d| d.url == url);
                 let download = Download {
                     frame: params["frameId"].as_str().unwrap_or_default().into(),
                     name: params["suggestedFilename"]
                         .as_str()
                         .unwrap_or("download")
                         .into(),
+                    url: url.into(),
+                    from: document.and_then(|d| d.from),
                     state: "inProgress".into(),
                     ..Download::default()
                 };
                 let guid = params["guid"].as_str().unwrap_or_default().to_string();
-                self.shared.lock().unwrap().downloads.push((guid, download));
+                shared.downloads.push((guid, download));
             }
             Some("Browser.downloadProgress") => {
                 let params = &value["params"];
@@ -240,7 +297,9 @@ impl Cdp {
             }
             Some("Target.detachedFromTarget") => {
                 let child = value["params"]["sessionId"].as_str().unwrap_or_default();
-                for frames in self.shared.lock().unwrap().frames.values_mut() {
+                let mut shared = self.shared.lock().unwrap();
+                shared.pages.retain(|_, s| s != child);
+                for frames in shared.frames.values_mut() {
                     frames.retain(|(_, s)| s != child);
                 }
             }
@@ -326,6 +385,26 @@ impl Cdp {
             .unwrap_or_default()
     }
 
+    /// The session attached to the page `target`, if one is.
+    pub(super) fn page(&self, target: &str) -> Option<String> {
+        self.shared.lock().unwrap().pages.get(target).cloned()
+    }
+
+    /// Whether `session` is attached to a page, rather than to a frame or no more to anything.
+    pub(super) fn is_page(&self, session: &str) -> bool {
+        self.shared
+            .lock()
+            .unwrap()
+            .pages
+            .values()
+            .any(|s| s == session)
+    }
+
+    /// The documents reported, past the first `seen`.
+    pub(super) fn documents(&self, seen: usize) -> Vec<Document> {
+        self.shared.lock().unwrap().documents[seen..].to_vec()
+    }
+
     /// The downloads the browser has reported, in the order they began.
     pub(super) fn downloads(&self) -> Vec<(String, Download)> {
         self.shared.lock().unwrap().downloads.clone()
@@ -339,5 +418,38 @@ impl Cdp {
             .accepted
             .remove(session)
             .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_document_has_an_address_when_the_browser_connected_to_it() {
+        let event = |kind: &str, url: &str, ip: &str, port: u16| {
+            Document::reported(
+                "S",
+                &json!({
+                    "type": kind,
+                    "response": { "url": url, "remoteIPAddress": ip, "remotePort": port },
+                }),
+            )
+        };
+        let from = |url, ip, port| event("Document", url, ip, port).unwrap().from;
+        let loopback = Some("127.0.0.1".parse().unwrap());
+        assert_eq!(from("http://a.test/", "127.0.0.1", 80), loopback);
+        assert_eq!(from("https://a.test/", "127.0.0.1", 443), loopback);
+        assert_eq!(from("http://a.test:8000/", "127.0.0.1", 8000), loopback);
+        assert_eq!(
+            from("http://[::1]:8000/", "[::1]", 8000),
+            Some("::1".parse().unwrap())
+        );
+        // A proxy's, and a service worker's answer.
+        assert_eq!(from("https://a.test/", "127.0.0.1", 3128), None);
+        assert_eq!(from("https://a.test/", "", 0), None);
+
+        assert_eq!(event("Image", "http://a.test/", "127.0.0.1", 80), None);
+        assert_eq!(event("Document", "data:text/html,x", "", 0), None);
     }
 }

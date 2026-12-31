@@ -182,14 +182,16 @@ impl PyAgentBuilder {
     /// debugging on (Chrome 144 or later by default), once the person allows it; with
     /// `isolated`, one of the agent's own, started on first use and closed with the agent: in a
     /// window unless `headless`, `executable` if given or else a Chromium-based browser installed
-    /// here, on the user data directory `profile` if given or else a fresh one.
+    /// here, on the user data directory `profile` if given or else a fresh one. It opens only
+    /// pages of the public internet, unless `private_network` lets it open those on this machine
+    /// and its private network.
     /// `user_browser` names which of the person's:
     /// `"chrome"`, `"chrome-beta"`, `"chrome-dev"`, `"chrome-canary"`, `"chromium"`, `"edge"`,
     /// `"brave"`, or any other by its user data directory (a path); with none, whichever turned
     /// remote debugging on last. `careful` tells the agent to use sites as a person
     /// would, so sites checking for bots are less likely to turn it away. `start_url` is the page
     /// the agent's tab opens on.
-    #[pyo3(signature = (*, user_browser = None, careful = true, start_url = None, isolated = false, headless = false, executable = None, profile = None))]
+    #[pyo3(signature = (*, user_browser = None, careful = true, start_url = None, isolated = false, headless = false, executable = None, profile = None, private_network = false))]
     #[allow(clippy::too_many_arguments)]
     fn browser<'py>(
         slf: PyRef<'py, Self>,
@@ -200,6 +202,7 @@ impl PyAgentBuilder {
         headless: bool,
         executable: Option<PathBuf>,
         profile: Option<PathBuf>,
+        private_network: bool,
     ) -> PyResult<PyRef<'py, Self>> {
         let mut browser = if isolated {
             Browser::isolated()
@@ -217,6 +220,9 @@ impl PyAgentBuilder {
         }
         if let Some(dir) = profile {
             browser = browser.profile(dir);
+        }
+        if private_network {
+            browser = browser.private_network(true);
         }
         browser = browser.careful(careful);
         if let Some(url) = start_url {

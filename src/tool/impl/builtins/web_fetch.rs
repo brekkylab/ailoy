@@ -447,7 +447,7 @@ fn tool_factory(state: WebFetchState) -> impl Fn(&ToolDesc) -> anyhow::Result<To
     }
 }
 
-mod net_guard {
+pub(crate) mod net_guard {
     //! Egress guard for host-side tools: decides whether a destination is on the
     //! public internet.
     //!
@@ -583,22 +583,43 @@ mod net_guard {
     /// `Ipv4Addr::is_global` is still unstable. Reserved ranges count as
     /// non-public, which errs toward refusing a fetch rather than allowing an
     /// internal one.
-    fn is_public(ip: IpAddr) -> bool {
-        match ip {
+    pub fn is_public(ip: IpAddr) -> bool {
+        match unwrapped(ip) {
             IpAddr::V4(v4) => is_public_v4(v4),
+            IpAddr::V6(v6) => is_public_v6(v6),
+        }
+    }
+
+    /// Is `ip` where a cloud's metadata service answers: link-local, or one of the
+    /// addresses outside that range that Alibaba Cloud, AWS, Google Cloud and Oracle
+    /// Cloud document for theirs?
+    pub fn is_metadata(ip: IpAddr) -> bool {
+        match unwrapped(ip) {
+            IpAddr::V4(v4) => v4.is_link_local() || v4 == Ipv4Addr::new(100, 100, 100, 200),
             IpAddr::V6(v6) => {
-                // An IPv4 address embedded in an IPv6 one is still that IPv4
-                // address at the far end: `::ffff:127.0.0.1` reaches loopback, and
-                // `64:ff9b::127.0.0.1` does too wherever a NAT64 gateway sits in
-                // the path. Judge the embedded address, not the wrapper.
-                if let Some(v4) = v6.to_ipv4_mapped() {
-                    return is_public_v4(v4);
-                }
-                if let Some(v4) = nat64_embedded_v4(v6) {
-                    return is_public_v4(v4);
-                }
-                is_public_v6(v6)
+                v6.is_unicast_link_local()
+                    || matches!(
+                        v6.segments(),
+                        [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, _]
+                            | [0xfd20, 0x00ce, 0, 0, 0, 0, 0, 0x0254]
+                            | [0xfd00, 0x00c1, 0, 0, 0, 0, 0xa9fe, 0xa9fe]
+                    )
             }
+        }
+    }
+
+    /// The IPv4 address embedded in `ip`, if it is an IPv6 one with one, else `ip`.
+    ///
+    /// It is still that IPv4 address at the far end: `::ffff:127.0.0.1` reaches
+    /// loopback, and `64:ff9b::127.0.0.1` does too wherever a NAT64 gateway sits in
+    /// the path.
+    fn unwrapped(ip: IpAddr) -> IpAddr {
+        match ip {
+            IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .or_else(|| nat64_embedded_v4(v6))
+                .map_or(ip, IpAddr::V4),
+            v4 => v4,
         }
     }
 
@@ -871,6 +892,34 @@ mod net_guard {
         /// Only the well-known prefix unwraps, so this stays scoped to it: the
         /// neighbouring `64:ff9b:1::/48` is refused wholesale, and `64:ff9c::/32`
         /// is an ordinary public range that must not be caught by either rule.
+        #[test]
+        fn metadata_services_are_told_from_the_rest_of_the_network() {
+            for ip in [
+                "169.254.169.254",
+                "169.254.170.23",
+                "100.100.100.200",
+                "::ffff:169.254.169.254",
+                "64:ff9b::a9fe:a9fe",
+                "fe80::1",
+                "fd00:ec2::254",
+                "fd00:ec2::23",
+                "fd20:ce::254",
+                "fd00:c1::a9fe:a9fe",
+            ] {
+                assert!(is_metadata(ip.parse().unwrap()), "{ip}");
+            }
+            for ip in [
+                "127.0.0.1",
+                "10.0.0.1",
+                "100.100.100.201",
+                "::1",
+                "fd00::1",
+                "1.1.1.1",
+            ] {
+                assert!(!is_metadata(ip.parse().unwrap()), "{ip}");
+            }
+        }
+
         #[test]
         fn nat64_wrapping_a_public_address_stays_allowed() {
             assert!(check_host("[64:ff9b::808:808]").is_ok());

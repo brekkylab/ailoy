@@ -6,6 +6,7 @@
 mod cdp;
 mod isolated;
 mod page;
+mod reach;
 mod snapshot;
 mod user;
 
@@ -36,6 +37,7 @@ pub struct Browser {
     headless: bool,
     executable: Option<std::path::PathBuf>,
     profile: Option<std::path::PathBuf>,
+    private_network: bool,
     careful: bool,
     start_url: Option<String>,
 }
@@ -48,6 +50,7 @@ impl Default for Browser {
             headless: false,
             executable: None,
             profile: None,
+            private_network: false,
             careful: true,
             start_url: None,
         }
@@ -62,6 +65,7 @@ impl fmt::Debug for Browser {
             .field("headless", &self.headless)
             .field("executable", &self.executable)
             .field("profile", &self.profile)
+            .field("private_network", &self.private_network)
             .field("careful", &self.careful)
             .field("start_url", &self.start_url)
             .finish()
@@ -73,7 +77,9 @@ impl Browser {
     /// later, at `chrome://inspect/#remote-debugging`), which asks them before it lets the agent
     /// in. With none named by [`user_browser`](Self::user_browser), it is whichever of
     /// [`UserBrowser::NAMED`] turned remote debugging on last. The agent works in a window of its
-    /// own, signed in wherever they are; its tools reach only the tabs it opened.
+    /// own, signed in wherever they are; its tools reach only the tabs it opened. It can open what
+    /// the person can on this machine and its network, but not local files or a cloud's metadata
+    /// service.
     pub fn user() -> Self {
         Self::default()
     }
@@ -82,7 +88,8 @@ impl Browser {
     /// with the agent, in a window the person can see and act in unless
     /// [`headless`](Self::headless). The browser is [`executable`](Self::executable) if named,
     /// else a Chromium-based one installed here (Chrome, Chromium, Edge or Brave); its profile is
-    /// a fresh one each time unless [`profile`](Self::profile) keeps one.
+    /// a fresh one each time unless [`profile`](Self::profile) keeps one. It opens only pages of
+    /// the public internet unless [`private_network`](Self::private_network).
     pub fn isolated() -> Self {
         Self {
             isolated: true,
@@ -106,6 +113,15 @@ impl Browser {
     /// from one run to the next.
     pub fn profile(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
         self.profile = Some(dir.into());
+        self
+    }
+
+    /// For [`isolated`](Self::isolated): whether the agent may also open pages on this machine
+    /// (`localhost`) and its private network, as to test a site under development. Off by
+    /// default, since a page the agent reads can send it there. Local files and a cloud's metadata
+    /// service stay closed either way.
+    pub fn private_network(mut self, private_network: bool) -> Self {
+        self.private_network = private_network;
         self
     }
 
@@ -134,11 +150,31 @@ impl Browser {
         if self.isolated && self.user_browser.is_some() {
             bail!("`Browser::user_browser` is for `Browser::user`, not `Browser::isolated`");
         }
-        if !self.isolated && (self.headless || self.executable.is_some() || self.profile.is_some())
+        if !self.isolated
+            && (self.headless
+                || self.executable.is_some()
+                || self.profile.is_some()
+                || self.private_network)
         {
-            bail!("`headless`, `executable` and `profile` are for `Browser::isolated`");
+            bail!(
+                "`headless`, `executable`, `profile` and `private_network` are for \
+                 `Browser::isolated`"
+            );
+        }
+        if let Some(url) = &self.start_url {
+            self.reach()
+                .check_url(&reach::complete(url))
+                .context("`Browser::start_url`")?;
         }
         Ok(())
+    }
+
+    fn reach(&self) -> reach::Reach {
+        if self.isolated && !self.private_network {
+            reach::Reach::Public
+        } else {
+            reach::Reach::Private
+        }
     }
 }
 
@@ -148,6 +184,17 @@ enum Ready {
     Go(Option<String>),
     /// Do not; this is the result instead.
     Refused(String),
+}
+
+/// Runs `work` on `tabs`, unless they are, or its result may be, from where the browser may not go.
+async fn within_reach<T>(
+    tabs: &mut page::Tabs,
+    work: impl for<'a> FnOnce(&'a mut page::Tabs) -> BoxFuture<'a, anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    tabs.leave_refused().await?;
+    let result = work(tabs).await;
+    tabs.leave_refused().await?;
+    result
 }
 
 /// The connection and what outlives it.
@@ -243,7 +290,7 @@ impl BrowserSession {
             user::agent_tabs(&cdp, &live.targets).await?
         };
         let moved = !live.targets.is_empty() && live.targets != targets;
-        let mut tabs = page::Tabs::new(cdp, &targets).await?;
+        let mut tabs = page::Tabs::new(cdp, &targets, self.config.reach()).await?;
         let reconnected = std::mem::replace(&mut live.was_up, true);
         if !reconnected && let Some(url) = &self.config.start_url {
             tabs.open(url).await?;
@@ -332,7 +379,7 @@ impl BrowserSession {
     ) -> anyhow::Result<T> {
         let mut live = self.live.lock().await;
         match self.ensure(&mut live, false).await? {
-            Ready::Go(_) => work(live.tabs.as_mut().expect("connected")).await,
+            Ready::Go(_) => within_reach(live.tabs.as_mut().expect("connected"), work).await,
             Ready::Refused(why) => bail!(why),
         }
     }
@@ -370,7 +417,7 @@ impl BrowserSession {
         let result = match self.ensure(&mut live, false).await {
             Ok(Ready::Go(note)) => {
                 let tabs = live.tabs.as_mut().expect("connected");
-                let said = work(tabs).await;
+                let said = within_reach(tabs, work).await;
                 if !tabs.is_alive() {
                     live.targets = tabs.targets();
                 }
@@ -948,16 +995,11 @@ fn save_download_tool(session: &Arc<BrowserSession>) -> ToolFunc {
     {
         let said = async {
             let name = str_arg(&args, "name").context("missing required parameter: name")?;
-            let downloaded = session.run(|tabs| Box::pin(async move { Ok(tabs.downloaded()) })).await?;
-            // Only what the agent's own tabs downloaded: never any other file on this host.
-            let Some((_, host)) = downloaded.iter().rev().find(|(n, _)| n == name) else {
-                let names: Vec<&str> = downloaded.iter().map(|(n, _)| n.as_str()).collect();
-                if names.is_empty() {
-                    bail!("nothing has been downloaded for you yet");
-                }
-                bail!("no download named {name:?}; the downloads are {}", names.join(", "));
-            };
-            let size = tokio::fs::metadata(host).await?.len();
+            let wanted = name.to_string();
+            let host = session
+                .run(move |tabs| Box::pin(async move { tabs.download(&wanted).await }))
+                .await?;
+            let size = tokio::fs::metadata(&host).await?.len();
             if size > MAX_DOWNLOAD {
                 bail!(
                     "{name} is {} bytes, over the 512 MiB a download may be to copy",
@@ -1138,6 +1180,20 @@ mod tests {
                 .is_err()
         );
         assert!(Browser::isolated().profile("/tmp/p").check().is_ok());
+        assert!(Browser::isolated().private_network(true).check().is_ok());
+        assert!(Browser::user().private_network(true).check().is_err());
+    }
+
+    #[test]
+    fn a_start_url_is_within_the_browsers_reach() {
+        let local = "localhost:3000";
+        assert!(Browser::user().start_url(local).check().is_ok());
+        assert!(Browser::isolated().start_url(local).check().is_err());
+        let lent = Browser::isolated().private_network(true);
+        assert!(lent.clone().start_url(local).check().is_ok());
+        for browser in [Browser::user(), Browser::isolated(), lent] {
+            assert!(browser.start_url("file:///etc/hosts").check().is_err());
+        }
     }
 
     fn description(browser: Browser, name: &str) -> String {
@@ -1165,6 +1221,19 @@ mod tests {
         assert!(careless.contains("user's own") && !careless.contains(CAREFUL));
     }
 
+    /// Has the browser on `profile` put downloads there, not in the downloads folder of whoever
+    /// runs this.
+    fn keep_downloads_in(profile: &std::path::Path) {
+        let downloads = profile.join("downloads");
+        std::fs::create_dir_all(profile.join("Default")).unwrap();
+        std::fs::write(
+            profile.join("Default/Preferences"),
+            serde_json::json!({ "download": { "default_directory": downloads, "prompt_for_download": false } })
+                .to_string(),
+        )
+        .unwrap();
+    }
+
     /// A headless Chrome on its own profile, which asks nobody: `AILOY_TEST_CHROME` names the
     /// binary, and without it the browser `Browser::isolated` would find is used.
     struct TestChrome {
@@ -1176,21 +1245,13 @@ mod tests {
         fn start() -> Self {
             let binary = std::env::var_os("AILOY_TEST_CHROME")
                 .map(std::path::PathBuf::from)
-                .or_else(isolated::installed)
+                .or_else(super::isolated::installed)
                 .expect(
                     "no Chromium-based browser is installed here (Chrome, Chromium, Edge or \
                      Brave): set AILOY_TEST_CHROME to one",
                 );
             let dir = tempfile::tempdir().unwrap();
-            // Downloads land in the profile, not the downloads folder of whoever runs this.
-            let downloads = dir.path().join("downloads");
-            std::fs::create_dir_all(dir.path().join("Default")).unwrap();
-            std::fs::write(
-                dir.path().join("Default/Preferences"),
-                serde_json::json!({ "download": { "default_directory": downloads, "prompt_for_download": false } })
-                    .to_string(),
-            )
-            .unwrap();
+            keep_downloads_in(dir.path());
             let child = std::process::Command::new(binary)
                 .args([
                     "--headless=new",
@@ -1665,6 +1726,237 @@ mod tests {
             std::net::TcpStream::connect(("127.0.0.1", port)).is_err(),
             "the browser closed with the agent"
         );
+    }
+
+    /// A server on this machine: a page saying `INSIDE`, one at `/passing` that says it and leaves,
+    /// and a file at `/file`.
+    async fn serve_inside() -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                let mut buf = vec![0; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let (header, body) = if request.starts_with("GET /file") {
+                    (
+                        "content-disposition: attachment; filename=inside.txt",
+                        "INSIDE",
+                    )
+                } else if request.starts_with("GET /passing") {
+                    (
+                        "x: y",
+                        "INSIDE<script>location.replace('about:blank')</script>",
+                    )
+                } else {
+                    ("x: y", "<title>INSIDE</title><p>INSIDE</p>")
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\n{header}\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        port
+    }
+
+    /// An isolated `browser`, headless, and its tools; its profile lasts as long as the first.
+    fn isolated(browser: Browser) -> (tempfile::TempDir, Arc<BrowserSession>, Tools) {
+        let profile = tempfile::tempdir().unwrap();
+        keep_downloads_in(profile.path());
+        let session = BrowserSession::new(browser.headless(true).profile(profile.path()));
+        let tools = super::tools(&session, false);
+        (profile, session, tools)
+    }
+
+    type Tools = Vec<(ToolDesc, ToolFunc)>;
+
+    /// Asserts that `said` is a refusal and that the agent's tab is blank after it.
+    async fn assert_refused(tools: &Tools, said: &str, case: &str) {
+        assert!(said.contains("blocked:"), "{case}: {said}");
+        assert!(!said.contains("INSIDE"), "{case}: {said}");
+        let (here, _) = call(
+            tools,
+            "browser_evaluate",
+            serde_json::json!({ "code": "location.href + document.documentElement.innerText" }),
+        )
+        .await;
+        assert!(here.contains("about:blank"), "{case}: {here}");
+        assert!(!here.contains("INSIDE"), "{case}: {here}");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Chrome"]
+    async fn an_isolated_browser_is_not_sent_to_this_machine() {
+        let port = serve_inside().await;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "INSIDE").unwrap();
+        let file = file.path().display();
+        let (_profile, _session, tools) = isolated(Browser::isolated());
+        for url in [
+            format!("file://{file}"),
+            format!("view-source:file://{file}"),
+            format!("http://127.0.0.1:{port}/"),
+            format!("localhost:{port}"),
+            format!("javascript:location.href='http://127.0.0.1:{port}/'"),
+        ] {
+            for new_tab in [false, true] {
+                let args = serde_json::json!({ "url": url, "new_tab": new_tab });
+                let (said, _) = call(&tools, "browser_navigate", args).await;
+                assert_refused(&tools, &said, &url).await;
+            }
+        }
+    }
+
+    /// A page goes there by itself while the tool that opened it waits for it to settle, or after,
+    /// and then the next tool says so.
+    #[tokio::test]
+    #[ignore = "needs Chrome"]
+    async fn an_isolated_browser_does_not_read_this_machine_where_a_page_takes_it() {
+        let port = serve_inside().await;
+        let (_profile, _session, tools) = isolated(Browser::isolated());
+        let go = |to: &str, ms: u16| {
+            format!("setTimeout(()=>{{location.href='http://127.0.0.1:{port}/{to}'}},{ms})")
+        };
+        for act in [
+            go("", 0),
+            go("", 2000),
+            go("passing", 2000),
+            go("file", 2000),
+        ] {
+            let page = format!("<title>Out</title><script>{act}</script>");
+            let page = format!("data:text/html,{}", urlencoding::encode(&page));
+            let args = serde_json::json!({ "url": page });
+            let (opened, _) = call(&tools, "browser_navigate", args).await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let (read, _) = call(&tools, "browser_snapshot", serde_json::json!({})).await;
+            assert_refused(&tools, &format!("{opened}\n{read}"), &act).await;
+        }
+        for open in [
+            format!("window.open('http://127.0.0.1:{port}/')"),
+            format!("window.open('http://127.0.0.1:{port}/', '_blank', 'noopener')"),
+        ] {
+            let page = format!("<title>Out</title><button onclick=\"{open}\">Open</button>");
+            let page = format!("data:text/html,{}", urlencoding::encode(&page));
+            let args = serde_json::json!({ "url": page });
+            call(&tools, "browser_navigate", args).await;
+            let (snapshot, _) = call(&tools, "browser_snapshot", serde_json::json!({})).await;
+            let button = serde_json::json!({ "ref": ref_of(&snapshot, "\"Open\"") });
+            let (said, _) = call(&tools, "browser_click", button).await;
+            assert_refused(&tools, &said, &open).await;
+        }
+        // A window that goes nowhere refused is the agent's to use.
+        let page = "<button onclick=\"window.open('').document.write('<title>Kept</title>written')\">Open</button>";
+        let page = format!("data:text/html,{}", urlencoding::encode(page));
+        call(
+            &tools,
+            "browser_navigate",
+            serde_json::json!({ "url": page }),
+        )
+        .await;
+        let (snapshot, _) = call(&tools, "browser_snapshot", serde_json::json!({})).await;
+        let button = serde_json::json!({ "ref": ref_of(&snapshot, "\"Open\"") });
+        let (said, _) = call(&tools, "browser_click", button).await;
+        assert!(
+            said.contains("It opened a new tab") && said.contains("Kept"),
+            "{said}"
+        );
+    }
+
+    /// A name this host does not resolve, and the browser does, to this machine.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "needs Chrome"]
+    async fn an_isolated_browser_is_judged_by_the_address_it_connects_to() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let port = serve_inside().await;
+        let dir = tempfile::tempdir().unwrap();
+        let chrome = dir.path().join("chrome");
+        let script = format!(
+            "#!/bin/sh\nexec '{}' --host-resolver-rules='MAP inside.test 127.0.0.1' \"$@\"\n",
+            super::isolated::installed().unwrap().display()
+        );
+        std::fs::write(&chrome, script).unwrap();
+        std::fs::set_permissions(&chrome, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (_profile, _session, tools) = isolated(Browser::isolated().executable(&chrome));
+        let url = format!("http://inside.test:{port}/");
+        let args = serde_json::json!({ "url": url });
+        let (said, _) = call(&tools, "browser_navigate", args).await;
+        assert_refused(&tools, &said, "navigate").await;
+
+        // A window opened as the click ends, and one after it, which the agent has only later.
+        for ms in [0, 2500] {
+            let page = format!(
+                "<button onclick=\"setTimeout(()=>window.open('{url}'),{ms})\">Open</button>"
+            );
+            let page = format!("data:text/html,{}", urlencoding::encode(&page));
+            call(
+                &tools,
+                "browser_navigate",
+                serde_json::json!({ "url": page }),
+            )
+            .await;
+            let (snapshot, _) = call(&tools, "browser_snapshot", serde_json::json!({})).await;
+            let button = serde_json::json!({ "ref": ref_of(&snapshot, "\"Open\"") });
+            let (mut said, _) = call(&tools, "browser_click", button).await;
+            tokio::time::sleep(Duration::from_millis(3000)).await;
+            for tool in ["browser_snapshot", "browser_tabs"] {
+                said += &call(&tools, tool, serde_json::json!({})).await.0;
+            }
+            assert_refused(&tools, &said, &format!("window after {ms} ms")).await;
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Chrome"]
+    async fn a_download_is_handed_over_only_from_within_reach() {
+        let port = serve_inside().await;
+        for (private_network, handed) in [(false, false), (true, true)] {
+            let (_profile, session, tools) =
+                isolated(Browser::isolated().private_network(private_network));
+            let page = format!(
+                "<script>setTimeout(()=>{{location.href='http://127.0.0.1:{port}/file'}},200)</script>"
+            );
+            let page = format!("data:text/html,{}", urlencoding::encode(&page));
+            call(
+                &tools,
+                "browser_navigate",
+                serde_json::json!({ "url": page }),
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let mut live = session.live.lock().await;
+            let tabs = live.tabs.as_mut().unwrap();
+            let file = tabs.download("inside.txt").await;
+            match file {
+                Ok(path) => {
+                    assert!(handed);
+                    assert_eq!(std::fs::read_to_string(path).unwrap(), "INSIDE");
+                }
+                Err(e) => assert!(!handed && e.to_string().contains("blocked:"), "{e:#}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Chrome"]
+    async fn private_network_opens_this_machine_and_not_its_files() {
+        let port = serve_inside().await;
+        let (_profile, _session, tools) = isolated(Browser::isolated().private_network(true));
+        let args = serde_json::json!({ "url": format!("localhost:{port}") });
+        // `localhost` with no scheme is completed with `https://`, which this server is not.
+        call(&tools, "browser_navigate", args).await;
+        let args = serde_json::json!({ "url": format!("http://localhost:{port}/") });
+        let (said, _) = call(&tools, "browser_navigate", args).await;
+        assert!(said.contains("INSIDE"), "{said}");
+        for url in ["file:///etc/hosts", "http://169.254.169.254/"] {
+            let args = serde_json::json!({ "url": url });
+            let (said, _) = call(&tools, "browser_navigate", args).await;
+            assert!(said.contains("blocked:"), "{url}: {said}");
+        }
     }
 
     /// A page with a frame of its own origin and one of another site, served here.
