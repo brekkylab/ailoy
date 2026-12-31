@@ -98,6 +98,11 @@ fn parse_patch(text: &str) -> anyhow::Result<Vec<PatchOp>> {
                 while i < body.len() && !body[i].starts_with("@@") && !is_header(body[i]) {
                     let l = body[i];
                     i += 1;
+                    // Empty lines before the next hunk or header separate the two.
+                    let next = body[i..].iter().find(|l| !l.is_empty());
+                    if l.is_empty() && next.is_none_or(|l| l.starts_with("@@") || is_header(l)) {
+                        continue;
+                    }
                     if l.trim_end() == "*** End of File" {
                         hunk.at_eof = true;
                         break;
@@ -617,6 +622,15 @@ mod tests {
     fn test_apply_patch_inserts_after_a_last_line_without_a_line_break() {
         let insert = "*** Begin Patch\n*** Update File: f\n@@ b\n+c\n*** End Patch";
         assert_eq!(patch_file("a\nb", insert).unwrap(), "a\nb\nc\n");
+    }
+
+    #[test]
+    fn test_apply_patch_skips_empty_lines_after_a_hunk() {
+        let patch = "*** Begin Patch\n*** Update File: f\n@@\n-a\n+A\n\n@@ b\n+x\n\n*** End Patch";
+        assert_eq!(
+            patch_file("a\nb\nc\n\nd\n", patch).unwrap(),
+            "A\nb\nx\nc\n\nd\n"
+        );
     }
 
     #[test]
