@@ -13,9 +13,9 @@ Work the steps below in order. Step 3 is the one that gets skipped: an agent giv
 
 | Language | Install | The sandbox comes from |
 |---|---|---|
-| Python | `pip install ailoy-py` | `from virtx import Client, Recipe, SandboxVolume` |
-| Node.js | `npm install @brekkylab/ailoy`, which also installs `@brekkylab/virtx` (with pnpm: `pnpm add @brekkylab/ailoy @brekkylab/virtx@0.3`) | `require('@brekkylab/virtx')` |
-| Rust | `ailoy = "0.3"`, `virtx = "0.3"` in `Cargo.toml` | `virtx::{Client, SandboxCreateArgs}` |
+| Python | `pip install ailoy-py` | `from virtx import Client, Recipe, VolumeMount` |
+| Node.js | `npm install @brekkylab/ailoy`, which also installs `@brekkylab/virtx` (with pnpm: `pnpm add @brekkylab/ailoy @brekkylab/virtx@0.4`) | `require('@brekkylab/virtx')` |
+| Rust | `ailoy = "0.3"`, `virtx = "0.4"` in `Cargo.toml` | `virtx::{Client, SandboxCreateArgs, VolumeMount}` |
 
 The sandbox is [virtx](https://github.com/brekkylab/virtx)'s: Ailoy takes a `Sandbox` made with virtx's own package and adds no sandbox API of its own. A sandbox runs on virtx's server, which `Client.spawn()` (`Client::spawn_virtx` in Rust) starts, fetching it into virtx's cache the first time. The sandboxes a spawned server holds go when its client is closed or the program ends.
 
@@ -48,7 +48,7 @@ Keys are read from the environment when the model is built, so set them before t
 Decide what the agent's machine holds before writing the agent: the image is where its software comes from, and volumes are how files go in before a run and come out after.
 
 ```python
-from virtx import Client, Recipe, SandboxVolume
+from virtx import Client, Recipe, VolumeMount
 
 client = Client.spawn()   # starts virtx's server, fetched into its cache the first time
 
@@ -58,8 +58,8 @@ await client.build_image(recipe, "plot:latest").complete()
 artifacts = await client.create_volume("plot-artifacts")   # kept on the server; `409` if it is there
 sandbox = await client.create_sandbox(
     "plot:latest",
-    volumes=[SandboxVolume(volume=artifacts, path="/artifacts")],   # where its output is read back from
-    network=False,                                                   # on unless turned off
+    volumes=[VolumeMount("/artifacts", artifacts)],   # where its output is read back from
+    network=False,                                    # on unless turned off
 )
 ```
 
@@ -67,7 +67,7 @@ sandbox = await client.create_sandbox(
 - A volume is a folder on the server. Write the agent's inputs onto one with `write_file`, mount it at an absolute guest path (`readonly=True` for an input), and read what the agent wrote from it with `read_file` and `read_dir` after the run.
 - Tell the agent in its instruction where the volumes are; it cannot see the host's paths.
 
-Node is the same calls in camelCase, with the options as an object (`createSandbox('plot:latest', { volumes: [{ volume: artifacts, path: '/artifacts' }] })`); Rust builds `SandboxCreateArgs::new("plot:latest").volume(artifacts.name(), "/artifacts")`. [`docs/content/guides/sandbox.mdx`](../../docs/content/guides/sandbox.mdx) has images, volumes, CPUs, memory and the GPU.
+Node is the same calls in camelCase, with the options as an object (`createSandbox('plot:latest', { volumes: [{ volume: artifacts, path: '/artifacts' }] })`); Rust builds `SandboxCreateArgs::new("plot:latest").volume(VolumeMount::new("/artifacts").volume(artifacts.name()))`. [`docs/content/guides/sandbox.mdx`](../../docs/content/guides/sandbox.mdx) has images, volumes, CPUs, memory and the GPU.
 
 ## 4. Build the agent
 

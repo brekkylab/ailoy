@@ -60,7 +60,7 @@ Your code owns the sandbox. The agent never starts, stops or removes it, and clo
 | | Ailoy | virtx |
 | --- | --- | --- |
 | **Job** | The agent: the model, the loop, the tools and the history | The sandbox: images, VMs, volumes, networks, ports and GPUs |
-| **You call** | `AgentBuilder`, `agent.run(...)`, `set_lang_model_provider` | `Client`, `create_sandbox`, `Recipe`, `SandboxVolume` |
+| **You call** | `AgentBuilder`, `agent.run(...)`, `set_lang_model_provider` | `Client`, `create_sandbox`, `Recipe`, `VolumeMount` |
 | **Runs** | In your program | On a virtx server: your machine with `Client.spawn()`, or a server you run or [VirtX cloud](https://virtx.sh/pricing/) (in early access) with `Client.connect(...)` |
 | **Holds** | Your model login or API key, and the conversation | The files and programs the agent works with |
 | **Docs** | These pages | [virtx.sh/docs](https://virtx.sh/docs/) |

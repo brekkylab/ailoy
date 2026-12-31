@@ -63,14 +63,29 @@ pub fn sandbox(env: &Env, sandbox: &Object<'_>) -> Result<virtx::Sandbox> {
     let borrowed = ManuallyDrop::new(
         unsafe { virtx::Client::from_raw(raw as *mut c_void) }.map_err(virtx_error)?,
     );
+    let state = sandbox
+        .get::<String>("state")
+        .map_err(get)?
+        .ok_or_else(not_one)?;
     let info = virtx::SandboxInfo {
         id,
         name: sandbox.get("name").map_err(get)?,
         image: sandbox.get("image").map_err(get)?.ok_or_else(not_one)?,
+        state: match state.as_str() {
+            "up" => virtx::SandboxState::Up,
+            "parked" => virtx::SandboxState::Parked,
+            _ => virtx::SandboxState::Exited,
+        },
         running: sandbox.get("running").map_err(get)?.ok_or_else(not_one)?,
-        ports: Vec::new(),
         abins: sandbox.get("abins").map_err(get)?.unwrap_or_default(),
         error: sandbox.get("error").map_err(get)?,
+        // Ailoy reads none of these.
+        tag: None,
+        vcpus: None,
+        memory_mib: None,
+        disk_gib: None,
+        created_at: None,
+        ports: Vec::new(),
     };
     Ok((*borrowed).sandbox(info))
 }
