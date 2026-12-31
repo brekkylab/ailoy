@@ -108,6 +108,10 @@ pub struct BrowserOptions {
     /// For `isolated`: the user data directory it keeps, so sign-ins last; a fresh one by
     /// default.
     pub profile: Option<String>,
+    /// For `isolated`: whether it may also open pages on this machine (`localhost`) and its
+    /// private network, as to test a site under development. `false` by default: only those of
+    /// the public internet.
+    pub private_network: Option<bool>,
     /// For the user's browser, which one: `'chrome'`, `'chrome-beta'`, `'chrome-dev'`, `'chrome-canary'`,
     /// `'chromium'`, `'edge'`, `'brave'`, or any other by `{ userDataDir }`; with none, whichever
     /// turned remote debugging on last.
@@ -287,6 +291,7 @@ impl JsAgentBuilder {
                 headless: None,
                 executable: None,
                 profile: None,
+                private_network: None,
                 user_browser: None,
                 careful: None,
                 start_url: None,
@@ -317,6 +322,9 @@ impl JsAgentBuilder {
         }
         if let Some(dir) = options.profile {
             browser = browser.profile(dir);
+        }
+        if let Some(private_network) = options.private_network {
+            browser = browser.private_network(private_network);
         }
         browser = browser.careful(options.careful.unwrap_or(true));
         if let Some(url) = options.start_url {

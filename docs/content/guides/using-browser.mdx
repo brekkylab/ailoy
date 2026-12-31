@@ -13,6 +13,7 @@ There are two kinds of browser:
 | --- | --- | --- |
 | Signed in to your accounts | Yes | No, unless you keep a `profile` |
 | Asks your permission | Yes, once per agent | No |
+| Opens `localhost` and your private network | Yes | No, unless you pass `private_network` |
 | Setup | Turn on remote debugging | A Chromium-based browser installed on the machine |
 
 Both need a Chromium-based browser: Chrome, Chromium, Edge or Brave.
@@ -105,6 +106,8 @@ To pick one, pass `user_browser` (`userBrowser` in Node.js, `Browser::user_brows
 
 :::caution
 The agent uses your real browser, signed in to your accounts. It can't reach your other tabs, but in its own window it can do anything you can. The tool descriptions tell it to ask you before anything that can't be undone, such as paying, sending or deleting. That is an instruction to the model, not an enforced limit, so only use your own browser with an agent and a task you trust.
+
+That includes pages only your machine can reach, such as a development server on `localhost`, your router or your company's internal sites. A page the agent reads can try to talk it into opening one of those and passing on what it says. For browsing the web at large, use a separate browser.
 :::
 
 ## Use a separate browser
@@ -143,9 +146,12 @@ let agent = AgentBuilder::new("anthropic/claude-sonnet-5-5")
 - **Which browser:** the one at `executable` if you pass it. Otherwise the first Chromium-based browser found on the machine: Chrome, Chromium, Edge or Brave. If none is installed, it fails to start.
 - **Profile:** a fresh profile that is deleted afterwards, so it's not signed in anywhere. Pass `profile` with a user data directory to keep sign-ins between runs.
 - **Window:** it opens a window, where you can sign in when the agent asks you to. Pass `headless` to run without a window, for example on a server. Then the agent can only tell you what a site needs.
+- **What it can open:** pages on the public internet. The agent can't open addresses on this machine (`localhost`) or its private network, because the browser runs on your machine and could reach what the web can't. If a page goes to one by itself, the agent doesn't get to see it and its tab goes blank. To let the agent test a site you're developing, pass `private_network` (`privateNetwork` in Node.js), and only have it open pages you trust.
 - **If it closes:** the next browser tool starts it again with the same profile, and the agent is told its tabs are gone.
 
-`user_browser` only applies to your own browser, and `headless`, `executable` and `profile` only to a separate one. Mixing them fails when the agent is built.
+`user_browser` only applies to your own browser, and `headless`, `executable`, `profile` and `private_network` only to a separate one. Mixing them fails when the agent is built.
+
+With either browser, the tools refuse local files (`file://`), the browser's own pages (`chrome://`), and link-local and cloud metadata addresses such as `169.254.169.254`, which on a cloud machine give out its credentials.
 
 ## Browser tools reference
 
@@ -153,7 +159,7 @@ The agent isn't sent the page at every step. It reads the page with `browser_sna
 
 | Tool | What it does |
 |---|---|
-| `browser_navigate` | Opens a URL in the current tab, or in a new one with `new_tab`. |
+| `browser_navigate` | Opens a web page by its URL in the current tab, or in a new one with `new_tab`. |
 | `browser_back` | Goes back one page. |
 | `browser_snapshot` | The page as text: first a line on the page as a whole (links, refs, iframes, how much lies above and below, whether it still loads), then its accessibility tree in document order, frames included (those of other sites too). What can be acted on has a ref such as `[ref=e3]`; what is hidden or covered is left out, a box that scrolls says how far, and a select lists its options. `interactive` keeps only what can be acted on, `depth` limits the tree, `selector` keeps one element and what is inside it, `urls` shows where links go. |
 | `browser_click` | Clicks an element by ref, at its middle, by script when something covers it; or at `x` and `y` in the last screenshot. A `<select>` gives its options instead, and a download the click starts is waited for and reported. |
