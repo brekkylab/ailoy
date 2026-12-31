@@ -1,3 +1,4 @@
+use super::with_line_breaks_of;
 use crate::{
     tool::{ToolDesc, ToolDescBuilder, ToolFunc},
     tool_func,
@@ -37,6 +38,36 @@ pub fn get_edit_tool_desc() -> ToolDesc {
             "required": ["path", "old_string", "new_string"]
         }))
         .build()
+}
+
+/// `content` with `old` replaced by `new`, and how many times it was, or the phase and
+/// message of the error. In a file with CRLF line breaks, LF in `old` and `new` stands
+/// for them, unless either has a CR of its own.
+fn replace(
+    content: &str,
+    old: &str,
+    new: &str,
+    replace_all: bool,
+) -> Result<(String, usize), (&'static str, String)> {
+    let (old, new) = if old.contains('\r') || new.contains('\r') {
+        (old.into(), new.into())
+    } else {
+        (
+            with_line_breaks_of(content, old),
+            with_line_breaks_of(content, new),
+        )
+    };
+    match content.matches(&*old).count() {
+        0 => Err(("no_match", "old_string not found in file".to_string())),
+        count if count > 1 && !replace_all => Err((
+            "ambiguous_match",
+            format!(
+                "old_string is not unique ({count} occurrences); pass replace_all=true \
+                 or provide more surrounding context"
+            ),
+        )),
+        count => Ok((content.replace(&*old, &new), count)),
+    }
 }
 
 pub fn get_edit_tool_func() -> ToolFunc {
@@ -95,29 +126,15 @@ pub fn get_edit_tool_func() -> ToolFunc {
             }
         };
 
-        let count = original.matches(old).count();
-        if count == 0 {
-            return crate::to_value!({
-                "error": "old_string not found in file",
-                "phase": "no_match",
-            });
-        }
-        if !replace_all && count > 1 {
-            return crate::to_value!({
-                "error": format!(
-                    "old_string is not unique ({count} occurrences); pass replace_all=true \
-                     or provide more surrounding context"
-                ),
-                "phase": "ambiguous_match",
-            });
-        }
-
-        let updated = if replace_all {
-            original.replace(old, new)
-        } else {
-            original.replacen(old, new, 1)
+        let (updated, replacements) = match replace(&original, old, new, replace_all) {
+            Ok(replaced) => replaced,
+            Err((phase, error)) => {
+                return crate::to_value!({
+                    "error": error,
+                    "phase": phase,
+                });
+            }
         };
-        let replacements = if replace_all { count } else { 1 };
 
         // No `mkdir`: the file was just read, so its parent exists.
         match crate::console::write(sandbox, path, updated).await {
@@ -150,6 +167,24 @@ mod tests {
             .await
             .unwrap()
             .message
+    }
+
+    #[test]
+    fn test_edit_keeps_crlf_line_breaks() {
+        let crlf = "a\r\nb\r\nc\r\n";
+        for (old, new, expected) in [
+            ("a\nb", "a\nB", "a\r\nB\r\nc\r\n"),
+            ("b", "b\nx", "a\r\nb\r\nx\r\nc\r\n"),
+            // A CR in either one says which line breaks are meant.
+            ("a\r\nb", "a\nb", "a\nb\r\nc\r\n"),
+        ] {
+            assert_eq!(
+                replace(crlf, old, new, false),
+                Ok((expected.to_string(), 1)),
+                "{old:?}"
+            );
+        }
+        assert_eq!(replace("a\nb\n", "a\nb", "c", false), Ok(("c\n".into(), 1)));
     }
 
     #[tokio::test]

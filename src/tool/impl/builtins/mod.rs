@@ -8,7 +8,7 @@ mod web_fetch;
 mod web_search;
 mod write;
 
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 pub use apply_patch::*;
 pub use edit::*;
@@ -44,6 +44,16 @@ fn largest_fitting(max: usize, fits: impl Fn(usize) -> bool) -> Option<usize> {
     Some(lo)
 }
 
+/// `text` with the line breaks of a file: CRLF if all of `content`'s are, else as it is.
+/// The read tools show lines without their CR, so a model leaves it out of its edits.
+fn with_line_breaks_of<'a>(content: &str, text: &'a str) -> Cow<'a, str> {
+    let crlf = content.matches("\r\n").count();
+    if crlf == 0 || crlf != content.matches('\n').count() || text.contains('\r') {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(text.replace('\n', "\r\n"))
+}
+
 /// Build `(name, factory)` pairs for every built-in tool. The factory takes the
 /// [`ToolDesc`](crate::tool::ToolDesc) requested by an agent spec and returns the
 /// [`ToolFunc`](crate::tool::ToolFunc) to bind to it.
@@ -72,6 +82,15 @@ pub fn get_builtin_tool_factories() -> Vec<(&'static str, ToolFactory)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn with_line_breaks_of_a_crlf_file_only() {
+        assert_eq!(with_line_breaks_of("a\r\nb\r\n", "x\ny"), "x\r\ny");
+        assert_eq!(with_line_breaks_of("a\r\nb\r\n", "x\r\ny"), "x\r\ny");
+        for content in ["", "a", "a\nb\n", "a\r\nb\n"] {
+            assert_eq!(with_line_breaks_of(content, "x\ny"), "x\ny", "{content:?}");
+        }
+    }
 
     #[test]
     fn largest_fitting_finds_the_last_n_that_fits() {
