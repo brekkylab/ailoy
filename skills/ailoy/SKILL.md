@@ -89,12 +89,16 @@ What else the builder takes, by what the task needs:
 | read the web | `.web_fetch_tool()`, `.web_search_tool([...])` |
 | use an MCP server's tools | `tools = await register_mcp_stdio("fetch", "uvx", ["mcp-server-fetch"])`, then `.tools(tools)`; `register_mcp_streamable_http(prefix, url)` for a remote one |
 | call your own function | `desc = register_tool({"name": ..., "description": ..., "parameters": <JSON schema>}, func)`, then `.tool(desc)` |
+| stop a running turn from elsewhere | `await run.aclose()` (Node.js `run.return()`), or cancel the Python task while it waits for the next output (cancelled in the loop's body, a run kept in a variable still needs `aclose()`, or the next turn hangs). An async tool is cancelled; a plain Python function can take a `cancelled` parameter (a `threading.Event`), and a Node.js one gets `{ signal }` as its third argument |
+| end the turn once an answer is handed over, or past a limit | `.turn_hook(hook)` (Node.js `turnHook`): each time every call of a step has its result, `hook(messages, context)`, given the turn's messages so far, is asked whether the turn goes on; return `TurnVerdict.end()` to end it without asking the model again, or nothing to go on |
+| refuse a tool call, or let only one of a reply's calls run | `.tool_pre_hook(hook)` (Node.js `toolPreHook`): `hook(call, context)` returns `ToolVerdict.deny(reason)` to refuse it, or nothing. Calls of one reply run at the same time; a Python hook with a `calls` parameter gets them all, a Node.js one gets `{ signal, calls }` as its third argument |
 | drive a web browser | `.browser()` for the user's own Chrome (remote debugging on), `.browser(isolated=True)` for one of its own; it runs on the host, not in the sandbox |
 | follow a procedure you wrote | `.skill("/skills/<name>")`, a directory holding a `SKILL.md`, on a volume mounted into the sandbox |
 | keep notes on the user across sessions | `.memory("./memory/user1")`, a folder on this host whose `MEMORY.md` the agent writes with its `memory` tool and the system message shows as it was at `build()`; `limit=` bounds it in characters (3,000 by default). In a spec it is `"memory": {"dir": ..., "limit": ...}` |
 | pick up an earlier conversation | `.history(messages)`, e.g. a previous agent's `agent.history` |
 | keep long runs within the context window | `.context_manager(max_input_tokens=..., preserve_recent_turns=..., max_images=..., preserve_recent_images=...)`, which blanks old tool results past `max_input_tokens` (off unless given) and old screenshots past `max_images` (30, `0` for off) |
 | think harder, or less | `.thinking_effort("low" \| "medium" \| "high")` |
+| get answers sooner from OpenAI's API, for a higher price | `.openai_options(service_tier="fast")`, only for `openai` on `api`: `build()` fails on another backend or for another org |
 | answer in a fixed shape | `.output_schema({...})`, a JSON schema |
 
 A stdio MCP server runs on the host, with your program's access, not in the sandbox. Register only servers you trust. [`docs/content/guides/using-mcp.mdx`](../../docs/content/guides/using-mcp.mdx) has both transports in all three languages. [`docs/content/guides/using-browser.mdx`](../../docs/content/guides/using-browser.mdx) has the browser's options and what it asks the user before letting the agent in.

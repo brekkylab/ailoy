@@ -14,6 +14,7 @@
 // napi compiles its export registration out of a test build, which leaves every export unused.
 #![cfg_attr(test, allow(dead_code))]
 
+mod abort;
 mod agent;
 mod console;
 mod convert;
@@ -21,3 +22,4 @@ mod error;
 mod model;
 mod registry;
 mod tool;
+mod turn_hook;

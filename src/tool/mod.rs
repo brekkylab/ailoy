@@ -31,11 +31,13 @@
 
 mod desc;
 mod func;
+mod hook;
 pub(crate) mod r#impl;
 mod provider;
 
 pub use desc::*;
 pub use func::*;
+pub use hook::*;
 pub use r#impl::*;
 pub use provider::*;
 

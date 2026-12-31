@@ -4,8 +4,9 @@
 //! it is here: a command's whole output, and a path as the files API names it.
 
 use futures::StreamExt;
+use tokio::runtime::Handle;
 pub use virtx::{Error, Sandbox, SandboxJobEndReason};
-use virtx::{Files as _, SandboxExecArgs, SandboxJobEntry, Source};
+use virtx::{Files as _, SandboxExecArgs, SandboxJob, SandboxJobEntry, Source, StartedJob};
 
 /// What a command printed, line by line, and how it ended.
 #[derive(Clone, Debug, Default)]
@@ -21,9 +22,56 @@ pub struct ExecOutput {
     pub reason: Option<SandboxJobEndReason>,
 }
 
+/// The job [`exec_in`] waits on, stopped in the background when dropped before it ended: dropping a
+/// log leaves its job running.
+struct Running(Option<Job>);
+
+enum Job {
+    Starting(StartedJob<SandboxJob, SandboxJobEntry>),
+    Started(SandboxJob),
+}
+
+impl Running {
+    async fn started(&mut self) -> Result<SandboxJob, Error> {
+        let started = match &mut self.0 {
+            Some(Job::Starting(start)) => start.await,
+            _ => unreachable!("a job is started once"),
+        };
+        self.0 = started.as_ref().ok().cloned().map(Job::Started);
+        started
+    }
+
+    fn ended(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let Some(job) = self.0.take() else { return };
+        let stop = async move {
+            let job = match job {
+                // The server may have launched it, and only its answer says which job it is.
+                Job::Starting(start) => start.await?,
+                Job::Started(job) => job,
+            };
+            job.remove().await
+        };
+        let stop = async move {
+            if let Err(error) = stop.await {
+                log::warn!("a command left behind could not be stopped: {error}");
+            }
+        };
+        match Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn(stop)),
+            Err(_) => drop(std::thread::spawn(|| futures::executor::block_on(stop))),
+        }
+    }
+}
+
 /// Run `argv` in `sandbox`, without a shell, and wait for it to end; killed after
-/// `timeout_ms`. Runs with the sandbox's own environment and working directory; see
-/// [`exec_in`] to add environment or choose a directory.
+/// `timeout_ms`, or when the call is dropped. Runs with the sandbox's own environment and
+/// working directory; see [`exec_in`] to add environment or choose a directory.
 pub async fn exec<I, S>(
     sandbox: &Sandbox,
     argv: I,
@@ -53,7 +101,8 @@ where
     args.timeout_ms = timeout_ms;
     args.env = env.into_iter().collect();
     args.cwd = cwd;
-    let mut log = sandbox.exec(&args).log();
+    let mut running = Running(Some(Job::Starting(sandbox.exec(&args))));
+    let mut log = running.started().await?.log(None);
     let mut out = ExecOutput::default();
     while let Some(entry) = log.next().await {
         match entry?.entry {
@@ -64,6 +113,7 @@ where
                 out.code = end.code;
                 out.timed_out = end.reason == Some(SandboxJobEndReason::Timeout);
                 out.reason = end.reason;
+                running.ended();
                 return Ok(out);
             }
             // A kind a later protocol adds: passed over.
@@ -108,4 +158,68 @@ pub async fn resolve(sandbox: &Sandbox, path: &str) -> Result<String, Error> {
 fn push_line(into: &mut String, line: &str) {
     into.push_str(line);
     into.push('\n');
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    async fn running(sandbox: &Sandbox) -> usize {
+        let jobs = sandbox.jobs().await.unwrap();
+        jobs.iter().filter(|job| job.info().running).count()
+    }
+
+    /// Waits up to 10 s for `count` jobs to be running.
+    async fn settles_at(sandbox: &Sandbox, count: usize) -> bool {
+        for _ in 0..100 {
+            if running(sandbox).await == count {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn test_a_dropped_exec_stops_its_command_and_no_other() {
+        let sandbox = crate::test_sandbox().await;
+        let other = SandboxExecArgs::new(["sleep", "300"]);
+        let _other = sandbox.exec(&other).await.unwrap();
+
+        let mut started = Box::pin(exec(&sandbox, ["sleep", "300"], None));
+        assert!(futures::poll!(&mut started).is_pending());
+        let both = tokio::select! {
+            _ = &mut started => unreachable!(),
+            both = settles_at(&sandbox, 2) => both,
+        };
+        assert!(both, "the command did not start");
+        drop(started);
+        assert!(settles_at(&sandbox, 1).await, "the command runs on");
+
+        // Dropped before the server has said which job it started.
+        let mut starting = Box::pin(exec(
+            &sandbox,
+            ["sh", "-c", "touch /tmp/ran; sleep 300"],
+            None,
+        ));
+        assert!(futures::poll!(&mut starting).is_pending());
+        drop(starting);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(settles_at(&sandbox, 1).await, "the command runs on");
+    }
+
+    #[tokio::test]
+    async fn test_a_command_is_stopped_from_outside_a_runtime() {
+        let sandbox = crate::test_sandbox().await;
+        let running = Running(Some(Job::Started(
+            sandbox
+                .exec(&SandboxExecArgs::new(["sleep", "300"]))
+                .await
+                .unwrap(),
+        )));
+        std::thread::spawn(move || drop(running)).join().unwrap();
+        assert!(settles_at(&sandbox, 0).await, "the command runs on");
+    }
 }

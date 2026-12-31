@@ -1,5 +1,5 @@
 [build-system]
-requires = ["maturin>=1.9,<2"]
+requires = ["maturin>=1.17.1,<2"]
 build-backend = "maturin"
 
 [project]
@@ -31,7 +31,7 @@ Repository = "https://github.com/brekkylab/ailoy"
 Issues = "https://github.com/brekkylab/ailoy/issues"
 
 [dependency-groups]
-dev = ["maturin>=1.9,<2", "pytest>=8", "pytest-asyncio>=1"]
+dev = ["maturin>=1.17.1,<2", "pytest>=8", "pytest-asyncio>=1"]
 
 [tool.maturin]
 python-source = "python"

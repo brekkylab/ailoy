@@ -5,7 +5,7 @@
 //! `AgentBuilder.tool`/`tools`.
 
 use ailoy::tool::{
-    ToolDesc, register_mcp_stdio as register_mcp_stdio_rs,
+    ToolDesc, ToolFunc, register_mcp_stdio as register_mcp_stdio_rs,
     register_mcp_streamable_http as register_mcp_streamable_http_rs,
     remove_tool_provider as remove_tool_provider_rs, set_tool_provider as set_tool_provider_rs,
     unregister_mcp as unregister_mcp_rs,
@@ -18,16 +18,18 @@ use napi_derive::napi;
 
 use crate::{
     convert::{Json, from_js, string, strings},
-    error::{self, Result, promise, thrown},
+    error::{self, MessageOf, Result, promise, thrown},
     tool::{Callback, tool_func},
 };
 
-fn tool_callback(env: &Env, func: Unknown<'_>) -> Result<Callback> {
-    match func.get_type().map_err(|e| error::invalid(e.reason))? {
-        ValueType::Function => unsafe { Callback::from_napi_value(env.raw(), func.raw()) }
-            .map_err(|e| error::invalid(e.reason)),
-        _ => Err(error::invalid("a tool's func has to be a function")),
+fn tool_of(env: &Env, func: Unknown<'_>) -> Result<ToolFunc> {
+    if func.get_type().map_err(|e| error::invalid(e.reason))? != ValueType::Function {
+        return Err(error::invalid("a tool's func has to be a function"));
     }
+    let func = unsafe { Callback::from_napi_value(env.raw(), func.raw()) }
+        .map_err(|e| error::invalid(e.reason))?;
+    let message_of = MessageOf::new(env).map_err(|e| error::ailoy(e.reason))?;
+    Ok(tool_func(func, message_of))
 }
 
 /// Build the tool `name` by calling `func`, replacing the provider it had. See [`crate::tool`]
@@ -36,11 +38,12 @@ fn tool_callback(env: &Env, func: Unknown<'_>) -> Result<Callback> {
 pub fn set_tool_provider(
     env: &Env,
     #[napi(ts_arg_type = "string")] name: Unknown<'_>,
-    #[napi(ts_arg_type = "(args: any) => unknown")] func: Unknown<'_>,
+    #[napi(ts_arg_type = "(args: any, context: any, options: CallOptions) => unknown")]
+    func: Unknown<'_>,
 ) -> Result<()> {
     let name = string(name, "name")?;
-    let func = tool_callback(env, func)?;
-    set_tool_provider_rs(name, tool_func(func));
+    let func = tool_of(env, func)?;
+    set_tool_provider_rs(name, func);
     Ok(())
 }
 
@@ -53,16 +56,19 @@ pub fn remove_tool_provider(#[napi(ts_arg_type = "string")] name: Unknown<'_>) -
 
 /// Build the tool `desc` describes by calling `func`, and hand `desc` back.
 ///
-/// `desc.name` is what the model calls and what the provider is set under.
+/// `desc.name` is what the model calls and what the provider is set under. `func` returns
+/// JSON-compatible data, or a tool message (`{ role: 'tool', contents: [...] }`) whose parts, images
+/// included, the model gets as they are.
 #[napi(ts_return_type = "ToolDesc")]
 pub fn register_tool(
     env: &Env,
     #[napi(ts_arg_type = "ToolDesc")] desc: Unknown<'_>,
-    #[napi(ts_arg_type = "(args: any) => unknown")] func: Unknown<'_>,
+    #[napi(ts_arg_type = "(args: any, context: any, options: CallOptions) => unknown")]
+    func: Unknown<'_>,
 ) -> Result<Json<ToolDesc>> {
-    let func = tool_callback(env, func)?;
+    let func = tool_of(env, func)?;
     let parsed: ToolDesc = from_js(env, desc, "a tool description")?;
-    set_tool_provider_rs(parsed.name.clone(), tool_func(func));
+    set_tool_provider_rs(parsed.name.clone(), func);
     Ok(Json(parsed))
 }
 

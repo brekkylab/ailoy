@@ -73,6 +73,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-tungstenite 0.30.0",
+ "tokio-util",
  "unicode-segmentation",
  "url",
  "urlencoding",
@@ -95,6 +96,7 @@ dependencies = [
  "napi-derive",
  "serde",
  "tokio",
+ "tokio-util",
  "virtx",
 ]
 
@@ -111,6 +113,7 @@ dependencies = [
  "pythonize",
  "serde",
  "tokio",
+ "tokio-util",
  "virtx",
 ]
 

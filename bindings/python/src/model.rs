@@ -35,16 +35,14 @@ use pyo3::{
     exceptions::{PyStopAsyncIteration, PyValueError},
     prelude::*,
 };
-use pyo3_async_runtimes::{
-    into_future_with_locals,
-    tokio::{future_into_py, get_current_locals},
-};
+use pyo3_async_runtimes::tokio::{future_into_py, get_current_locals};
 
 use crate::{
     agent::{OnRuntime, PyAgentRun, item},
     convert::{from_py, to_py},
     error,
-    tool::{call_py, event_loop},
+    error::AiloyError,
+    tool::{Unfinished, awaited, call_py, event_loop},
 };
 
 /// A model built from its desc, as an `Agent` builds one, run on a conversation directly.
@@ -143,6 +141,11 @@ fn args<'py>(
     ))
 }
 
+/// What the model returned as a `T`. That it is none is ailoy's error, not one the model raised.
+fn output<T: serde::de::DeserializeOwned>(returned: &Bound<'_, PyAny>, what: &str) -> PyResult<T> {
+    from_py(returned, what).map_err(|e| AiloyError::new_err(e.value(returned.py()).to_string()))
+}
+
 impl InferLangModel for PyModel {
     fn infer(
         &self,
@@ -159,7 +162,7 @@ impl InferLangModel for PyModel {
             })
             .await?;
             Ok(Python::attach(|py| {
-                from_py::<MessageOutput>(returned.bind(py), "a message output")
+                output::<MessageOutput>(returned.bind(py), "a message output")
             })?)
         })
     }
@@ -185,20 +188,26 @@ impl InferLangModel for PyModel {
                 Ok(iterable.bind(py).call_method0("__aiter__")?.unbind())
             })
             .await?;
+            let (deltas, unfinished) = Python::attach(|py| -> PyResult<_> {
+                let deltas = py.import("ailoy._awaited")?.getattr("Deltas")?;
+                let deltas = deltas.call1((iterator,))?;
+                let unfinished = Unfinished::new(&deltas, &event_loop(locals.as_ref())?);
+                Ok((deltas.unbind(), unfinished))
+            })?;
             loop {
                 let next = Python::attach(|py| {
-                    let awaitable = iterator.bind(py).call_method0("__anext__")?;
-                    into_future_with_locals(&event_loop(locals.as_ref())?, awaitable)
+                    awaited(deltas.bind(py), &event_loop(locals.as_ref())?)
                 })?;
                 let delta = match next.await {
                     Ok(delta) => delta,
                     Err(e) if Python::attach(|py| e.is_instance_of::<PyStopAsyncIteration>(py)) => {
+                        unfinished.done();
                         break;
                     }
                     Err(e) => Err(e)?,
                 };
                 yield Python::attach(|py| {
-                    from_py::<MessageDeltaOutput>(delta.bind(py), "a message delta output")
+                    output::<MessageDeltaOutput>(delta.bind(py), "a message delta output")
                 })?;
             }
         }

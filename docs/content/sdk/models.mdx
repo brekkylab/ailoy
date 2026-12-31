@@ -309,7 +309,7 @@ fn infer(&self, messages: &[Message], tools: &[ToolDesc], options: &LangModelOpt
 | --- | --- | --- |
 | `messages` | list of [`Message`](/docs/sdk/types/#message) | The conversation to send. |
 | `tools` | list of [`ToolDesc`](/docs/sdk/types/#tooldesc) | Tools to describe to the model. Ailoy doesn't run them: tool calls come back in the reply. |
-| `options` | [`LangModelOptions`](/docs/sdk/types/#langmodeloptions) | `thinking_effort` and `output_schema`. |
+| `options` | [`LangModelOptions`](/docs/sdk/types/#langmodeloptions) | `thinking_effort` and `output_schema`, and `openai` for OpenAI's API. |
 
 Note that in Python `tools` and `options` are keyword-only, while in Node.js they are positional.
 
@@ -453,8 +453,8 @@ LangModelFactory = Callable[[str, str | None], LangModel | CustomLangModel]
 
 ```ts
 interface CustomLangModel {
-  infer(messages: Message[], tools: ToolDesc[], options: LangModelOptions): MessageOutput | Promise<MessageOutput>
-  inferStream?(messages: Message[], tools: ToolDesc[], options: LangModelOptions): AsyncIterable<MessageDeltaOutput>
+  infer(messages: Message[], tools: ToolDesc[], options: LangModelOptions, call: { signal: AbortSignal }): MessageOutput | Promise<MessageOutput>
+  inferStream?(messages: Message[], tools: ToolDesc[], options: LangModelOptions, call: { signal: AbortSignal }): AsyncIterable<MessageDeltaOutput>
 }
 
 // The factory:
@@ -494,6 +494,8 @@ LangModelProvider::custom(|org: &str, name: Option<&str>| -> anyhow::Result<Arc<
 | --- | --- | --- |
 | `infer(messages, tools, options)` | Yes | Returns the model's whole reply as a [`MessageOutput`](/docs/sdk/types/#messageoutput). In Python and Node.js it may return an awaitable or a promise of one. |
 | `infer_stream(messages, tools, options)` (`inferStream`) | No | Yields the reply in pieces as [`MessageDeltaOutput`](/docs/sdk/types/#messagedeltaoutput)s. Without it, streaming returns `infer`'s reply as one piece. A Python model that has it matches `StreamingCustomLangModel`. |
+
+When the [turn is stopped](/docs/guides/running/#stop-a-turn-early) before the reply is done, a Python coroutine is cancelled and a Node.js model's `signal` is aborted. A generator that `infer_stream` returned is closed, so its `finally` runs.
 
 | Argument | Type | Description |
 | --- | --- | --- |

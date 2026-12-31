@@ -24,5 +24,6 @@ anyhow = "1"
 async-stream = "0.3"
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
-tokio = { version = "1", features = ["sync", "rt"] }
+tokio = { version = "1", features = ["macros", "sync", "rt"] }
+tokio-util = { workspace = true }
 

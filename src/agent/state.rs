@@ -1,6 +1,12 @@
 use std::sync::Arc;
 
-use crate::{browser::BrowserSession, console::Sandbox, message::Message};
+use super::hook::TurnHook;
+use crate::{
+    browser::BrowserSession,
+    console::Sandbox,
+    message::Message,
+    tool::{ToolPostHook, ToolPreHook},
+};
 
 /// What an [`Agent`](super::Agent) carries from one turn to the next.
 #[derive(Default)]
@@ -19,6 +25,13 @@ pub struct AgentState {
 
     /// The browser this agent drives; `None` means no browser tools.
     pub(crate) browser: Option<Arc<BrowserSession>>,
+
+    /// The hooks of the agent made with this state, which takes them out of it.
+    pub(crate) tool_pre_hooks: Vec<Arc<dyn ToolPreHook>>,
+
+    pub(crate) tool_post_hooks: Vec<Arc<dyn ToolPostHook>>,
+
+    pub(crate) turn_hooks: Vec<Arc<dyn TurnHook>>,
 }
 
 impl AgentState {
@@ -34,6 +47,30 @@ impl AgentState {
     /// Run sandbox tools in `sandbox`.
     pub fn with_sandbox(mut self, sandbox: Sandbox) -> Self {
         self.sandbox = Some(sandbox);
+        self
+    }
+
+    /// Ask `hook` whether each tool call runs, after the hooks already added.
+    ///
+    /// The agent made with this state keeps its hooks for good: replacing
+    /// [`Agent::state`](super::Agent::state) leaves them in place and adds none.
+    pub fn with_tool_pre_hook(mut self, hook: Arc<dyn ToolPreHook>) -> Self {
+        self.tool_pre_hooks.push(hook);
+        self
+    }
+
+    /// Pass each tool result through `hook`, after the hooks already added. The agent keeps it as
+    /// it does a [pre-hook](Self::with_tool_pre_hook).
+    pub fn with_tool_post_hook(mut self, hook: Arc<dyn ToolPostHook>) -> Self {
+        self.tool_post_hooks.push(hook);
+        self
+    }
+
+    /// Ask `hook` whether the turn goes on each time every call of the model's reply has its result,
+    /// after the hooks already added. The agent keeps it as it does a
+    /// [pre-hook](Self::with_tool_pre_hook).
+    pub fn with_turn_hook(mut self, hook: Arc<dyn TurnHook>) -> Self {
+        self.turn_hooks.push(hook);
         self
     }
 

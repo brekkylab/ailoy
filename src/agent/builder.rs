@@ -1,10 +1,12 @@
+use std::sync::Arc;
+
 use crate::{
-    agent::{Agent, AgentSpec, AgentState, ContextManager, Memory},
+    agent::{Agent, AgentSpec, AgentState, ContextManager, Memory, TurnHook},
     browser::{Browser, BrowserSession},
     datatype::Value,
     message::Message,
-    model::ThinkingEffort,
-    tool::{ToolDesc, WebSearchEngineKind},
+    model::{OpenAiOptions, ThinkingEffort},
+    tool::{ToolDesc, ToolPostHook, ToolPreHook, WebSearchEngineKind},
 };
 
 /// Fluent builder over [`AgentSpec`] for [`Agent`].
@@ -38,6 +40,12 @@ pub struct AgentBuilder {
     context_manager: Option<ContextManager>,
 
     browser: Option<Browser>,
+
+    tool_pre_hooks: Vec<Arc<dyn ToolPreHook>>,
+
+    tool_post_hooks: Vec<Arc<dyn ToolPostHook>>,
+
+    turn_hooks: Vec<Arc<dyn TurnHook>>,
 }
 
 impl AgentBuilder {
@@ -50,7 +58,31 @@ impl AgentBuilder {
             sandbox: None,
             context_manager: None,
             browser: None,
+            tool_pre_hooks: Vec::new(),
+            tool_post_hooks: Vec::new(),
+            turn_hooks: Vec::new(),
         }
+    }
+
+    /// Ask `hook` whether each tool call runs, after any pre-hook already added. See
+    /// [`ToolPreHook`].
+    pub fn tool_pre_hook(mut self, hook: Arc<dyn ToolPreHook>) -> Self {
+        self.tool_pre_hooks.push(hook);
+        self
+    }
+
+    /// Pass each tool result through `hook`, after any post-hook already added. See
+    /// [`ToolPostHook`].
+    pub fn tool_post_hook(mut self, hook: Arc<dyn ToolPostHook>) -> Self {
+        self.tool_post_hooks.push(hook);
+        self
+    }
+
+    /// Ask `hook` whether the turn goes on each time every call of the model's reply has its
+    /// result, after any turn hook already added. See [`TurnHook`].
+    pub fn turn_hook(mut self, hook: Arc<dyn TurnHook>) -> Self {
+        self.turn_hooks.push(hook);
+        self
     }
 
     /// Set the system instruction stored on the spec.
@@ -140,6 +172,12 @@ impl AgentBuilder {
         self
     }
 
+    /// Settings only OpenAI's API takes. See [`AgentSpec::openai_options`].
+    pub fn openai_options(mut self, options: OpenAiOptions) -> Self {
+        self.spec = self.spec.openai_options(options);
+        self
+    }
+
     /// Materialise the agent via [`Agent::try_with_state`], which is async
     /// because it builds the model and reads the skills through the sandbox.
     pub async fn build(self) -> anyhow::Result<Agent> {
@@ -149,9 +187,21 @@ impl AgentBuilder {
             sandbox,
             context_manager,
             browser,
+            tool_pre_hooks,
+            tool_post_hooks,
+            turn_hooks,
         } = self;
 
         let mut state = AgentState::new().with_history(history);
+        for hook in tool_pre_hooks {
+            state = state.with_tool_pre_hook(hook);
+        }
+        for hook in tool_post_hooks {
+            state = state.with_tool_post_hook(hook);
+        }
+        for hook in turn_hooks {
+            state = state.with_turn_hook(hook);
+        }
         if let Some(sandbox) = sandbox {
             state = state.with_sandbox(sandbox);
         }

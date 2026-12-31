@@ -245,11 +245,102 @@ async fn main() -> anyhow::Result<()> {
 | Node.js | One object | The function can return a promise |
 | Rust | A `Value`, in a closure passed to `tool_func!` | Put `async` before the closure to use `.await` in its body |
 
-Your function must return JSON-compatible data: null, a boolean, a number, a string, or a list or object of those.
+Your function must return JSON-compatible data: null, a boolean, a number, a string, or a list or object of those. To show the model an image, return a [tool message](#show-the-model-an-image).
+
+It can also take the [context](#the-run-context) of the turn, such as which customer is asking, without the model seeing or choosing it.
 
 If a Python or Node.js function raises an exception (or its promise rejects), or a Rust closure returns `Err`, the run continues. The model receives the error as the result, as a text part, for example `error: KeyError: 'no order B-9'`, and can try something else.
 
 Tool calls the model makes in one step run at the same time, so your function may be called again before an earlier call has returned.
+
+### Stop your function with the turn
+
+When [a turn is stopped](/docs/guides/running/#stop-a-turn-early) while your function runs, a Python `async` function and an async Rust closure stop by themselves at the next `await`. Other functions are told, so that they can stop their own work:
+
+<Tabs syncKey="lang">
+<TabItem label="Python" icon="seti:python">
+
+Give the function a parameter named `cancelled`. It gets a `threading.Event`, set when the turn is stopped. Leave `cancelled` out of the tool's JSON schema.
+
+```python
+def export_orders(year, cancelled):
+    for page in db.order_pages(year):
+        if cancelled.is_set():
+            return
+        archive.write(page)
+```
+
+</TabItem>
+<TabItem label="Node.js" icon="seti:javascript">
+
+The third argument holds a `signal`, an [`AbortSignal`](https://developer.mozilla.org/docs/Web/API/AbortSignal) you can pass on to `fetch` and other functions that take one.
+
+```js
+const orderStatus = async ({ order_id }, context, { signal }) => {
+  const response = await fetch(`https://shop.example/orders/${order_id}`, { signal })
+  return response.json()
+}
+```
+
+Hooks and the methods of a [custom model](/docs/sdk/models/#custom-model) get such an object as their last argument.
+
+</TabItem>
+<TabItem label="Rust" icon="seti:rust">
+
+The tool's future is dropped, which stops what it awaits. For work a drop doesn't reach, such as `spawn_blocking`, build the tool with [`ToolFunc::new`](/docs/sdk/tools/#write-the-function) and check the token `env.cancellation()` returns.
+
+</TabItem>
+</Tabs>
+
+### Show the model an image
+
+A function can return a whole tool message, whose parts the model gets as they are. This is how a tool of yours shows the model a screenshot or a chart:
+
+<Tabs syncKey="lang">
+<TabItem label="Python" icon="seti:python">
+
+```python
+def screenshot():
+    return {
+        "role": "tool",
+        "contents": [
+            {"type": "text", "text": "The page after signing in."},
+            {"type": "image", "image": {"type": "embedded", "mime_type": "image/png", "data": png_bytes}},
+        ],
+    }
+```
+
+</TabItem>
+<TabItem label="Node.js" icon="seti:javascript">
+
+```js
+const screenshot = () => ({
+  role: 'tool',
+  contents: [
+    { type: 'text', text: 'The page after signing in.' },
+    { type: 'image', image: { type: 'embedded', mime_type: 'image/png', data: pngBuffer } },
+  ],
+})
+```
+
+</TabItem>
+<TabItem label="Rust" icon="seti:rust">
+
+```rust
+tool_func!(|_args: Value, id: String| -> Message {
+    Message::new(Role::Tool)
+        .with_contents([
+            Part::text("The page after signing in."),
+            Part::image_embedded("image/png", png_bytes.clone()).unwrap(),
+        ])
+        .with_id(id)
+})
+```
+
+</TabItem>
+</Tabs>
+
+In Python and Node.js, Ailoy sets the message's `id` for you. An object with the role `"tool"` and `contents` is always read as a message, and the model gets an error if its contents are not [parts](/docs/guides/message-format/). Embed the image as above: Gemini and Bedrock take no image URLs, and the model is told that such an image was refused. Models that take tool results only as text see a label instead of the image, as with [`imgread`](#shell-and-file-tools).
 
 ### Run commands in the sandbox from your function
 
@@ -261,6 +352,429 @@ Tools are registered by name for the whole process, including the built-in ones.
 
 - `set_tool_provider(name, func)` (`setToolProvider`) replaces only the function. Use it when a saved spec already has the tool's description.
 - `remove_tool_provider(name)` (`removeToolProvider`) removes the tool.
+
+## Hooks
+
+A hook lets your program watch each tool call the agent makes, refuse it, rewrite its result, or end the turn after it, without changing the tool. You add hooks on the `AgentBuilder`, and they run for every tool, the built-in ones included.
+
+- A **pre-hook** is asked before a call runs, with the call (`id`, `name`, `args`) and the run's [context](#the-run-context). Return `ToolVerdict.deny(reason)` to refuse the call: the model gets the reason as the result and can try something else. Return `ToolVerdict.allow()`, or nothing, to let it run. Pre-hooks run in the order you add them, and the first to refuse stops the call. A pre-hook can also see [every call of the same reply](#compare-the-calls-of-a-reply).
+- A **post-hook** is asked after a call, one that failed included, with the call, its result, and the context. Return a message to put in the result's place, or nothing to keep it. Post-hooks run in order, each one rewriting what the last returned, and the [size limit](#how-long-tool-results-are-handled) applies after the last, so the first one reads the tool's result whole. A call a pre-hook refused is not passed to them.
+- A **turn hook** is asked whether the turn goes on, each time every call the model made in one step has its result. It can be asked many times in a turn, and isn't asked when the model answers without calling a tool. It gets the messages of the turn so far, from your query to those results, and the context. Return `TurnVerdict.end()` to [end the turn](#end-the-turn), or `TurnVerdict.proceed()`, or nothing, to ask the model again. Turn hooks run in the order you add them, and the first to end the turn is the last asked.
+
+A hook may be async (Python), return a promise (Node.js), or return a `BoxFuture` (Rust). In Rust you implement the `ToolPreHook`, `ToolPostHook` or `TurnHook` trait and add it as an `Arc<dyn …>`.
+
+A pre-hook that throws, or returns something that is not a verdict, refuses the call. A post-hook that throws, or returns something that is not a message, withholds the result. Either way the model is told only that a hook failed, not why, since the error may hold something it should not see.
+
+A turn hook that throws ends the turn, and your loop gets the [error it threw](/docs/sdk/errors/#errors-your-functions-raise). One that returns something that is not a verdict ends it with an error of Ailoy's. The results stay in the history.
+
+In Python and Node.js, a hook gets copies of the call, the result and the messages. Changing one in place has no effect, so return the new message instead. In Node.js, an integer past 4,294,967,295 in any of them is a `BigInt`: compare it with `1767000000000n`, and give `JSON.stringify` a function that turns it into text.
+
+:::note
+Nothing logs what a failed pre-hook or post-hook threw, and a post-hook that only records results withholds them too when it fails. Catch its errors in the hook, to log them and let the result through.
+:::
+
+### Gate tool calls
+
+This pre-hook lets a call run only when the run's context lists its tool, so the same agent can be opened up or locked down per turn:
+
+<Tabs syncKey="lang">
+
+<TabItem label="Python" icon="seti:python">
+
+```python
+from ailoy import ToolVerdict
+
+
+def gate(call, context):
+    if call["name"] not in (context or {}).get("allow", []):
+        return ToolVerdict.deny(f"{call['name']} is off limits on this run")
+
+
+agent = await AgentBuilder("anthropic/claude-haiku-5-5").tool(desc).tool_pre_hook(gate).build()
+
+async for output in agent.run("When does order A-1001 arrive?", context={"allow": ["order_status"]}):
+    ...
+```
+
+</TabItem>
+<TabItem label="Node.js" icon="seti:javascript">
+
+```js
+const { ToolVerdict } = require('@brekkylab/ailoy')
+
+const gate = (call, context) =>
+  (context?.allow ?? []).includes(call.name)
+    ? ToolVerdict.allow()
+    : ToolVerdict.deny(`${call.name} is off limits on this run`)
+
+const agent = await new AgentBuilder('anthropic/claude-haiku-5-5').tool(desc).toolPreHook(gate).build()
+
+for await (const output of agent.run('When does order A-1001 arrive?', { context: { allow: ['order_status'] } })) {
+  // ...
+}
+```
+
+</TabItem>
+<TabItem label="Rust" icon="seti:rust">
+
+```rust
+use std::sync::Arc;
+
+use ailoy::tool::{ToolCall, ToolEnv, ToolPreHook, ToolVerdict};
+use futures::future::{BoxFuture, FutureExt as _};
+
+struct Gate;
+
+impl ToolPreHook for Gate {
+    fn before(&self, call: &ToolCall, env: ToolEnv<'_>) -> BoxFuture<'static, ToolVerdict> {
+        let allowed = env
+            .context::<Vec<String>>()
+            .is_some_and(|allow| allow.contains(&call.name));
+        let name = call.name.clone();
+        async move {
+            match allowed {
+                true => ToolVerdict::Allow,
+                false => ToolVerdict::Deny(format!("{name} is off limits on this run")),
+            }
+        }
+        .boxed()
+    }
+}
+
+let mut agent = AgentBuilder::new("anthropic/claude-haiku-5-5")
+    .tool(desc)
+    .tool_pre_hook(Arc::new(Gate))
+    .build()
+    .await?;
+
+let allow: Arc<dyn std::any::Any + Send + Sync> = Arc::new(vec!["order_status".to_string()]);
+let mut stream = agent.run_with_ctx("When does order A-1001 arrive?", allow);
+```
+
+</TabItem>
+</Tabs>
+
+### Compare the calls of a reply
+
+A model can ask for several calls in one reply. They run at the same time, and a pre-hook is asked of each on its own. To decide on one by what came with it, read the reply's calls, in the order the model made them. This hook runs only the first call of each reply, so nothing is done while, say, a call that asks the user to confirm is still waiting:
+
+<Tabs syncKey="lang">
+<TabItem label="Python" icon="seti:python">
+
+Give the hook a parameter named `calls`. A hook without one is called with the call and the context alone.
+
+```python
+def one_at_a_time(call, context, calls):
+    if call["id"] != calls[0]["id"]:
+        return ToolVerdict.deny("only the first call of a reply runs; make this one again if it is still needed")
+```
+
+</TabItem>
+<TabItem label="Node.js" icon="seti:javascript">
+
+The hook's third argument holds them as `calls`, beside the [`signal`](#stop-your-function-with-the-turn).
+
+```js
+const oneAtATime = (call, context, { calls }) => {
+  if (call.id !== calls[0].id) {
+    return ToolVerdict.deny('only the first call of a reply runs; make this one again if it is still needed')
+  }
+}
+```
+
+</TabItem>
+<TabItem label="Rust" icon="seti:rust">
+
+```rust
+struct OneAtATime;
+
+impl ToolPreHook for OneAtATime {
+    fn before(&self, call: &ToolCall, env: ToolEnv<'_>) -> BoxFuture<'static, ToolVerdict> {
+        let verdict = match env.calls().first() {
+            Some(first) if first.id != call.id => ToolVerdict::Deny(
+                "only the first call of a reply runs; make this one again if it is still needed".into(),
+            ),
+            _ => ToolVerdict::Allow,
+        };
+        async move { verdict }.boxed()
+    }
+}
+```
+
+</TabItem>
+</Tabs>
+
+### The run context
+
+A context is a value you pass with one turn, for its hooks and tool functions to read. Use it to act by what the turn is for, such as who asked, what is in scope or a budget, instead of building a new agent each time. The model does not see it. Every hook is handed the context. A turn without one hands the hook `None` (Python, Rust) or `null` (Node.js).
+
+- **Python**: `run(query, context=...)`. Hooks and tools get the same object.
+- **Node.js**: `run(query, { context })`. Each hook and tool gets a copy, as `JSON.parse(JSON.stringify(context))` makes it, and `run` throws when JSON cannot hold the context. One that needs a live object, such as a connection, closes over it instead.
+- **Rust**: `run_with_ctx(query, context)`, with the context in an `Arc`. A tool hook reads it with `env.context::<T>()`, and so does a tool built with [`ToolFunc::new`](/docs/sdk/tools/#write-the-function). A turn hook gets it as its `context` argument, to read with `downcast_ref::<T>()`.
+
+A tool function gets the context as follows. This `my_orders` tool looks up the orders of whoever the turn is for, so the model cannot ask for another customer's:
+
+<Tabs syncKey="lang">
+<TabItem label="Python" icon="seti:python">
+
+Give the function a parameter named `context`. It gets the object you passed to `run`. When the turn has none, it gets the parameter's default, or `None` if there is no default. Leave `context` out of the tool's JSON schema: an argument of that name there is the model's to fill in.
+
+```python
+def my_orders(status, context):
+    return db.orders(customer=context["customer"], status=status)
+
+desc = register_tool(
+    {
+        "name": "my_orders",
+        "description": "List the customer's orders.",
+        "parameters": {
+            "type": "object",
+            "properties": {"status": {"type": "string"}},
+            "required": ["status"],
+        },
+    },
+    my_orders,
+)
+agent = await AgentBuilder(model).tool(desc).build()
+
+async for output in agent.run("What is on its way?", context={"customer": "c-42"}):
+    print(output)
+```
+
+</TabItem>
+<TabItem label="Node.js" icon="seti:javascript">
+
+The function gets the context as its second argument, which is `undefined` when the turn has none.
+
+```js
+const myOrders = ({ status }, context) => db.orders({ customer: context.customer, status })
+
+const desc = registerTool(
+  {
+    name: 'my_orders',
+    description: "List the customer's orders.",
+    parameters: {
+      type: 'object',
+      properties: { status: { type: 'string' } },
+      required: ['status'],
+    },
+  },
+  myOrders,
+)
+const agent = await new AgentBuilder(model).tool(desc).build()
+
+for await (const output of agent.run('What is on its way?', { context: { customer: 'c-42' } })) {
+  console.log(output)
+}
+```
+
+</TabItem>
+<TabItem label="Rust" icon="seti:rust">
+
+Build the tool with [`ToolFunc::new`](/docs/sdk/tools/#write-the-function), whose closure reads the context with `env.context::<T>()`.
+
+</TabItem>
+</Tabs>
+
+### End the turn
+
+A turn hook ends the turn without asking the model again, so the run ends after the tool results, without a reply. The results stay in the history, and the next turn continues from them. The other calls of the same step are over by then, so none is cut short.
+
+This agent hands its answer over by calling `submit_answer`. The tool only takes the answer, and the hook ends the turn once there is one, or once the turn has made 20 calls. An answer the tool refuses by raising is not recorded, so the model sees the error and tries again:
+
+<Tabs syncKey="lang">
+
+<TabItem label="Python" icon="seti:python">
+
+```python
+from ailoy import TurnVerdict
+
+
+def submit_answer(answer, context):
+    if not answer:
+        raise ValueError("the answer is empty")
+    context["answer"] = answer
+
+
+def answered(messages, context):
+    calls = sum(message["role"] == "tool" for message in messages)
+    if "answer" in context or calls >= 20:
+        return TurnVerdict.end()
+
+
+desc = register_tool(
+    {
+        "name": "submit_answer",
+        "description": "Hand over the final answer.",
+        "parameters": {
+            "type": "object",
+            "properties": {"answer": {"type": "string"}},
+            "required": ["answer"],
+        },
+    },
+    submit_answer,
+)
+agent = await AgentBuilder(model).tool(desc).turn_hook(answered).build()
+
+context = {}
+async for output in agent.run("How many moons does Mars have?", context=context):
+    ...
+print(context.get("answer"))
+```
+
+</TabItem>
+<TabItem label="Node.js" icon="seti:javascript">
+
+A tool and a hook each get a copy of the context, so they share a variable instead:
+
+```js
+const { TurnVerdict } = require('@brekkylab/ailoy')
+
+let submitted
+const submitAnswer = ({ answer }) => {
+  if (!answer) throw new Error('the answer is empty')
+  submitted = answer
+}
+
+const answered = (messages) => {
+  const calls = messages.filter((message) => message.role === 'tool').length
+  if (submitted || calls >= 20) return TurnVerdict.end()
+}
+
+const desc = registerTool(
+  {
+    name: 'submit_answer',
+    description: 'Hand over the final answer.',
+    parameters: {
+      type: 'object',
+      properties: { answer: { type: 'string' } },
+      required: ['answer'],
+    },
+  },
+  submitAnswer,
+)
+const agent = await new AgentBuilder(model).tool(desc).turnHook(answered).build()
+
+submitted = undefined
+for await (const output of agent.run('How many moons does Mars have?')) {
+  // ...
+}
+console.log(submitted)
+```
+
+</TabItem>
+<TabItem label="Rust" icon="seti:rust">
+
+Here `submit_answer` is built with [`ToolFunc::new`](/docs/sdk/tools/#write-the-function) and sets the answer in the context:
+
+```rust
+use std::{any::Any, sync::{Arc, OnceLock}};
+
+use ailoy::{agent::{TurnHook, TurnVerdict}, message::{Message, Role}};
+use futures::future::{BoxFuture, FutureExt as _};
+
+/// The run's context: the answer, once it is handed over.
+#[derive(Default)]
+struct Answer(OnceLock<String>);
+
+struct Answered;
+
+impl TurnHook for Answered {
+    fn decide(
+        &self,
+        messages: &[Message],
+        context: Option<&(dyn Any + Send + Sync)>,
+    ) -> BoxFuture<'static, anyhow::Result<TurnVerdict>> {
+        let calls = messages.iter().filter(|m| m.role == Role::Tool).count();
+        let answer = context.and_then(|c| c.downcast_ref::<Answer>());
+        let answered = answer.is_some_and(|a| a.0.get().is_some());
+        async move {
+            Ok(match answered || calls >= 20 {
+                true => TurnVerdict::End,
+                false => TurnVerdict::Proceed,
+            })
+        }
+        .boxed()
+    }
+}
+
+let mut agent = AgentBuilder::new(model)
+    .tool(desc)
+    .turn_hook(Arc::new(Answered))
+    .build()
+    .await?;
+
+let answer = Arc::new(Answer::default());
+let mut stream = agent.run_with_ctx("How many moons does Mars have?", answer.clone());
+```
+
+</TabItem>
+</Tabs>
+
+The limit is checked between steps, so the calls of one step can go past it. To refuse those too, count them in a [pre-hook](#gate-tool-calls). To stop a turn at once instead, without waiting for its calls, see [Stop a turn early](/docs/guides/running/#stop-a-turn-early).
+
+### Rewrite a result
+
+A post-hook returns a message to replace a tool's result before the model sees it, to trim it, redact it, or add a note:
+
+<Tabs syncKey="lang">
+
+<TabItem label="Python" icon="seti:python">
+
+```python
+def redact(call, result, context):
+    if "secret" in str(result["contents"]):
+        return {**result, "contents": [{"type": "text", "text": "[redacted]"}]}
+
+
+agent = await AgentBuilder("anthropic/claude-haiku-5-5").tool(desc).tool_post_hook(redact).build()
+```
+
+</TabItem>
+<TabItem label="Node.js" icon="seti:javascript">
+
+```js
+const redact = (call, result, context) => {
+  const text = JSON.stringify(result.contents, (_, v) => (typeof v === 'bigint' ? `${v}` : v))
+  if (text.includes('secret')) {
+    return { ...result, contents: [{ type: 'text', text: '[redacted]' }] }
+  }
+}
+
+const agent = await new AgentBuilder('anthropic/claude-haiku-5-5').tool(desc).toolPostHook(redact).build()
+```
+
+</TabItem>
+<TabItem label="Rust" icon="seti:rust">
+
+```rust
+use ailoy::{message::{Message, Part}, tool::{ToolCall, ToolEnv, ToolPostHook}};
+use futures::future::{BoxFuture, FutureExt as _};
+
+struct Redact;
+
+impl ToolPostHook for Redact {
+    fn after(&self, _call: &ToolCall, result: Message, _env: ToolEnv<'_>) -> BoxFuture<'static, Message> {
+        let secret = format!("{:?}", result.contents).contains("secret");
+        async move {
+            match secret {
+                true => result.with_contents([Part::text("[redacted]")]),
+                false => result,
+            }
+        }
+        .boxed()
+    }
+}
+
+let agent = AgentBuilder::new("anthropic/claude-haiku-5-5")
+    .tool(desc)
+    .tool_post_hook(Arc::new(Redact))
+    .build()
+    .await?;
+```
+
+</TabItem>
+</Tabs>
 
 ## How long tool results are handled
 
