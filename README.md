@@ -179,7 +179,7 @@ main()
 ```toml
 [dependencies]
 ailoy = "0.3"
-virtx = "0.3"
+virtx = "0.4"
 futures = "0.3"
 anyhow = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

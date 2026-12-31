@@ -9,10 +9,12 @@
 //! for a desc naming only the org), it returns a model. That is a `LangModel`, used as is, or
 //! any object with
 //!
-//! - `infer(messages, tools, options)`, returning a `MessageOutput` or a promise of one, and
-//!   optionally
-//! - `inferStream(messages, tools, options)`, returning an async iterable of
+//! - `infer(messages, tools, options, { signal })`, returning a `MessageOutput` or a promise of
+//!   one, and optionally
+//! - `inferStream(messages, tools, options, { signal })`, returning an async iterable of
 //!   `MessageDeltaOutput`s. Without it, streaming gives `infer`'s output as one delta.
+//!
+//! `signal` is an `AbortSignal` aborted when the caller stops waiting for the output.
 //!
 //! The methods are called with `this` as the model. The factory is called whenever an agent or
 //! `LangModel.create` builds a model of the org, from the runtime's thread, which waits for the
@@ -44,10 +46,11 @@ use serde::Deserialize;
 use tokio::runtime::Handle;
 
 use crate::{
+    abort::{CallOptions, call_options},
     agent::{Item, JsAgentRun, OnRuntime},
     convert::{Json, from_js, string},
     error::{self, Result, invalid, promise, thrown},
-    tool::{Returned, reason},
+    tool::Returned,
 };
 
 /// A model built from its desc, as an `Agent` builds one, run on a conversation directly.
@@ -149,6 +152,7 @@ type InferArgs = FnArgs<(
     Json<Vec<Message>>,
     Json<Vec<ToolDesc>>,
     Json<LangModelOptions>,
+    CallOptions,
 )>;
 
 /// A JavaScript function callable from the runtime's threads; weak, so a model does not keep
@@ -173,7 +177,7 @@ where
 
 /// A model of JavaScript's own, as a factory returned it.
 struct JsModel {
-    infer: Arc<Tsfn<InferArgs, Returned<MessageOutput>>>,
+    infer: Arc<Tsfn<InferArgs, Returned<Json<MessageOutput>>>>,
     infer_stream: Option<Arc<Tsfn<InferArgs, Iterator>>>,
 }
 
@@ -181,12 +185,14 @@ fn infer_args_of(
     messages: &[Message],
     tools: &[ToolDesc],
     options: &LangModelOptions,
+    call: CallOptions,
 ) -> InferArgs {
     FnArgs {
         data: (
             Json(messages.to_vec()),
             Json(tools.to_vec()),
             Json(options.clone()),
+            call,
         ),
     }
 }
@@ -199,13 +205,13 @@ impl InferLangModel for JsModel {
         options: &LangModelOptions,
     ) -> BoxFuture<'static, anyhow::Result<MessageOutput>> {
         let infer = self.infer.clone();
-        let args = infer_args_of(messages, tools, options);
+        let (call, abort) = call_options();
+        let args = infer_args_of(messages, tools, options, call);
         Box::pin(async move {
-            let returned = infer
-                .call_async_catch(args)
-                .await
-                .map_err(|e| anyhow::anyhow!(reason(e)))?;
-            returned.settle().await.map_err(anyhow::Error::msg)
+            let called = infer.call_async_catch(args);
+            let output = async { called.await?.settle().await }.await;
+            abort.done();
+            output.map(|output| output.0).map_err(error::called)
         })
     }
 
@@ -218,27 +224,35 @@ impl InferLangModel for JsModel {
         let Some(infer_stream) = self.infer_stream.clone() else {
             return ailoy::model::stream_infer_output(self.infer(messages, tools, options));
         };
-        let args = infer_args_of(messages, tools, options);
+        let (call, abort) = call_options();
+        let args = infer_args_of(messages, tools, options, call);
         async_stream::try_stream! {
-            let Iterator(next) = infer_stream
+            // A model that failed is done.
+            let failed = |e| {
+                abort.done();
+                error::called(e)
+            };
+            let Iterator { next, open } = infer_stream
                 .call_async_catch(args)
                 .await
-                .map_err(|e| anyhow::anyhow!(reason(e)))?;
+                .map_err(failed)?;
             loop {
-                let step = next
+                let Json(step) = next
                     .call_async_catch(())
                     .await
-                    .map_err(|e| anyhow::anyhow!(reason(e)))?
+                    .map_err(failed)?
                     .settle()
                     .await
-                    .map_err(anyhow::Error::msg)?;
+                    .map_err(failed)?;
                 if step.done {
+                    open.ended();
                     break;
                 }
                 yield step
                     .value
                     .ok_or_else(|| anyhow::anyhow!("a stream yielded no delta"))?;
             }
+            abort.done();
         }
         .boxed()
     }
@@ -253,7 +267,33 @@ struct Step {
 }
 
 /// The iterator `inferStream` returned, as its `next` method.
-struct Iterator(Tsfn<(), Returned<Step>>);
+struct Iterator {
+    next: Tsfn<(), Returned<Json<Step>>>,
+    open: Open,
+}
+
+/// An iterator's `return` method, if it has one, called when dropped before the iterator ended: the
+/// `finally` of a generator left at a `yield` runs only then.
+struct Open(Option<Tsfn<(), Returned<Json<Step>>>>);
+
+impl Open {
+    fn ended(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        if let (Some(close), Ok(runtime)) = (self.0.take(), Handle::try_current()) {
+            runtime.spawn(async move {
+                // Nobody is left to tell of an error.
+                if let Ok(returned) = close.call_async_catch(()).await {
+                    let _ = returned.settle().await;
+                }
+            });
+        }
+    }
+}
 
 impl FromNapiValue for Iterator {
     unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> napi::Result<Self> {
@@ -271,10 +311,14 @@ impl FromNapiValue for Iterator {
             let iterator = method.apply(iterable, ())?;
             unsafe { Object::from_napi_value(env, iterator.raw())? }
         };
-        let next: Function<(), Returned<Step>> = iterator
+        let next: Function<(), Returned<Json<Step>>> = iterator
             .get("next")?
             .ok_or_else(|| napi::Error::new(Status::InvalidArg, "not an async iterable"))?;
-        Ok(Iterator(bound(next, iterator)?))
+        let close = iterator.get::<Function<(), Returned<Json<Step>>>>("return")?;
+        Ok(Iterator {
+            next: bound(next, iterator)?,
+            open: Open(close.map(|close| bound(close, iterator)).transpose()?),
+        })
     }
 }
 
@@ -301,7 +345,7 @@ impl FromNapiValue for Made {
             return Ok(Made(model.model()));
         }
         let model = unsafe { Object::from_napi_value(env, napi_val)? };
-        let infer: Function<InferArgs, Returned<MessageOutput>> = model
+        let infer: Function<InferArgs, Returned<Json<MessageOutput>>> = model
             .get("infer")?
             .ok_or_else(|| napi::Error::new(Status::InvalidArg, "a model has an `infer` method"))?;
         let infer_stream = match model.get::<Function<InferArgs, Iterator>>("inferStream")? {
@@ -326,7 +370,7 @@ fn custom(factory: Factory) -> LangModelProvider {
         // Called on the runtime's thread, never the JavaScript one, which is free to run it.
         futures::executor::block_on(factory.call_async_catch(args))
             .map(|made| made.0)
-            .map_err(|e| anyhow::anyhow!(reason(e)))
+            .map_err(error::called)
     })
 }
 

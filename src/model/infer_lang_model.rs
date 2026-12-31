@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     datatype::Value,
     message::{Message, MessageDeltaOutput, MessageOutput},
+    model::OpenAiOptions,
     tool::ToolDesc,
 };
 
@@ -23,7 +24,8 @@ pub enum ThinkingEffort {
 
 /// A request the model's API refused as sent: a 4xx saying the request itself is wrong,
 /// not that the server is busy or the caller unknown. Sending it again as is gains nothing;
-/// what is in it has to change.
+/// what is in it has to change. A backend also reports one, with status 400, for an image it
+/// knows the API does not take, such as one by URL.
 #[derive(Clone, Debug)]
 pub struct RequestRefused {
     pub status: u16,
@@ -48,7 +50,8 @@ pub(crate) fn api_error(status: u16, message: String) -> anyhow::Error {
     }
 }
 
-/// Settings every [`InferLangModel`] can apply, whichever way it runs the model.
+/// Settings every [`InferLangModel`] can apply, whichever way it runs the model, beside those
+/// of one vendor's API.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 pub struct LangModelOptions {
     /// How much the model thinks; `None` keeps the model's or backend's default.
@@ -58,6 +61,11 @@ pub struct LangModelOptions {
     /// JSON schema the output must match.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<Value>,
+
+    /// Settings for OpenAI's API. An agent whose model runs any other way fails to build with
+    /// them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openai: Option<OpenAiOptions>,
 }
 
 /// A language model that can be run on a conversation.

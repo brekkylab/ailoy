@@ -58,6 +58,9 @@ In Python and Node.js, the builder is changed in place, and `build()` empties it
 | [Constructor](#constructor) | Starts a builder for a model. |
 | [`instruction`](#instruction) | Sets the system prompt. |
 | [`tool`](#tool), [`tools`](#tools) | Add tools by their description. |
+| [`tool_pre_hook`](#tool_pre_hook) | Watches or refuses each tool call before it runs. |
+| [`tool_post_hook`](#tool_post_hook) | Rewrites each tool call's result. |
+| [`turn_hook`](#turn_hook) | Ends the turn after tool calls. |
 | [`web_search_tool`](#web_search_tool) | Adds `web_search`. |
 | [`web_fetch_tool`](#web_fetch_tool) | Adds `web_fetch`. |
 | [`sandbox`](#sandbox) | Gives the agent a sandbox and the shell and file tools. |
@@ -67,6 +70,7 @@ In Python and Node.js, the builder is changed in place, and `build()` empties it
 | [`context_manager`](#context_manager) | Keeps the history under the model's limits. |
 | [`thinking_effort`](#thinking_effort) | Sets how much the model reasons. |
 | [`output_schema`](#output_schema) | Makes answers match a JSON schema. |
+| [`openai_options`](#openai_options) | Sets what only OpenAI's API takes. |
 | [`history`](#history) | Starts from a saved conversation. |
 | [`build`](#build) | Creates the agent. |
 
@@ -189,6 +193,102 @@ Adds several tools at once, such as the list an [MCP registration](/docs/sdk/too
 
 </TabItem>
 </Tabs>
+
+## tool_pre_hook
+
+Adds a hook asked before each tool call runs, to watch it or refuse it. Hooks are asked in the order added, and the first to deny refuses the call. Node.js: `toolPreHook`. See [Hooks](/docs/guides/tools/#hooks).
+
+<Tabs syncKey="lang">
+<TabItem label="Python" icon="seti:python">
+
+```python
+.tool_pre_hook(hook: Callable) -> AgentBuilder
+```
+
+</TabItem>
+<TabItem label="Node.js" icon="seti:javascript">
+
+```js
+.toolPreHook(hook: ToolPreHook): AgentBuilder
+```
+
+</TabItem>
+<TabItem label="Rust" icon="seti:rust">
+
+```rust
+.tool_pre_hook(hook: Arc<dyn ToolPreHook>) -> AgentBuilder
+```
+
+</TabItem>
+</Tabs>
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `hook` | callable (Python/Node.js), `Arc<dyn ToolPreHook>` (Rust) | Called with the call (`id`, `name`, `args`) and the run's context, and with [every call of the reply](/docs/guides/tools/#compare-the-calls-of-a-reply) if it takes them. Returns `ToolVerdict.deny(reason)` to refuse the call, or `ToolVerdict.allow()`/nothing to allow it. One that throws refuses the call. May be async. |
+
+## tool_post_hook
+
+Adds a hook asked after each tool call that was not refused, to rewrite its result before the model sees it. Hooks are asked in the order added. Node.js: `toolPostHook`. See [Hooks](/docs/guides/tools/#hooks).
+
+<Tabs syncKey="lang">
+<TabItem label="Python" icon="seti:python">
+
+```python
+.tool_post_hook(hook: Callable) -> AgentBuilder
+```
+
+</TabItem>
+<TabItem label="Node.js" icon="seti:javascript">
+
+```js
+.toolPostHook(hook: ToolPostHook): AgentBuilder
+```
+
+</TabItem>
+<TabItem label="Rust" icon="seti:rust">
+
+```rust
+.tool_post_hook(hook: Arc<dyn ToolPostHook>) -> AgentBuilder
+```
+
+</TabItem>
+</Tabs>
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `hook` | callable (Python/Node.js), `Arc<dyn ToolPostHook>` (Rust) | Called with the call, its result, and the run's context. Returns a message to replace the result, or nothing to keep it. One that throws withholds it: the model gets an error instead. May be async. |
+
+## turn_hook
+
+Adds a hook asked whether the turn goes on, each time every call the model made in one step has its result. It can be asked many times in a turn. Hooks are asked in the order added, and the first to end the turn is the last asked. Node.js: `turnHook`. See [End the turn](/docs/guides/tools/#end-the-turn).
+
+<Tabs syncKey="lang">
+<TabItem label="Python" icon="seti:python">
+
+```python
+.turn_hook(hook: Callable) -> AgentBuilder
+```
+
+</TabItem>
+<TabItem label="Node.js" icon="seti:javascript">
+
+```js
+.turnHook(hook: TurnHook): AgentBuilder
+```
+
+</TabItem>
+<TabItem label="Rust" icon="seti:rust">
+
+```rust
+.turn_hook(hook: Arc<dyn TurnHook>) -> AgentBuilder
+```
+
+</TabItem>
+</Tabs>
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `hook` | callable (Python/Node.js), `Arc<dyn TurnHook>` (Rust) | Called with the turn's [messages](/docs/sdk/types/#message) so far, from your query to the results of the calls just made, and the run's context. Returns `TurnVerdict.end()` to end the turn without asking the model again, or `TurnVerdict.proceed()`/nothing to go on. One that throws ends the turn with [the error it threw](/docs/sdk/errors/#errors-your-functions-raise). May be async. |
 
 ## web_search_tool
 
@@ -721,6 +821,43 @@ let agent = AgentBuilder::new("anthropic/claude-haiku-5-5")
 
 </TabItem>
 </Tabs>
+
+## openai_options
+
+Settings only OpenAI's own API takes. Node.js: `openaiOptions`.
+
+<Tabs syncKey="lang">
+<TabItem label="Python" icon="seti:python">
+
+```python
+.openai_options(*, service_tier: Literal["default", "fast"] | None = None) -> AgentBuilder
+```
+
+</TabItem>
+<TabItem label="Node.js" icon="seti:javascript">
+
+```js
+.openaiOptions(options: { service_tier?: 'default' | 'fast' }): AgentBuilder
+```
+
+</TabItem>
+<TabItem label="Rust" icon="seti:rust">
+
+```rust
+use ailoy::model::{OpenAiOptions, ServiceTier};
+
+.openai_options(options: OpenAiOptions) -> AgentBuilder
+// OpenAiOptions { service_tier: Some(ServiceTier::Fast) }
+```
+
+</TabItem>
+</Tabs>
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `service_tier` | [`ServiceTier`](/docs/sdk/types/#servicetier) | Which tier serves the calls. If not set, your OpenAI project's setting. |
+
+[`build`](#build) fails unless the model is of the `openai` org on the `api` backend, or a custom model. See [Options for OpenAI's API](/docs/guides/model-providers/#options-for-openais-api).
 
 ## history
 

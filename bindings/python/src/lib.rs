@@ -20,10 +20,13 @@ mod error;
 mod model;
 mod registry;
 mod tool;
+mod turn_hook;
 
 #[pymodule]
 fn _ailoy(m: &Bound<'_, PyModule>) -> PyResult<()> {
     error::register(m)?;
+    tool::register(m)?;
+    turn_hook::register(m)?;
     registry::register(m)?;
     agent::register(m)?;
     model::register(m)?;

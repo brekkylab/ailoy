@@ -17,8 +17,9 @@ repository = "https://github.com/brekkylab/ailoy"
 homepage = "https://ailoy.co"
 
 [workspace.dependencies]
+tokio-util = { version = "0.7", default-features = false }
 # The client. Its library is `ailoy`'s `embedded` feature, or the one a binding opens.
-virtx = { version = "0.3.0", default-features = false }
+virtx = { version = "0.4.0", default-features = false }
 
 [package]
 name = "ailoy"
@@ -94,6 +95,7 @@ tar = "0.4"
 strum_macros = "0.28"
 thiserror = "2.0.15"
 tokio = { version = "1.0", default-features = false, features = ["io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
+tokio-util = { workspace = true }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }
 unicode-segmentation = "1.12.0"
 url = { version = "2.5", features = ["serde"] }

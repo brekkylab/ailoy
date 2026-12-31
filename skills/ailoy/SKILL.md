@@ -13,9 +13,9 @@ Work the steps below in order. Step 3 is the one that gets skipped: an agent giv
 
 | Language | Install | The sandbox comes from |
 |---|---|---|
-| Python | `pip install ailoy-py` | `from virtx import Client, Recipe, SandboxVolume` |
-| Node.js | `npm install @brekkylab/ailoy`, which also installs `@brekkylab/virtx` (with pnpm: `pnpm add @brekkylab/ailoy @brekkylab/virtx@0.3`) | `require('@brekkylab/virtx')` |
-| Rust | `ailoy = "0.3"`, `virtx = "0.3"` in `Cargo.toml` | `virtx::{Client, SandboxCreateArgs}` |
+| Python | `pip install ailoy-py` | `from virtx import Client, Recipe, VolumeMount` |
+| Node.js | `npm install @brekkylab/ailoy`, which also installs `@brekkylab/virtx` (with pnpm: `pnpm add @brekkylab/ailoy @brekkylab/virtx@0.4`) | `require('@brekkylab/virtx')` |
+| Rust | `ailoy = "0.3"`, `virtx = "0.4"` in `Cargo.toml` | `virtx::{Client, SandboxCreateArgs, VolumeMount}` |
 
 The sandbox is [virtx](https://github.com/brekkylab/virtx)'s: Ailoy takes a `Sandbox` made with virtx's own package and adds no sandbox API of its own. A sandbox runs on virtx's server, which `Client.spawn()` (`Client::spawn_virtx` in Rust) starts, fetching it into virtx's cache the first time. The sandboxes a spawned server holds go when its client is closed or the program ends.
 
@@ -48,7 +48,7 @@ Keys are read from the environment when the model is built, so set them before t
 Decide what the agent's machine holds before writing the agent: the image is where its software comes from, and volumes are how files go in before a run and come out after.
 
 ```python
-from virtx import Client, Recipe, SandboxVolume
+from virtx import Client, Recipe, VolumeMount
 
 client = Client.spawn()   # starts virtx's server, fetched into its cache the first time
 
@@ -58,8 +58,8 @@ await client.build_image(recipe, "plot:latest").complete()
 artifacts = await client.create_volume("plot-artifacts")   # kept on the server; `409` if it is there
 sandbox = await client.create_sandbox(
     "plot:latest",
-    volumes=[SandboxVolume(volume=artifacts, path="/artifacts")],   # where its output is read back from
-    network=False,                                                   # on unless turned off
+    volumes=[VolumeMount("/artifacts", artifacts)],   # where its output is read back from
+    network=False,                                    # on unless turned off
 )
 ```
 
@@ -67,7 +67,7 @@ sandbox = await client.create_sandbox(
 - A volume is a folder on the server. Write the agent's inputs onto one with `write_file`, mount it at an absolute guest path (`readonly=True` for an input), and read what the agent wrote from it with `read_file` and `read_dir` after the run.
 - Tell the agent in its instruction where the volumes are; it cannot see the host's paths.
 
-Node is the same calls in camelCase, with the options as an object (`createSandbox('plot:latest', { volumes: [{ volume: artifacts, path: '/artifacts' }] })`); Rust builds `SandboxCreateArgs::new("plot:latest").volume(artifacts.name(), "/artifacts")`. [`docs/content/guides/sandbox.mdx`](../../docs/content/guides/sandbox.mdx) has images, volumes, CPUs, memory and the GPU.
+Node is the same calls in camelCase, with the options as an object (`createSandbox('plot:latest', { volumes: [{ volume: artifacts, path: '/artifacts' }] })`); Rust builds `SandboxCreateArgs::new("plot:latest").volume(VolumeMount::new("/artifacts").volume(artifacts.name()))`. [`docs/content/guides/sandbox.mdx`](../../docs/content/guides/sandbox.mdx) has images, volumes, CPUs, memory and the GPU.
 
 ## 4. Build the agent
 
@@ -89,12 +89,16 @@ What else the builder takes, by what the task needs:
 | read the web | `.web_fetch_tool()`, `.web_search_tool([...])` |
 | use an MCP server's tools | `tools = await register_mcp_stdio("fetch", "uvx", ["mcp-server-fetch"])`, then `.tools(tools)`; `register_mcp_streamable_http(prefix, url)` for a remote one |
 | call your own function | `desc = register_tool({"name": ..., "description": ..., "parameters": <JSON schema>}, func)`, then `.tool(desc)` |
+| stop a running turn from elsewhere | `await run.aclose()` (Node.js `run.return()`), or cancel the Python task while it waits for the next output (cancelled in the loop's body, a run kept in a variable still needs `aclose()`, or the next turn hangs). An async tool is cancelled; a plain Python function can take a `cancelled` parameter (a `threading.Event`), and a Node.js one gets `{ signal }` as its third argument |
+| end the turn once an answer is handed over, or past a limit | `.turn_hook(hook)` (Node.js `turnHook`): each time every call of a step has its result, `hook(messages, context)`, given the turn's messages so far, is asked whether the turn goes on; return `TurnVerdict.end()` to end it without asking the model again, or nothing to go on |
+| refuse a tool call, or let only one of a reply's calls run | `.tool_pre_hook(hook)` (Node.js `toolPreHook`): `hook(call, context)` returns `ToolVerdict.deny(reason)` to refuse it, or nothing. Calls of one reply run at the same time; a Python hook with a `calls` parameter gets them all, a Node.js one gets `{ signal, calls }` as its third argument |
 | drive a web browser | `.browser()` for the user's own Chrome (remote debugging on), `.browser(isolated=True)` for one of its own; it runs on the host, not in the sandbox |
 | follow a procedure you wrote | `.skill("/skills/<name>")`, a directory holding a `SKILL.md`, on a volume mounted into the sandbox |
 | keep notes on the user across sessions | `.memory("./memory/user1")`, a folder on this host whose `MEMORY.md` the agent writes with its `memory` tool and the system message shows as it was at `build()`; `limit=` bounds it in characters (3,000 by default). In a spec it is `"memory": {"dir": ..., "limit": ...}` |
 | pick up an earlier conversation | `.history(messages)`, e.g. a previous agent's `agent.history` |
 | keep long runs within the context window | `.context_manager(max_input_tokens=..., preserve_recent_turns=..., max_images=..., preserve_recent_images=...)`, which blanks old tool results past `max_input_tokens` (off unless given) and old screenshots past `max_images` (30, `0` for off) |
 | think harder, or less | `.thinking_effort("low" \| "medium" \| "high")` |
+| get answers sooner from OpenAI's API, for a higher price | `.openai_options(service_tier="fast")`, only for `openai` on `api`: `build()` fails on another backend or for another org |
 | answer in a fixed shape | `.output_schema({...})`, a JSON schema |
 
 A stdio MCP server runs on the host, with your program's access, not in the sandbox. Register only servers you trust. [`docs/content/guides/using-mcp.mdx`](../../docs/content/guides/using-mcp.mdx) has both transports in all three languages. [`docs/content/guides/using-browser.mdx`](../../docs/content/guides/using-browser.mdx) has the browser's options and what it asks the user before letting the agent in.

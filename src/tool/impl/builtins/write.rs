@@ -70,7 +70,11 @@ mod tests {
 
     async fn call(sandbox: &Sandbox, args: Value) -> Message {
         let f = get_write_tool_func();
-        f.call(args, "1", sandbox).next().await.unwrap().message
+        f.call(args, "1", crate::tool::ToolEnv::new(Some(sandbox), None))
+            .next()
+            .await
+            .unwrap()
+            .message
     }
 
     #[test]

@@ -57,8 +57,8 @@ const NON_LOGIN_ENV: [&str; 6] = [
 ///
 /// The CLI runs on its login (`claude auth login`): the keys, tokens, base URL and cloud
 /// providers it would take from the environment over the login are left out of its
-/// environment (see [`NON_LOGIN_ENV`]). System messages replace Claude Code's own system
-/// prompt; without any, the prompt is empty.
+/// environment. System messages replace Claude Code's own system prompt; without any, the
+/// prompt is empty.
 ///
 /// Limits of going through the CLI:
 /// - Tools reach the model as an MCP server's, named `mcp__ailoy__<name>`. The API takes

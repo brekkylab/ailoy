@@ -14,14 +14,14 @@
 //! support is not used because it rejects with napi's status as the `code`, and the codes a
 //! caller acts on are ailoy's and virtx's.
 
-use std::sync::Arc;
+use std::{any::Any, sync::Arc};
 
 use ailoy::{
     agent::{Agent, AgentBuilder, AgentSpec, AgentState, ContextManager, Memory},
     browser::{Browser, UserBrowser},
     datatype::Value,
     message::{Message, MessageDeltaOutput, MessageOutput},
-    model::ThinkingEffort,
+    model::{OpenAiOptions, ThinkingEffort},
     tool::{ToolDesc, WebSearchEngineKind},
 };
 use futures::{StreamExt as _, stream::BoxStream};
@@ -32,11 +32,13 @@ use napi::{
 use napi_derive::napi;
 use serde::Serialize;
 use tokio::{runtime::Handle, sync::Mutex};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     console,
     convert::{Json, from_js, object, options_of, query, string},
-    error::{self, Result, invalid, promise, thrown, unsigned},
+    error::{self, Failure, Result, invalid, promise, thrown, unsigned},
+    tool, turn_hook,
 };
 
 /// A value let go of on the runtime it was made on: what an agent or a turn's stream holds may
@@ -173,6 +175,52 @@ impl JsAgentBuilder {
     ) -> Result<This<'env>> {
         let descs: Vec<ToolDesc> = from_js(env, descs, "a list of tool descriptions")?;
         self.update(this, |b| Ok(b.tools(descs)))
+    }
+
+    /// Ask `hook` whether each tool call runs. Hooks are asked in the order added, and the first to
+    /// return `ToolVerdict.deny(reason)`, or to throw, refuses the call.
+    #[napi]
+    pub fn tool_pre_hook<'env>(
+        &mut self,
+        env: &Env,
+        this: This<'env>,
+        #[napi(ts_arg_type = "ToolPreHook")] hook: Unknown<'_>,
+    ) -> Result<This<'env>> {
+        let cb = tool::pre_callback(env, hook)?;
+        self.update(this, |b| {
+            Ok(b.tool_pre_hook(Arc::new(tool::JsPreHook::new(cb))))
+        })
+    }
+
+    /// Pass each tool call's result through `hook` before it reaches the history, in the order
+    /// added. One that returns nothing keeps the result, and one that throws withholds it.
+    #[napi]
+    pub fn tool_post_hook<'env>(
+        &mut self,
+        env: &Env,
+        this: This<'env>,
+        #[napi(ts_arg_type = "ToolPostHook")] hook: Unknown<'_>,
+    ) -> Result<This<'env>> {
+        let cb = tool::post_callback(env, hook)?;
+        self.update(this, |b| {
+            Ok(b.tool_post_hook(Arc::new(tool::JsPostHook::new(cb))))
+        })
+    }
+
+    /// Ask `hook` whether the turn goes on each time every call of the model's reply has its result.
+    /// Hooks are asked in the order added, and the first to return `TurnVerdict.end()` ends the
+    /// turn. One that throws ends it with an error.
+    #[napi]
+    pub fn turn_hook<'env>(
+        &mut self,
+        env: &Env,
+        this: This<'env>,
+        #[napi(ts_arg_type = "TurnHook")] hook: Unknown<'_>,
+    ) -> Result<This<'env>> {
+        let cb = turn_hook::turn_callback(env, hook)?;
+        self.update(this, |b| {
+            Ok(b.turn_hook(Arc::new(turn_hook::JsTurnHook::new(cb))))
+        })
     }
 
     /// `engines` by name — `'Google'`, `'DuckDuckGo'`, … — or every engine when empty.
@@ -360,6 +408,18 @@ impl JsAgentBuilder {
         self.update(this, |b| Ok(b.output_schema(schema)))
     }
 
+    /// Settings only OpenAI's API takes. `build` fails if the model does not run on that API.
+    #[napi]
+    pub fn openai_options<'env>(
+        &mut self,
+        env: &Env,
+        this: This<'env>,
+        #[napi(ts_arg_type = "OpenAiOptions")] options: Unknown<'_>,
+    ) -> Result<This<'env>> {
+        let options: OpenAiOptions = from_js(env, options, "openai options")?;
+        self.update(this, |b| Ok(b.openai_options(options)))
+    }
+
     /// Make the agent, settling with it — a promise, as `AgentBuilder::build` is a future: it
     /// builds the model and reads the skills through the console.
     #[napi(ts_return_type = "Promise<Agent>")]
@@ -396,13 +456,30 @@ impl JsAgent {
         }
     }
 
-    fn start(&self, query: Message, mode: Mode) -> JsAgentRun {
-        JsAgentRun::new(turn(self.agent.clone(), query, mode), self.runtime.clone())
+    fn start(&self, query: Message, mode: Mode, context: Option<tool::Context>) -> JsAgentRun {
+        JsAgentRun::new(
+            turn(self.agent.clone(), query, mode, context),
+            self.runtime.clone(),
+        )
     }
 }
 
 fn closed() -> napi::Error<String> {
     error::ailoy("this agent has been closed")
+}
+
+/// The `context` field of a run's options, or `None` when absent.
+fn run_context(env: &Env, options: Option<Unknown<'_>>) -> Result<Option<tool::Context>> {
+    let Some(options) = object(options, "options")? else {
+        return Ok(None);
+    };
+    match options
+        .get::<Unknown>("context")
+        .map_err(|e| invalid(e.reason))?
+    {
+        Some(context) => Ok(Some(tool::Context::new(env, context)?)),
+        None => Ok(None),
+    }
 }
 
 /// Which of the agent's two streams a turn is iterated from.
@@ -420,23 +497,38 @@ pub enum Item {
     Delta(MessageDeltaOutput),
 }
 
+/// What a step of a turn gives.
+pub type Outcome = std::result::Result<Item, Failure>;
+
 /// One turn's stream, from the agent's owned guard: `'static`, so a promise can hold it.
-fn turn(agent: Held, query: Message, mode: Mode) -> BoxStream<'static, Result<Item>> {
+fn turn(
+    agent: Held,
+    query: Message,
+    mode: Mode,
+    context: Option<tool::Context>,
+) -> BoxStream<'static, Outcome> {
     async_stream::stream! {
         let mut guard = agent.lock_owned().await;
         let Some(agent) = guard.value.as_mut() else {
-            yield Err(closed());
+            yield Err(closed().into());
             return;
         };
+        let context = context.map(|c| Arc::new(c) as Arc<dyn Any + Send + Sync>);
         match mode {
             Mode::Messages => {
-                let mut stream = agent.run(query);
+                let mut stream = match context {
+                    Some(context) => agent.run_with_ctx(query, context),
+                    None => agent.run(query),
+                };
                 while let Some(output) = stream.next().await {
                     yield output.map(Item::Message).map_err(error::anyhow);
                 }
             }
             Mode::Deltas => {
-                let mut stream = agent.run_stream(query);
+                let mut stream = match context {
+                    Some(context) => agent.run_stream_with_ctx(query, context),
+                    None => agent.run_stream(query),
+                };
                 while let Some(delta) = stream.next().await {
                     yield delta.map(Item::Delta).map_err(error::anyhow);
                 }
@@ -522,8 +614,11 @@ impl JsAgent {
         &self,
         env: &Env,
         #[napi(ts_arg_type = "string | Message")] query: Unknown<'_>,
+        #[napi(ts_arg_type = "{ context?: unknown }")] options: Option<Unknown<'_>>,
     ) -> Result<JsAgentRun> {
-        Ok(self.start(self::query(env, query)?, Mode::Messages))
+        let query = self::query(env, query)?;
+        let context = run_context(env, options)?;
+        Ok(self.start(query, Mode::Messages, context))
     }
 
     /// Run one turn as `run` does, but iterate the model's output as it is generated: deltas
@@ -533,8 +628,11 @@ impl JsAgent {
         &self,
         env: &Env,
         #[napi(ts_arg_type = "string | Message")] query: Unknown<'_>,
+        #[napi(ts_arg_type = "{ context?: unknown }")] options: Option<Unknown<'_>>,
     ) -> Result<JsAgentRun> {
-        Ok(self.start(self::query(env, query)?, Mode::Deltas))
+        let query = self::query(env, query)?;
+        let context = run_context(env, options)?;
+        Ok(self.start(query, Mode::Deltas, context))
     }
 
     /// Let go of the agent now, and of its hold of its sandbox's client. Waits for a turn
@@ -550,7 +648,7 @@ impl JsAgent {
     }
 }
 
-type Stream = Arc<Mutex<OnRuntime<BoxStream<'static, Result<Item>>>>>;
+type Stream = OnRuntime<BoxStream<'static, Outcome>>;
 
 /// A turn, iterated with `for await`.
 ///
@@ -558,14 +656,17 @@ type Stream = Arc<Mutex<OnRuntime<BoxStream<'static, Result<Item>>>>>;
 /// iterated: breaking out of the loop, or `return()`, ends it where it stands.
 #[napi(js_name = "AgentRun")]
 pub struct JsAgentRun {
-    stream: Stream,
+    stream: Arc<Mutex<Stream>>,
+    /// Ends a step under way, which holds `stream`.
+    closed: CancellationToken,
 }
 
 impl JsAgentRun {
     /// Iterate `stream`, let go of on `runtime`.
-    pub fn new(stream: BoxStream<'static, Result<Item>>, runtime: Handle) -> Self {
+    pub fn new(stream: BoxStream<'static, Outcome>, runtime: Handle) -> Self {
         JsAgentRun {
             stream: Arc::new(Mutex::new(OnRuntime::new(stream, runtime))),
+            closed: CancellationToken::new(),
         }
     }
 }
@@ -589,23 +690,29 @@ impl JsAgentRun {
         ts_return_type = "Promise<IteratorResult<MessageOutput | MessageDeltaOutput, undefined>>"
     )]
     pub fn next<'env>(&self, env: &'env Env) -> napi::Result<PromiseRaw<'env, Json<Step>>> {
-        let stream = self.stream.clone();
+        let (stream, closed) = (self.stream.clone(), self.closed.clone());
         promise(env, async move {
             let mut guard = stream.lock().await;
             let Some(stream) = guard.value.as_mut() else {
                 return Ok(Json(DONE));
             };
-            match stream.next().await {
-                Some(item) => Ok(Json(Step {
-                    value: Some(item?),
-                    done: false,
-                })),
-                None => {
-                    // Let go of the agent now rather than when this object is collected.
-                    guard.value.take();
-                    Ok(Json(DONE))
-                }
+            let item = tokio::select! {
+                biased;
+                () = closed.cancelled() => None,
+                item = stream.next() => item,
+            };
+            if !matches!(item, Some(Ok(_))) {
+                // Let go of the agent now rather than when this object is collected: `for await`
+                // does not call `return()` after an error.
+                guard.value.take();
             }
+            Ok(Json(match item.transpose()? {
+                Some(item) => Step {
+                    value: Some(item),
+                    done: false,
+                },
+                None => DONE,
+            }))
         })
     }
 
@@ -615,6 +722,7 @@ impl JsAgentRun {
         ts_return_type = "Promise<IteratorResult<MessageOutput | MessageDeltaOutput, undefined>>"
     )]
     pub fn finish<'env>(&self, env: &'env Env) -> napi::Result<PromiseRaw<'env, Json<Step>>> {
+        self.closed.cancel();
         let stream = self.stream.clone();
         promise(env, async move {
             stream.lock().await.value.take();

@@ -61,7 +61,7 @@ for path in Path("skills/laya").iterdir():
 
 sandbox = await client.create_sandbox(
     "python:3.12-slim-trixie",
-    volumes=[SandboxVolume(volume=skill, path="/skills/laya", readonly=True)],
+    volumes=[VolumeMount("/skills/laya", skill, readonly=True)],
 )
 
 agent = await (
@@ -105,7 +105,8 @@ for entry in std::fs::read_dir("skills/laya")? {
 
 let sandbox = client
     .create_sandbox(
-        &SandboxCreateArgs::new("python:3.12-slim-trixie").readonly_volume(skill.name(), "/skills/laya"),
+        &SandboxCreateArgs::new("python:3.12-slim-trixie")
+            .volume(VolumeMount::new("/skills/laya").volume(skill.name()).readonly()),
     )
     .await?;
 

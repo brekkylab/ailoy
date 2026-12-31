@@ -8,28 +8,31 @@
 //! `AgentBuilder.sandbox` gives the agent a `virtx.Sandbox` (see [`crate::console`]), which
 //! stays the caller's: the agent runs in it over the same client, and never removes it.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{any::Any, path::PathBuf, sync::Arc};
 
 use ailoy::{
     agent::{Agent, AgentBuilder, AgentSpec, AgentState, ContextManager, Memory},
     browser::{Browser, UserBrowser},
     datatype::Value,
     message::Message,
-    model::ThinkingEffort,
+    model::{OpenAiOptions, ThinkingEffort},
     tool::{ToolDesc, WebSearchEngineKind},
 };
 use futures::{StreamExt as _, stream::BoxStream};
 use pyo3::{
     exceptions::{PyStopAsyncIteration, PyValueError},
     prelude::*,
+    types::PySet,
 };
 use pyo3_async_runtimes::tokio::{future_into_py, get_runtime};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     console,
     convert::{Query, from_py, to_py},
     error::{self, AiloyError},
+    registry, tool, turn_hook,
 };
 
 /// A value let go of on the binding's runtime: what an agent or a turn's stream holds may let
@@ -109,6 +112,34 @@ impl PyAgentBuilder {
     fn tools<'py>(slf: PyRef<'py, Self>, descs: Bound<'py, PyAny>) -> PyResult<PyRef<'py, Self>> {
         let descs: Vec<ToolDesc> = from_py(&descs, "a list of tool descriptions")?;
         Self::update(slf, |b| Ok(b.tools(descs)))
+    }
+
+    /// Ask `hook` whether each tool call runs. Hooks are asked in the order added, and the first to
+    /// return `ToolVerdict.deny(reason)`, or to raise, refuses the call.
+    fn tool_pre_hook<'py>(slf: PyRef<'py, Self>, hook: Py<PyAny>) -> PyResult<PyRef<'py, Self>> {
+        registry::ensure_callable(slf.py(), &hook, "a hook")?;
+        Self::update(slf, |b| {
+            Ok(b.tool_pre_hook(Arc::new(tool::PyPreHook::new(hook))))
+        })
+    }
+
+    /// Pass each tool call's result through `hook` before it reaches the history, in the order
+    /// added. One that returns `None` keeps the result, and one that raises withholds it.
+    fn tool_post_hook<'py>(slf: PyRef<'py, Self>, hook: Py<PyAny>) -> PyResult<PyRef<'py, Self>> {
+        registry::ensure_callable(slf.py(), &hook, "a hook")?;
+        Self::update(slf, |b| {
+            Ok(b.tool_post_hook(Arc::new(tool::PyPostHook::new(hook))))
+        })
+    }
+
+    /// Ask `hook` whether the turn goes on each time every call of the model's reply has its result.
+    /// Hooks are asked in the order added, and the first to return `TurnVerdict.end()` ends the
+    /// turn. One that raises ends it with an error.
+    fn turn_hook<'py>(slf: PyRef<'py, Self>, hook: Py<PyAny>) -> PyResult<PyRef<'py, Self>> {
+        registry::ensure_callable(slf.py(), &hook, "a hook")?;
+        Self::update(slf, |b| {
+            Ok(b.turn_hook(Arc::new(turn_hook::PyTurnHook::new(hook))))
+        })
     }
 
     /// `engines` by name — `"Google"`, `"DuckDuckGo"`, … — or every engine when empty.
@@ -251,6 +282,21 @@ impl PyAgentBuilder {
         Self::update(slf, |b| Ok(b.output_schema(schema)))
     }
 
+    /// Settings only OpenAI's API takes: `service_tier`, `"default"` or `"fast"`. `build` fails
+    /// if the model does not run on that API.
+    #[pyo3(signature = (*, service_tier = None))]
+    fn openai_options<'py>(
+        slf: PyRef<'py, Self>,
+        service_tier: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<PyRef<'py, Self>> {
+        let options = OpenAiOptions {
+            service_tier: service_tier
+                .map(|tier| from_py(&tier, "a service tier"))
+                .transpose()?,
+        };
+        Self::update(slf, |b| Ok(b.openai_options(options)))
+    }
+
     /// Make the agent — an awaitable, as `AgentBuilder::build` is a future: it builds the
     /// model and reads the skills through the console.
     fn build<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
@@ -295,22 +341,34 @@ pub fn item<T: serde::Serialize>(item: anyhow::Result<T>) -> PyResult<Py<PyAny>>
 }
 
 /// One turn's stream, from the agent's owned guard: `'static`, so a Python future can hold it.
-fn turn(agent: Held, query: Message, mode: Mode) -> BoxStream<'static, PyResult<Py<PyAny>>> {
+fn turn(
+    agent: Held,
+    query: Message,
+    mode: Mode,
+    context: Option<Py<PyAny>>,
+) -> BoxStream<'static, PyResult<Py<PyAny>>> {
     async_stream::stream! {
         let mut guard = agent.lock_owned().await;
         let Some(agent) = guard.0.as_mut() else {
             yield Err(closed());
             return;
         };
+        let context = context.map(|c| Arc::new(tool::Context(c)) as Arc<dyn Any + Send + Sync>);
         match mode {
             Mode::Messages => {
-                let mut stream = agent.run(query);
+                let mut stream = match context {
+                    Some(context) => agent.run_with_ctx(query, context),
+                    None => agent.run(query),
+                };
                 while let Some(output) = stream.next().await {
                     yield item(output);
                 }
             }
             Mode::Deltas => {
-                let mut stream = agent.run_stream(query);
+                let mut stream = match context {
+                    Some(context) => agent.run_stream_with_ctx(query, context),
+                    None => agent.run_stream(query),
+                };
                 while let Some(delta) = stream.next().await {
                     yield item(delta);
                 }
@@ -379,14 +437,16 @@ impl PyAgent {
 
     /// Run one turn on `query` — a message dict, or a string as the user's text — and
     /// iterate what it produces: each complete message, the model's and each tool's.
-    fn run(&self, query: Query) -> PyAgentRun {
-        PyAgentRun::new(turn(self.agent.clone(), query.0, Mode::Messages))
+    #[pyo3(signature = (query, *, context = None))]
+    fn run(&self, query: Query, context: Option<Py<PyAny>>) -> PyAgentRun {
+        PyAgentRun::new(turn(self.agent.clone(), query.0, Mode::Messages, context))
     }
 
     /// Run one turn as `run` does, but iterate the model's output as it is generated: deltas
     /// for each message the model writes, and each tool's result whole.
-    fn run_stream(&self, query: Query) -> PyAgentRun {
-        PyAgentRun::new(turn(self.agent.clone(), query.0, Mode::Deltas))
+    #[pyo3(signature = (query, *, context = None))]
+    fn run_stream(&self, query: Query, context: Option<Py<PyAny>>) -> PyAgentRun {
+        PyAgentRun::new(turn(self.agent.clone(), query.0, Mode::Deltas, context))
     }
 
     /// Let go of the agent now, and of its hold of its sandbox's client. Waits for a turn
@@ -417,21 +477,52 @@ impl PyAgent {
     }
 }
 
-type Stream = Arc<Mutex<OnRuntime<BoxStream<'static, PyResult<Py<PyAny>>>>>>;
+type Stream = OnRuntime<BoxStream<'static, PyResult<Py<PyAny>>>>;
 
 /// A turn, iterated with `async for`.
 ///
 /// Nothing runs until the first `__anext__`, and the turn only goes as far as it has been
-/// iterated: breaking out of the loop, or `aclose()`, ends it where it stands.
+/// iterated: breaking out of the loop, `aclose()`, or cancelling the task that waits for its next
+/// output ends it where it stands.
 #[pyclass(name = "AgentRun", module = "ailoy", frozen)]
 pub struct PyAgentRun {
-    stream: Stream,
+    stream: Arc<Mutex<Stream>>,
+    /// Ends a step under way, which holds `stream`.
+    closed: CancellationToken,
+    /// The asyncio tasks that ending the turn cancelled or started, which `aclose()` waits for.
+    #[pyo3(get, name = "_tasks")]
+    tasks: Py<PySet>,
+}
+
+/// A step of a turn, which lets go of the turn when dropped partway.
+struct Step<'a> {
+    stream: MutexGuard<'a, Stream>,
+    over: bool,
+}
+
+impl Drop for Step<'_> {
+    fn drop(&mut self) {
+        if !self.over {
+            self.stream.0.take();
+        }
+    }
 }
 
 impl PyAgentRun {
     pub fn new(stream: BoxStream<'static, PyResult<Py<PyAny>>>) -> Self {
         PyAgentRun {
             stream: Arc::new(Mutex::new(OnRuntime(Some(stream)))),
+            closed: CancellationToken::new(),
+            tasks: Python::attach(|py| PySet::empty(py).expect("an empty set").unbind()),
+        }
+    }
+
+    /// Ends a step under way, and then the turn.
+    fn close(&self) -> impl Future<Output = ()> + Send + use<> {
+        self.closed.cancel();
+        let stream = self.stream.clone();
+        async move {
+            stream.lock().await.0.take();
         }
     }
 }
@@ -442,30 +533,51 @@ impl PyAgentRun {
         slf
     }
 
-    fn __anext__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let stream = self.stream.clone();
+    fn __anext__(slf: Bound<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+        let awaited = slf.py().import("ailoy._awaited")?;
+        awaited.getattr("step")?.call1((slf,))
+    }
+
+    /// What `__anext__` awaits.
+    fn _next<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let (stream, closed) = (self.stream.clone(), self.closed.clone());
         future_into_py(py, async move {
-            let mut guard = stream.lock().await;
-            let Some(stream) = guard.0.as_mut() else {
+            let mut step = Step {
+                stream: stream.lock().await,
+                over: false,
+            };
+            let Some(stream) = step.stream.0.as_mut() else {
                 return Err(PyStopAsyncIteration::new_err(()));
             };
-            match stream.next().await {
-                Some(item) => item,
-                None => {
-                    // Let go of the agent now rather than when this object is collected.
-                    guard.0.take();
-                    Err(PyStopAsyncIteration::new_err(()))
-                }
-            }
+            let item = tokio::select! {
+                biased;
+                () = closed.cancelled() => None,
+                item = stream.next() => item,
+            };
+            // At its end or an error the turn lets go of the agent now, not when this object is
+            // collected.
+            step.over = matches!(item, Some(Ok(_)));
+            item.unwrap_or_else(|| Err(PyStopAsyncIteration::new_err(())))
         })
     }
 
-    fn aclose<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let stream = self.stream.clone();
+    fn aclose<'py>(slf: Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        let awaited = slf.py().import("ailoy._awaited")?;
+        awaited.getattr("aclose")?.call1((slf,))
+    }
+
+    /// What `aclose()` awaits first.
+    fn _aclose<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let closed = self.close();
         future_into_py(py, async move {
-            stream.lock().await.0.take();
+            closed.await;
             Ok(())
         })
+    }
+
+    /// `aclose()` for who does not wait for it.
+    fn _close(&self) {
+        get_runtime().spawn(self.close());
     }
 }
 

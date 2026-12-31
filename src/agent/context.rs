@@ -9,10 +9,11 @@ pub struct ContextManager {
     /// exceeds this value. `0`, the default, turns truncation off.
     pub max_input_tokens: u64,
     /// Number of recent user turns to preserve after truncation (system message is always
-    /// preserved separately). The turn just begun is one of them, so `0` keeps it too.
+    /// preserved separately). The turn just begun is one of them, so `0` keeps it too. Tool results
+    /// the model has not replied to stay whatever this is.
     pub preserve_recent_turns: usize,
     /// Images in tool results the history may hold at the start of a turn; over it, the
-    /// oldest become a placeholder. `0` turns the cap off.
+    /// oldest the model has replied to become a placeholder. `0` turns the cap off.
     pub max_images: usize,
     /// Images in tool results left once the cap is passed.
     pub preserve_recent_images: usize,
@@ -32,13 +33,23 @@ impl Default for ContextManager {
 /// What stands in for an image [`cap_images`](ContextManager::cap_images) replaced.
 pub(super) const IMAGE_PLACEHOLDER: &str = "[image from an earlier turn removed]";
 
+/// Where the messages after the model's last begin in `history`: what it has not replied to yet. A
+/// turn that ended on its tool results leaves them there, before the next turn's query.
+pub(super) fn unread_from(history: &[Message]) -> usize {
+    history
+        .iter()
+        .rposition(|m| m.role == Role::Assistant)
+        .map_or(0, |i| i + 1)
+}
+
 impl ContextManager {
     /// Truncate the conversation history to reduce context size.
     ///
     /// A leading system message is always kept, as is everything from the
-    /// [preserve boundary](find_preserve_boundary) on. Each earlier `Role::Tool` message
-    /// has its contents replaced by `"[context truncated]"` but keeps its `id`: Anthropic
-    /// returns HTTP 400 for a tool-use id with no matching tool result.
+    /// [preserve boundary](find_preserve_boundary) on, and what the model has [not replied
+    /// to](unread_from). Each earlier `Role::Tool` message has its contents replaced by
+    /// `"[context truncated]"` but keeps its `id`: Anthropic returns HTTP 400 for a tool-use id
+    /// with no matching tool result.
     ///
     /// The thinking after the first result replaced is [`unsign`]ed.
     ///
@@ -49,7 +60,8 @@ impl ContextManager {
         }
 
         // ── Locate preserve boundary ───────────────────────────────────────────────
-        let preserve_from = find_preserve_boundary(history, self.preserve_recent_turns);
+        let preserve_from =
+            find_preserve_boundary(history, self.preserve_recent_turns).min(unread_from(history));
 
         let start_idx = if history[0].role == Role::System {
             1
@@ -57,8 +69,8 @@ impl ContextManager {
             0
         };
 
-        // `preserve_from == 0` truncates nothing; otherwise the oldest preserved User turn
-        // is at index >= 1, so start_idx <= preserve_from.
+        // `preserve_from == 0` truncates nothing; otherwise a message precedes it, and a system
+        // message is the first, so start_idx <= preserve_from.
         debug_assert!(
             preserve_from == 0 || start_idx <= preserve_from,
             "start_idx ({start_idx}) > preserve_from ({preserve_from}): \
@@ -97,7 +109,7 @@ impl ContextManager {
     /// the oldest by [`IMAGE_PLACEHOLDER`] until
     /// [`preserve_recent_images`](Self::preserve_recent_images) remain: many at once, so the prompt
     /// cache breaks once in several turns rather than every turn. Images a person attached are
-    /// left alone.
+    /// left alone, and so are those the model has [not replied to](unread_from).
     ///
     /// Only for the start of a turn: the thinking after the first image replaced is
     /// [`unsign`]ed, and a turn in progress has to hand its own back.
@@ -120,10 +132,13 @@ impl ContextManager {
             return;
         }
         let replaced = images.len().saturating_sub(self.preserve_recent_images);
-        if replaced > 0 {
-            unsign(&mut history[images[0].0..]);
+        let unread = unread_from(history);
+        let read = images.into_iter().take_while(|(i, _)| *i < unread);
+        let replaced: Vec<_> = read.take(replaced).collect();
+        if let Some(&(first, _)) = replaced.first() {
+            unsign(&mut history[first..]);
         }
-        for (i, j) in images.into_iter().take(replaced) {
+        for (i, j) in replaced {
             history[i].contents[j] = Part::text(IMAGE_PLACEHOLDER);
         }
     }
@@ -390,6 +405,36 @@ mod tests {
         );
     }
 
+    /// What a turn that ended on its tool results leaves is new to the model, whatever the limits.
+    #[test]
+    fn test_results_the_model_has_not_replied_to_stay() {
+        let history = vec![
+            sys(),
+            user("u1"),
+            tool_call_asst("c1", "shot"),
+            shot("c1"),
+            tool_call_asst("c2", "shot"),
+            shot("c2"),
+            user("u2"),
+        ];
+        for turns in 0..=3 {
+            let mut history = history.clone();
+            let cm = ContextManager {
+                preserve_recent_turns: turns,
+                ..Default::default()
+            };
+            cm.truncate_history(&mut history);
+            assert_eq!(images_in(&history[3..4]), usize::from(turns >= 2));
+            assert_eq!(images_in(&history[5..6]), 1, "{turns}");
+        }
+
+        let mut history = history;
+        history.pop();
+        with_images(1, 0).cap_images(&mut history);
+        assert_eq!(images_in(&history[3..4]), 0);
+        assert_eq!(images_in(&history[5..6]), 1);
+    }
+
     /// Whether each assistant message of `history` has its signature.
     fn signed(history: &[Message]) -> Vec<bool> {
         history
@@ -470,6 +515,7 @@ mod tests {
     fn test_at_the_cap_nothing_goes() {
         let mut history = vec![sys(), user("u1")];
         history.extend((1..=4).map(|n| shot(&format!("c{n}"))));
+        history.push(asst("a1"));
         with_images(4, 2).cap_images(&mut history);
         assert_eq!(images_in(&history), 4);
     }
@@ -508,6 +554,7 @@ mod tests {
     fn test_a_cap_of_zero_is_off_and_keeping_none_clears_them() {
         let mut history = vec![sys(), user("u1")];
         history.extend((1..=12).map(|n| shot(&format!("c{n}"))));
+        history.push(asst("a1"));
 
         with_images(0, 0).cap_images(&mut history);
         assert_eq!(images_in(&history), 12);
