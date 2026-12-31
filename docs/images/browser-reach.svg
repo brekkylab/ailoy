@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 470" width="1200" height="470" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+<rect x="1" y="1" width="1198" height="468" rx="20" fill="#0e0f11" stroke="#4a4d54" stroke-width="2"/>
+<g font-size="22" font-weight="700" fill="#ffffff">
+<text x="40" y="54">A URL the agent opens</text>
+<text x="500" y="54">In an isolated browser</text>
+</g>
+<g fill="#1c1e22" stroke="#80838b" stroke-width="2">
+<rect x="40" y="82" width="370" height="60" rx="10"/>
+<rect x="40" y="166" width="370" height="60" rx="10"/>
+<rect x="40" y="250" width="370" height="60" rx="10"/>
+<rect x="40" y="334" width="370" height="60" rx="10"/>
+</g>
+<g font-size="20" fill="#f2f1ec" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">
+<text x="62" y="119">https://example.com</text>
+<text x="62" y="203">http://localhost:3000</text>
+<text x="62" y="287">http://169.254.169.254</text>
+<text x="62" y="371">file:///home/me/notes.txt</text>
+</g>
+<rect x="500" y="82" width="660" height="60" rx="10" fill="#12352f" stroke="#4fd1b0" stroke-width="2"/>
+<rect x="500" y="166" width="660" height="60" rx="10" fill="#2b220a" stroke="#ffc53d" stroke-width="2"/>
+<g fill="#431a1a" stroke="#ff8f8f" stroke-width="2">
+<rect x="500" y="250" width="660" height="60" rx="10"/>
+<rect x="500" y="334" width="660" height="60" rx="10"/>
+</g>
+<g font-size="20" fill="#ffffff">
+<text x="524" y="119"><tspan font-weight="700">Opens</tspan><tspan fill="#d9d8d3">: the public internet</tspan></text>
+<text x="524" y="203"><tspan font-weight="700">Opens with private_network</tspan><tspan fill="#d9d8d3">: this machine and its network</tspan></text>
+<text x="524" y="287"><tspan font-weight="700">Refused</tspan><tspan fill="#d9d8d3">: a link-local or cloud metadata address</tspan></text>
+<text x="524" y="371"><tspan font-weight="700">Refused</tspan><tspan fill="#d9d8d3">: a local file, not a web page</tspan></text>
+</g>
+<g fill="none" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+<path d="M418 112 H490 M480 103 L490 112 L480 121" stroke="#4fd1b0"/>
+<path d="M418 196 H490 M480 187 L490 196 L480 205" stroke="#ffc53d"/>
+<path d="M418 280 H446 M454 271 L472 289 M472 271 L454 289" stroke="#ff8f8f"/>
+<path d="M418 364 H446 M454 355 L472 373 M472 355 L454 373" stroke="#ff8f8f"/>
+</g>
+<text x="40" y="436" font-size="19" fill="#b4b5ba">Your own Chrome opens localhost and your network as before, and refuses the last two as well.</text>
+</svg>

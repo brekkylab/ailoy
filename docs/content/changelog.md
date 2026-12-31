@@ -7,6 +7,49 @@ tableOfContents:
 
 What changed in each release of Ailoy, newest first. Each release's full notes and the PRs behind them are on [GitHub releases](https://github.com/brekkylab/ailoy/releases).
 
+## v0.4.0
+
+*December 31, 2026*
+
+:::caution[Breaking changes]
+- **The sandbox comes from virtx 0.4.** Move your own virtx dependency to 0.4 as well. In Python, `VolumeMount(path, volume)` takes the place of `SandboxVolume(volume, path)`; the rest is in virtx's [v0.4.0 release notes](https://github.com/brekkylab/virtx/releases/tag/v0.4.0). (#772)
+- **An isolated browser opens only the public internet.** To have it open `localhost` or your private network, pass `private_network`. With either browser, the tools refuse local files, the browser's own pages, and link-local and cloud metadata addresses. See [Use a separate browser](/docs/guides/using-browser/#use-a-separate-browser). (#788)
+- **Your own errors come back as you raised them.** What a custom model or a provider's factory raises ends the turn or `build()` as that error, not as an `AiloyError`. (#781)
+- **Python: `run.aclose()` has to be awaited** to close the turn. (#781)
+- **Rust: a `ToolFunc` takes a `ToolEnv`.** The closure of `ToolFunc::new` has it as a third argument, and `ToolFunc::call` takes it in place of `&Sandbox`. `call_pure` returns the stream itself, and `needs_sandbox` is gone. Tools written with `tool_func!` do not change. (#761)
+:::
+
+### New features
+
+- **Hooks.** A pre-hook refuses a tool call, a post-hook rewrites its result, and a turn hook ends the turn, for every tool an agent has. See [Hooks](/docs/guides/tools/#hooks). (#757, #763, #778, #781)
+- **A context for each run.** `run(query, context=...)` in Python and `run(query, { context })` in Node.js hand a value to the turn's hooks and tools, which the model does not see. See [The run context](/docs/guides/tools/#the-run-context). (#761, #763)
+- **Images from your own tools.** A Python or Node.js function can return a tool message with an image part. See [Show the model an image](/docs/guides/tools/#show-the-model-an-image). (#774)
+- **OpenAI's `fast` tier**, with `openai_options`. See [Options for OpenAI's API](/docs/guides/model-providers/#options-for-openais-api). (#773)
+- **The built-in `shell` tool with an environment and a working directory of your own**, for Rust programs: `get_shell_tool_func_in`. (#758)
+
+### Behaviour changes
+
+- **Stopping a turn stops its work.** `aclose()` and `return()` no longer wait for the step under way: the tool, the model call and the sandbox command are stopped with the turn. A Python turn whose `__anext__()` is cancelled is over. (#775)
+- **Claude reads earlier turns from the prompt cache**, on the Anthropic API and Bedrock, as the thinking of those turns is sent again. `usage.input_tokens` is larger for it, and a `max_input_tokens` limit is reached sooner. (#770)
+- **A tool that returns an object with the role `"tool"` and `contents`** gives the model that message, not the object as data. (#774)
+- **A Python tool's parameters named `context` and `cancelled`** are filled in by Ailoy, unless its schema has an argument of that name. (#763, #775)
+
+### Fixes
+
+- The Claude Code and Gemini CLI backends read the earlier part of a conversation from the prompt cache. (#760)
+- Claude Code runs in an empty directory of its own, so the project your program runs in no longer reaches the model. The CLI backends also start a CLI given by a relative path. (#755)
+- A refusal or a length limit that cuts a tool call short is reported as such, not as invalid JSON. (#752)
+- OpenAI models on Bedrock take `thinking_effort`, and see the images in tool results. (#766, #768)
+- `apply_patch` changes and removes whole lines only. (#786)
+- On Windows, `browser_upload_file` keeps a sandbox file in the session's upload directory whatever the file is called. ([6988de4](https://github.com/brekkylab/ailoy/commit/6988de44ab60e94488a7ae44c3069910368733c7))
+- `edit` refuses an empty `old_string`. (#748)
+- `read` and `read_file` point the model at the shell tool for a file over 10 MiB. (#746)
+
+### Docs
+
+- [Compare Ailoy](/docs/compare/) with other agent SDKs, and [Ailoy and virtx](/docs/concepts/ailoy-and-virtx/). (#733, #734)
+- The licence Gemini CLI's Google sign-in needs. (#737)
+
 ## v0.3.4
 
 *December 14, 2026*
