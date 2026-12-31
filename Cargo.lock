@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "ailoy"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -85,7 +85,7 @@ dependencies = [
 
 [[package]]
 name = "ailoy-node"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "ailoy",
  "anyhow",
@@ -102,7 +102,7 @@ dependencies = [
 
 [[package]]
 name = "ailoy-python"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "ailoy",
  "anyhow",
