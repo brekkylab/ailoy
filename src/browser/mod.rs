@@ -384,8 +384,8 @@ impl BrowserSession {
         }
     }
 
-    /// `bytes`, the console's file at `path`, kept on this host under the same name for the
-    /// browser to upload, for as long as the session lasts.
+    /// `bytes`, the console's file at `path`, kept on this host for the browser to upload, for as
+    /// long as the session lasts, under the same name as far as [`host_file_name`] allows.
     fn hold_upload(&self, path: &str, bytes: &[u8]) -> anyhow::Result<std::path::PathBuf> {
         let dir = match self.uploads.get() {
             Some(dir) => dir,
@@ -396,14 +396,9 @@ impl BrowserSession {
                 self.uploads.get_or_init(|| made)
             }
         };
-        let name = path
-            .rsplit('/')
-            .next()
-            .filter(|n| !n.is_empty())
-            .unwrap_or("upload");
         // A directory each, so two files of one name do not overwrite each other.
         let place = tempfile::Builder::new().tempdir_in(dir.path())?.keep();
-        let file = place.join(name);
+        let file = place.join(host_file_name(path));
         std::fs::write(&file, bytes)?;
         Ok(file)
     }
@@ -1092,6 +1087,40 @@ async fn console_has(sandbox: &Sandbox, path: &str) -> bool {
         .is_ok_and(|out| out.code == 0)
 }
 
+/// The file name of the console's `path`, made one that every host reads as a plain name: the
+/// console's Linux allows `\` and `:`, which are path syntax on Windows, and Windows' device names.
+fn host_file_name(path: &str) -> String {
+    let name = path
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .replace(|c: char| c.is_control() || r#"\:*?"<>|"#.contains(c), "_");
+    // Windows drops these from the end; `.` and `..` are all dots.
+    let name = name.trim_end_matches(['.', ' ']);
+    if name.is_empty() {
+        return "upload".to_string();
+    }
+    // A device whatever its extension: `NUL.txt` is `NUL`.
+    let stem = name.split('.').next().unwrap_or_default();
+    let stem = stem.trim_end().to_ascii_uppercase();
+    let numbered = |device| {
+        stem.strip_prefix(device).is_some_and(|n| {
+            let mut n = n.chars();
+            matches!(n.next(), Some('0'..='9' | '¹' | '²' | '³')) && n.next().is_none()
+        })
+    };
+    let device = matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || numbered("COM")
+        || numbered("LPT");
+    if device {
+        format!("_{name}")
+    } else {
+        name.to_string()
+    }
+}
+
 fn upload_tool(session: &Arc<BrowserSession>) -> ToolFunc {
     let session = session.clone();
     crate::tool_func!(async |args: Value, id: String, sandbox: &Sandbox| -> Message
@@ -1203,6 +1232,71 @@ mod tests {
             .find(|(d, _)| d.name == name)
             .and_then(|(d, _)| d.description)
             .unwrap()
+    }
+
+    #[test]
+    fn an_upload_is_held_in_its_own_directory_whatever_its_name() {
+        let session = BrowserSession::new(Browser::user());
+        // Where the absolute names point: a directory of the test's own.
+        let outside = tempfile::tempdir().unwrap();
+        let absolute = outside.path().join("absolute.txt");
+        let absolute = absolute.to_str().unwrap().replace('/', "\\");
+        let rooted = outside.path().join("rooted.txt");
+        let rooted = rooted.to_str().unwrap().replace('/', "\\");
+        let rooted = rooted.split_once(':').map_or(&*rooted, |(_, rest)| rest);
+        for name in [
+            "report.pdf",
+            r"..\up-one.txt",
+            r"..\..\up-two.txt",
+            &absolute,
+            rooted,
+            "stream.txt:hidden",
+            "NUL",
+            "NUL.txt",
+            "..",
+        ] {
+            let held = session.hold_upload(&format!("/tmp/{name}"), b"x").unwrap();
+            let held = held.canonicalize().unwrap();
+            let uploads = session.uploads.get().unwrap().path();
+            let inside = held.strip_prefix(uploads.canonicalize().unwrap());
+            assert_eq!(
+                inside.map(|p| p.components().count()).ok(),
+                Some(2),
+                "{name:?} was written to {held:?}"
+            );
+            // Listed under its name, as a stream or a device is not.
+            let listed: Vec<_> = std::fs::read_dir(held.parent().unwrap())
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(listed, [held.file_name().unwrap()], "{name:?}");
+            assert_eq!(std::fs::read(&held).unwrap(), b"x", "{name:?}");
+        }
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn an_upload_keeps_its_name_but_for_what_a_host_reads_as_more() {
+        for (path, name) in [
+            ("/tmp/report.pdf", "report.pdf"),
+            ("report.pdf", "report.pdf"),
+            ("/tmp/보고서 (1).tar.gz", "보고서 (1).tar.gz"),
+            ("/tmp/.env", ".env"),
+            ("/tmp/console.log", "console.log"),
+            ("/tmp/COM10.txt", "COM10.txt"),
+            (r"/tmp/..\..\evil.txt", ".._.._evil.txt"),
+            (r"/tmp/C:\evil.txt", "C__evil.txt"),
+            ("/tmp/a.txt:hidden", "a.txt_hidden"),
+            ("/tmp/a\nb.txt", "a_b.txt"),
+            ("/tmp/a.txt. .", "a.txt"),
+            ("/tmp/nul", "_nul"),
+            ("/tmp/COM1.txt", "_COM1.txt"),
+            ("/tmp/LPT¹ .txt", "_LPT¹ .txt"),
+            ("/tmp/..", "upload"),
+            ("/tmp/", "upload"),
+        ] {
+            assert_eq!(host_file_name(path), name, "{path:?}");
+        }
     }
 
     #[test]
