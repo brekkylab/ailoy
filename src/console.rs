@@ -22,7 +22,7 @@ pub struct ExecOutput {
     pub reason: Option<SandboxJobEndReason>,
 }
 
-/// The job [`exec`] waits on, stopped in the background when dropped before it ended: dropping a
+/// The job [`exec_in`] waits on, stopped in the background when dropped before it ended: dropping a
 /// log leaves its job running.
 struct Running(Option<Job>);
 
@@ -70,7 +70,8 @@ impl Drop for Running {
 }
 
 /// Run `argv` in `sandbox`, without a shell, and wait for it to end; killed after
-/// `timeout_ms`, or when the call is dropped.
+/// `timeout_ms`, or when the call is dropped. Runs with the sandbox's own environment and
+/// working directory; see [`exec_in`] to add environment or choose a directory.
 pub async fn exec<I, S>(
     sandbox: &Sandbox,
     argv: I,
@@ -80,8 +81,26 @@ where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
+    exec_in(sandbox, argv, timeout_ms, Vec::new(), None).await
+}
+
+/// Like [`exec`], but with extra `env` set for the command (on top of the sandbox's own) and a
+/// working directory `cwd` to run it in, created in the sandbox if it is not there yet.
+pub async fn exec_in<I, S>(
+    sandbox: &Sandbox,
+    argv: I,
+    timeout_ms: Option<u64>,
+    env: Vec<(String, String)>,
+    cwd: Option<String>,
+) -> Result<ExecOutput, Error>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
     let mut args = SandboxExecArgs::new(argv);
     args.timeout_ms = timeout_ms;
+    args.env = env.into_iter().collect();
+    args.cwd = cwd;
     let mut running = Running(Some(Job::Starting(sandbox.exec(&args))));
     let mut log = running.started().await?.log(None);
     let mut out = ExecOutput::default();
@@ -124,7 +143,8 @@ pub async fn write(sandbox: &Sandbox, path: &str, content: impl AsRef<[u8]>) -> 
 }
 
 /// `path` as the files API names it: from the root, without its leading `/`. A relative one is
-/// from the directory commands run in, as a command would read it.
+/// from the sandbox's own working directory, as a command run by [`exec`] would read it; a directory
+/// given to [`exec_in`] does not count.
 pub async fn resolve(sandbox: &Sandbox, path: &str) -> Result<String, Error> {
     let absolute = if path.starts_with('/') {
         path.to_owned()
