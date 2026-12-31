@@ -26,8 +26,10 @@ struct Hunk {
     /// The `@@ <header>` lines before the hunk, in order: each is looked for after
     /// the one before it, and the hunk is matched after the last.
     anchors: Vec<String>,
-    before: String,
-    after: String,
+    /// The context and removed lines; `None` if there are none, unlike one blank line.
+    before: Option<String>,
+    /// The context and added lines; `None` if there are none, unlike one blank line.
+    after: Option<String>,
     /// `*** End of File`: the hunk is at the end of the file.
     at_eof: bool,
 }
@@ -116,8 +118,8 @@ fn parse_patch(text: &str) -> anyhow::Result<Vec<PatchOp>> {
                 if before_lines.is_empty() && after_lines.is_empty() {
                     anyhow::bail!("empty hunk for {path}");
                 }
-                hunk.before = before_lines.join("\n");
-                hunk.after = after_lines.join("\n");
+                hunk.before = (!before_lines.is_empty()).then(|| before_lines.join("\n"));
+                hunk.after = (!after_lines.is_empty()).then(|| after_lines.join("\n"));
                 hunks.push(hunk);
             }
             ops.push(PatchOp::Update {
@@ -132,9 +134,28 @@ fn parse_patch(text: &str) -> anyhow::Result<Vec<PatchOp>> {
     Ok(ops)
 }
 
+/// Where `before` is whole lines of `content`, looking from the line start `from`:
+/// the start of its first line, and the range of the text itself. The first line's
+/// indentation and the last line's trailing whitespace may be missing from `before`.
+fn find_lines(content: &str, from: usize, before: &str) -> Vec<(usize, std::ops::Range<usize>)> {
+    let indent = |s: &str| s.len() - s.trim_start_matches([' ', '\t']).len();
+    let mut found = Vec::new();
+    let mut line_start = from;
+    for line in content[from..].split_inclusive('\n') {
+        let at = line_start + indent(line).saturating_sub(indent(before));
+        if let Some(rest) = content[at..].strip_prefix(before)
+            && rest.lines().next().unwrap_or("").trim().is_empty()
+        {
+            found.push((line_start, at..at + before.len()));
+        }
+        line_start += line.len();
+    }
+    found
+}
+
 /// `content` with `hunks` applied in order, each matched exactly once after its
-/// anchors. A hunk with no context or removed lines inserts its lines after the
-/// last anchor's line, or at the end of the file without one.
+/// anchors, on whole lines. A hunk with no context or removed lines inserts its
+/// lines after the last anchor's line, or at the end of the file without one.
 fn apply_hunks(path: &str, mut content: String, hunks: &[Hunk]) -> anyhow::Result<String> {
     for (i, hunk) in hunks.iter().enumerate() {
         let n = i + 1;
@@ -149,47 +170,47 @@ fn apply_hunks(path: &str, mut content: String, hunks: &[Hunk]) -> anyhow::Resul
             from = line_end;
         }
 
-        if hunk.before.is_empty() {
+        let Some(before) = &hunk.before else {
             let at = if hunk.anchors.is_empty() || hunk.at_eof {
-                if !content.is_empty() && !content.ends_with('\n') {
-                    content.push('\n');
-                }
                 content.len()
             } else {
                 from
             };
-            content.insert_str(at, &format!("{}\n", hunk.after));
-            continue;
-        }
-
-        let mut found = content[from..]
-            .match_indices(hunk.before.as_str())
-            .map(|(at, _)| from + at);
-        let at = if hunk.at_eof {
-            let end = content.trim_end_matches('\n').len();
-            found
-                .filter(|at| at + hunk.before.len() == end)
-                .last()
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "hunk #{n} not found at the end of {path}; expected:\n{}",
-                        hunk.before
-                    )
-                })?
-        } else {
-            let Some(at) = found.next() else {
-                anyhow::bail!("hunk #{n} not found in {path}; expected:\n{}", hunk.before);
+            let newline = if at > 0 && !content[..at].ends_with('\n') {
+                "\n"
+            } else {
+                ""
             };
-            let rest = found.count();
-            if rest > 0 {
-                anyhow::bail!(
-                    "hunk #{n} matches {} locations in {path}; need more context or an @@ anchor",
-                    rest + 1
-                );
-            }
-            at
+            let after = hunk.after.as_deref().unwrap_or_default();
+            content.insert_str(at, &format!("{newline}{after}\n"));
+            continue;
         };
-        content.replace_range(at..at + hunk.before.len(), &hunk.after);
+
+        let mut found = find_lines(&content, from, before);
+        if hunk.at_eof {
+            found.retain(|(_, text)| content[text.end..].trim().is_empty());
+            if found.is_empty() {
+                anyhow::bail!("hunk #{n} not found at the end of {path}; expected:\n{before}");
+            }
+        } else if found.len() > 1 {
+            anyhow::bail!(
+                "hunk #{n} matches {} locations in {path}; need more context or an @@ anchor",
+                found.len()
+            );
+        }
+        let Some((line_start, text)) = found.pop() else {
+            anyhow::bail!("hunk #{n} not found in {path}; expected:\n{before}");
+        };
+        match &hunk.after {
+            Some(after) => content.replace_range(text, after),
+            // Nothing is left of the lines, so the last one's line break goes too.
+            None => {
+                let end = content[text.end..]
+                    .find('\n')
+                    .map_or(content.len(), |e| text.end + e + 1);
+                content.replace_range(line_start..end, "");
+            }
+        }
     }
     Ok(content)
 }
@@ -553,6 +574,49 @@ mod tests {
 
         let append = "*** Begin Patch\n*** Update File: f\n@@\n+tail\n*** End Patch";
         assert_eq!(patch_file("a", append).unwrap(), "a\ntail\n");
+    }
+
+    /// `content` patched with one hunk, given as its lines.
+    fn patch_hunk(content: &str, hunk: &str) -> anyhow::Result<String> {
+        patch_file(
+            content,
+            &format!("*** Begin Patch\n*** Update File: f\n@@\n{hunk}\n*** End Patch"),
+        )
+    }
+
+    #[test]
+    fn test_apply_patch_matches_whole_lines() {
+        // Part of a longer line is not the line.
+        assert!(patch_hunk("limit = 100\n", "-limit = 10\n+limit = 20").is_err());
+        assert!(patch_hunk("my_limit = 10\n", "-limit = 10\n+limit = 20").is_err());
+        // Nor does it make the line ambiguous.
+        assert_eq!(
+            patch_hunk("limit = 100\nlimit = 10\n", "-limit = 10\n+limit = 20").unwrap(),
+            "limit = 100\nlimit = 20\n"
+        );
+        // Indentation and trailing whitespace may be left out, and stay.
+        assert_eq!(
+            patch_hunk("def f():\n    x = 1  \n", "-x = 1\n+x = 2").unwrap(),
+            "def f():\n    x = 2  \n"
+        );
+    }
+
+    #[test]
+    fn test_apply_patch_removes_and_replaces_lines() {
+        assert_eq!(patch_hunk("a\nb\nc\n", "-b").unwrap(), "a\nc\n");
+        assert_eq!(patch_hunk("a\n  b\nc\n", "-b").unwrap(), "a\nc\n");
+        assert_eq!(patch_hunk("a\nb", "-b").unwrap(), "a\n");
+        assert_eq!(patch_hunk("a\nb\n", "-a\n-b").unwrap(), "");
+        // A blank line is a line like any other.
+        assert_eq!(patch_hunk("a\n\nc\n", "-").unwrap(), "a\nc\n");
+        assert_eq!(patch_hunk("a\n\nc\n", "-\n+b").unwrap(), "a\nb\nc\n");
+        assert_eq!(patch_hunk("a\nb\nc\n", "-b\n+").unwrap(), "a\n\nc\n");
+    }
+
+    #[test]
+    fn test_apply_patch_inserts_after_a_last_line_without_a_line_break() {
+        let insert = "*** Begin Patch\n*** Update File: f\n@@ b\n+c\n*** End Patch";
+        assert_eq!(patch_file("a\nb", insert).unwrap(), "a\nb\nc\n");
     }
 
     #[test]
