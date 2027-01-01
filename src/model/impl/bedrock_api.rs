@@ -23,6 +23,8 @@ use crate::{
     tool::ToolDesc,
 };
 
+use super::claude_api::thinking_off;
+
 /// Region used when none is set in the environment.
 const DEFAULT_REGION: &str = "us-east-1";
 
@@ -138,8 +140,11 @@ impl BedrockApiModel {
         // Unset keeps the model's default.
         if let Some(effort) = options.thinking_effort {
             if self.is_vendor("anthropic") {
-                let thinking = if takes_thinking_budget(&self.model) {
+                let thinking = if effort == ThinkingEffort::None {
+                    to_value!({"thinking": {"type": thinking_off(&self.model)}})
+                } else if takes_thinking_budget(&self.model) {
                     let budget: i64 = match effort {
+                        ThinkingEffort::None => 0,
                         ThinkingEffort::Low => 2048,
                         ThinkingEffort::Medium => 8192,
                         ThinkingEffort::High => 24576,
@@ -264,6 +269,7 @@ impl InferLangModel for BedrockApiModel {
 
 fn effort_name(effort: ThinkingEffort) -> &'static str {
     match effort {
+        ThinkingEffort::None => "none",
         ThinkingEffort::Low => "low",
         ThinkingEffort::Medium => "medium",
         ThinkingEffort::High => "high",
@@ -1190,5 +1196,33 @@ mod tests {
             image_block(&url).unwrap_err().to_string(),
             "Bedrock takes no image URLs; embed the image: https://example.com/a.png"
         );
+    }
+
+    #[test]
+    fn no_thinking_is_sent_as_the_off_switch() {
+        let options = LangModelOptions {
+            thinking_effort: Some(ThinkingEffort::None),
+            ..Default::default()
+        };
+        let messages = [Message::new(Role::User).with_contents([Part::text("hi")])];
+        for (model, fields) in [
+            (
+                "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+                serde_json::json!({"thinking": {"type": "disabled"}}),
+            ),
+            (
+                "us.anthropic.claude-sonnet-5-5",
+                serde_json::json!({"thinking": {"type": "between_tools"}}),
+            ),
+            (
+                "global.openai.gpt-6.1-terra",
+                serde_json::json!({"reasoning": {"effort": "none"}}),
+            ),
+        ] {
+            let body = BedrockApiModel::new(model, "k", "us-east-1")
+                .body(&messages, &[], &options)
+                .unwrap();
+            assert_eq!(body["additionalModelRequestFields"], fields);
+        }
     }
 }

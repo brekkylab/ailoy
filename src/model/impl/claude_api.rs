@@ -32,6 +32,7 @@ const MAX_TOKENS: u64 = 128000;
 /// The API's name for `effort`.
 fn effort_str(effort: ThinkingEffort) -> &'static str {
     match effort {
+        ThinkingEffort::None => "none",
         ThinkingEffort::Low => "low",
         ThinkingEffort::Medium => "medium",
         ThinkingEffort::High => "high",
@@ -41,6 +42,7 @@ fn effort_str(effort: ThinkingEffort) -> &'static str {
 /// Thinking budget for models before Claude 4.6, which take one instead of an effort.
 fn budget_tokens(effort: ThinkingEffort) -> u64 {
     match effort {
+        ThinkingEffort::None => 0,
         ThinkingEffort::Low => 2048,
         ThinkingEffort::Medium => 8192,
         ThinkingEffort::High => 24576,
@@ -123,7 +125,12 @@ impl ClaudeApiModel {
         // ones (e.g. claude-opus-5-5) think adaptively and send each thinking block with
         // its text omitted (empty) but signed.
         if let Some(effort) = options.thinking_effort {
-            if takes_thinking_budget(&self.model) {
+            if effort == ThinkingEffort::None {
+                obj.insert(
+                    "thinking".into(),
+                    to_value!({"type": thinking_off(&self.model)}),
+                );
+            } else if takes_thinking_budget(&self.model) {
                 // The budget must be below max_tokens, which every level's is.
                 let budget = budget_tokens(effort) as i64;
                 obj.insert(
@@ -499,6 +506,16 @@ fn takes_thinking_budget(model: &str) -> bool {
         .and_then(|t| t.parse::<u32>().ok())
         .unwrap_or(0);
     (major, minor) < (4, 6)
+}
+
+/// The `thinking` type that turns a Claude model's thinking off. Claude Sonnet 5.5 refuses
+/// `disabled` and takes `between_tools`.
+pub(super) fn thinking_off(model: &str) -> &'static str {
+    if model.contains("claude-sonnet-5-5") {
+        "between_tools"
+    } else {
+        "disabled"
+    }
 }
 
 /// Schema keywords structured outputs refuse with a 400.
@@ -997,5 +1014,24 @@ mod tests {
                 "source": {"type": "base64", "media_type": "image/png", "data": "YWJj"}
             })
         );
+    }
+
+    #[test]
+    fn no_thinking_is_sent_as_the_off_switch() {
+        let options = LangModelOptions {
+            thinking_effort: Some(ThinkingEffort::None),
+            ..Default::default()
+        };
+        let messages = [Message::new(Role::User).with_contents([Part::text("hi")])];
+        for (model, off) in [
+            ("claude-haiku-4-5", "disabled"),
+            ("claude-opus-5", "disabled"),
+            ("claude-sonnet-5-5", "between_tools"),
+        ] {
+            let body: serde_json::Value =
+                ClaudeApiModel::new(model, "k").body(&messages, &[], &options);
+            assert_eq!(body["thinking"], serde_json::json!({"type": off}));
+            assert!(body.get("output_config").is_none());
+        }
     }
 }

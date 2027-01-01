@@ -415,6 +415,7 @@ impl InferLangModel for CodexCliModel {
         // Unset keeps the model's default effort.
         if let Some(effort) = options.thinking_effort {
             turn["effort"] = match effort {
+                ThinkingEffort::None => "none",
                 ThinkingEffort::Low => "low",
                 ThinkingEffort::Medium => "medium",
                 ThinkingEffort::High => "high",

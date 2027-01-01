@@ -53,6 +53,10 @@ test('an unserved model is refused', async () => {
   await assert.rejects(new AgentBuilder('nobody/serves-this').build(), { code: 'AILOY_ERROR' })
 })
 
+test('a thinking effort of none is taken', () => {
+  assert.doesNotThrow(() => new AgentBuilder('m').thinkingEffort('none'))
+})
+
 test('an unknown thinking effort is refused', () => {
   assert.throws(() => new AgentBuilder('m').thinkingEffort('extreme'), {
     code: 'INVALID_ARG',

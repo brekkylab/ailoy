@@ -18,7 +18,7 @@ use crate::{
         Delta as _, FinishReason, Message, MessageDeltaOutput, MessageOutput, Part, PartDelta,
         PartDeltaFunction, PartFunction, PartImage, Role, TokenUsage,
     },
-    model::{InferLangModel, LangModelOptions, api_error},
+    model::{InferLangModel, LangModelOptions, ThinkingEffort, api_error},
     to_value,
     tool::ToolDesc,
 };
@@ -28,7 +28,7 @@ const API_URL: &str = "https://api.deepseek.com/chat/completions";
 /// Runs DeepSeek models through the DeepSeek API.
 ///
 /// - Thinking is on or off, not graded: any [`ThinkingEffort`](crate::model::ThinkingEffort)
-///   turns it on. The thinking comes back as `reasoning_content`, and goes back with its
+///   but `None` turns it on. The thinking comes back as `reasoning_content`, and goes back with its
 ///   turn, as the API needs while tools are in use.
 /// - The API constrains output to JSON but takes no schema, so an output schema is put in
 ///   the system prompt for the model to follow.
@@ -114,8 +114,12 @@ impl DeepSeekApiModel {
             obj.insert("tool_choice".into(), "auto".into());
         }
         // Unset keeps the model's default.
-        if options.thinking_effort.is_some() {
-            obj.insert("thinking".into(), to_value!({"type": "enabled"}));
+        if let Some(effort) = options.thinking_effort {
+            let kind = match effort {
+                ThinkingEffort::None => "disabled",
+                _ => "enabled",
+            };
+            obj.insert("thinking".into(), to_value!({"type": kind}));
         }
         if options.output_schema.is_some() {
             obj.insert("response_format".into(), to_value!({"type": "json_object"}));
@@ -735,5 +739,18 @@ mod tests {
         let messages = [Message::new(Role::Tool).with_contents([Part::text("result")])];
         let err = chat_messages(&messages).unwrap_err().to_string();
         assert_eq!(err, "a tool message has no id to match its call");
+    }
+
+    #[test]
+    fn no_thinking_is_sent_as_the_off_switch() {
+        let options = LangModelOptions {
+            thinking_effort: Some(ThinkingEffort::None),
+            ..Default::default()
+        };
+        let messages = [Message::new(Role::User).with_contents([Part::text("hi")])];
+        let body: serde_json::Value = DeepSeekApiModel::new("deepseek-v4-pro", "k")
+            .body(&messages, &[], &options)
+            .unwrap();
+        assert_eq!(body["thinking"], serde_json::json!({"type": "disabled"}));
     }
 }

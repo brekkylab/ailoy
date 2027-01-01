@@ -108,6 +108,7 @@ impl OpenRouterApiModel {
         // control, a level or a token budget.
         if let Some(effort) = options.thinking_effort {
             let effort = match effort {
+                ThinkingEffort::None => "none",
                 ThinkingEffort::Low => "low",
                 ThinkingEffort::Medium => "medium",
                 ThinkingEffort::High => "high",
@@ -644,5 +645,18 @@ mod tests {
             chat_messages(&messages).unwrap_err().to_string(),
             "a function call cannot be message content"
         );
+    }
+
+    #[test]
+    fn no_thinking_is_sent_as_the_off_switch() {
+        let options = LangModelOptions {
+            thinking_effort: Some(ThinkingEffort::None),
+            ..Default::default()
+        };
+        let messages = [Message::new(Role::User).with_contents([Part::text("hi")])];
+        let body: serde_json::Value = OpenRouterApiModel::new("openai/gpt-6.1-terra", "k")
+            .body(&messages, &[], &options)
+            .unwrap();
+        assert_eq!(body["reasoning"], serde_json::json!({"effort": "none"}));
     }
 }

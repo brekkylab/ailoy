@@ -17,6 +17,9 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum ThinkingEffort {
+    /// No thinking, sent as the API's own off switch. A model that always thinks may refuse
+    /// the request. Gemini 3 and later have no off switch and take their `minimal` level.
+    None,
     Low,
     Medium,
     High,

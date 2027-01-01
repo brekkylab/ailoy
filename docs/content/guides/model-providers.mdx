@@ -198,7 +198,7 @@ These two options work on every backend:
 
 | Option | Builder method | Description |
 | --- | --- | --- |
-| `thinking_effort` | `thinking_effort` (`thinkingEffort`) | How much the model reasons before answering: `low`, `medium` or `high`. If unset, the model's default. |
+| `thinking_effort` | `thinking_effort` (`thinkingEffort`) | How much the model reasons before answering: `none`, `low`, `medium` or `high`. If unset, the model's default. |
 | `output_schema` | `output_schema` (`outputSchema`) | A JSON schema the model's answers must match. |
 
 <Tabs syncKey="lang">
@@ -243,9 +243,16 @@ let agent = AgentBuilder::new("openai/gpt-6-luna")
 </TabItem>
 </Tabs>
 
+### Turn thinking off
+
+`none` is sent as the API's own off switch. Ailoy does not replace it with a low effort, so a model that always thinks refuses the request with a 400: among others `gpt-6.2-sol`, `claude-opus-5-6` and `claude-sonnet-5-6`. Use `low` with those.
+
+- Gemini 3 and later have no off switch: `none` is sent as their `minimal` level, which some of them do not take.
+- Through the Claude Code CLI, a model that always thinks goes on thinking instead of refusing.
+
 ### How self-hosted servers handle these options
 
-On `self-hosted`, and for EXAONE on `api`, Ailoy sends `thinking_effort` in two forms, because servers read different fields: as `reasoning_effort` (`low`, `medium` or `high`), and as `enable_thinking` (and `thinking`) in `chat_template_kwargs`. `output_schema` is sent as a `json_schema` `response_format`. vLLM reads `chat_template_kwargs` and `response_format`, and its documentation says it passes `reasoning_effort` to the chat template.
+On `self-hosted`, and for EXAONE on `api`, Ailoy sends `thinking_effort` in two forms, because servers read different fields: as `reasoning_effort` (`none`, `low`, `medium` or `high`), and as `enable_thinking` (and `thinking`) in `chat_template_kwargs`, `false` for `none`. `output_schema` is sent as a `json_schema` `response_format`. vLLM reads `chat_template_kwargs` and `response_format`, and its documentation says it passes `reasoning_effort` to the chat template.
 
 Results for other servers, measured on 2026-11-09 with Qwen3-0.6B on each local server and `k-exaone_v2.5` on EXAONE's API:
 

@@ -321,7 +321,7 @@ Rust: `ailoy::agent::AgentSpec`, which also has builder methods (`AgentSpec::new
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `thinking_effort` | `"low"`, `"medium"` or `"high"`, optional | How much the model reasons. If unset, the model's default. |
+| `thinking_effort` | `"none"`, `"low"`, `"medium"` or `"high"`, optional | How much the model reasons. If unset, the model's default. |
 | `output_schema` | JSON schema, optional | A schema the model's answers must match. |
 | `openai` | [`OpenAiOptions`](#openaioptions), optional | Settings only OpenAI's API takes. An agent on another backend fails to build with them; a [`LangModel`](/docs/sdk/models/) run directly ignores them there. |
 
@@ -367,7 +367,7 @@ Rust: `ailoy::agent::Memory`, created with `Memory::new(dir).with_limit(n)`.
 
 ## ThinkingEffort
 
-`"low"`, `"medium"` or `"high"`: how much a model reasons before it answers. Used in [`LangModelOptions`](#langmodeloptions) and [`AgentBuilder.thinking_effort`](/docs/sdk/agent-builder/#thinking_effort).
+`"none"`, `"low"`, `"medium"` or `"high"`: how much a model reasons before it answers. `"none"` turns the reasoning off ([which models allow it](/docs/guides/model-providers/#turn-thinking-off)). Used in [`LangModelOptions`](#langmodeloptions) and [`AgentBuilder.thinking_effort`](/docs/sdk/agent-builder/#thinking_effort).
 
 ## ServiceTier
 

@@ -119,7 +119,9 @@ impl OpenAiCompatibleModel {
         }
         // Unset keeps the model's default.
         if let Some(effort) = options.thinking_effort {
+            let on = effort != ThinkingEffort::None;
             let effort = match effort {
+                ThinkingEffort::None => "none",
                 ThinkingEffort::Low => "low",
                 ThinkingEffort::Medium => "medium",
                 ThinkingEffort::High => "high",
@@ -127,7 +129,7 @@ impl OpenAiCompatibleModel {
             obj.insert("reasoning_effort".into(), effort.into());
             obj.insert(
                 "chat_template_kwargs".into(),
-                to_value!({"enable_thinking": true, "thinking": true}),
+                to_value!({"enable_thinking": on, "thinking": on}),
             );
         }
         if let Some(schema) = &options.output_schema {
@@ -483,6 +485,13 @@ mod tests {
                 serde_json::json!({"enable_thinking": true, "thinking": true})
             );
         }
+
+        let off = body(Some(ThinkingEffort::None));
+        assert_eq!(off["reasoning_effort"], "none");
+        assert_eq!(
+            off["chat_template_kwargs"],
+            serde_json::json!({"enable_thinking": false, "thinking": false})
+        );
 
         let body = body(None);
         assert!(body.get("reasoning_effort").is_none());

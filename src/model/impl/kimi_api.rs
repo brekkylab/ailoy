@@ -18,7 +18,7 @@ use crate::{
         Delta as _, FinishReason, Message, MessageDeltaOutput, MessageOutput, Part, PartDelta,
         PartDeltaFunction, PartFunction, PartImage, Role, TokenUsage,
     },
-    model::{InferLangModel, LangModelOptions, api_error},
+    model::{InferLangModel, LangModelOptions, ThinkingEffort, api_error},
     to_value,
     tool::ToolDesc,
 };
@@ -28,7 +28,7 @@ const API_URL: &str = "https://api.moonshot.ai/v1/chat/completions";
 /// Runs Kimi models through the Moonshot AI API.
 ///
 /// - Thinking is on or off, not graded: any
-///   [`ThinkingEffort`](crate::model::ThinkingEffort) turns it on, on the
+///   [`ThinkingEffort`](crate::model::ThinkingEffort) but `None` turns it on, on the
 ///   models that can switch it. The thinking comes back as `reasoning_content`, and goes
 ///   back with its turn, as the API needs while tools are in use.
 /// - The API takes no output schema it holds to, so the schema is put in the system prompt
@@ -124,8 +124,12 @@ impl KimiApiModel {
             obj.insert("tool_choice".into(), "auto".into());
         }
         // Unset keeps the model's default.
-        if options.thinking_effort.is_some() {
-            obj.insert("thinking".into(), to_value!({"type": "enabled"}));
+        if let Some(effort) = options.thinking_effort {
+            let kind = match effort {
+                ThinkingEffort::None => "disabled",
+                _ => "enabled",
+            };
+            obj.insert("thinking".into(), to_value!({"type": kind}));
         }
         if options.output_schema.is_some() {
             obj.insert("response_format".into(), to_value!({"type": "json_object"}));
@@ -747,5 +751,18 @@ mod tests {
             json(chat_messages(&messages).unwrap()),
             serde_json::json!([{"role": "user", "content": [{"type": "text", "text": "Hi"}]}])
         );
+    }
+
+    #[test]
+    fn no_thinking_is_sent_as_the_off_switch() {
+        let options = LangModelOptions {
+            thinking_effort: Some(ThinkingEffort::None),
+            ..Default::default()
+        };
+        let messages = [Message::new(Role::User).with_contents([Part::text("hi")])];
+        let body: serde_json::Value = KimiApiModel::new("kimi-k2.6", "k")
+            .body(&messages, &[], &options)
+            .unwrap();
+        assert_eq!(body["thinking"], serde_json::json!({"type": "disabled"}));
     }
 }

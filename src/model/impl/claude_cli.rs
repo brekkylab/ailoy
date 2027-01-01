@@ -188,12 +188,13 @@ impl ClaudeCliModel {
         }
         // Unset keeps the CLI's own default effort.
         if let Some(effort) = options.thinking_effort {
-            let effort = match effort {
-                ThinkingEffort::Low => "low",
-                ThinkingEffort::Medium => "medium",
-                ThinkingEffort::High => "high",
+            match effort {
+                // `--effort` has no level for it.
+                ThinkingEffort::None => command.env("MAX_THINKING_TOKENS", "0"),
+                ThinkingEffort::Low => command.args(["--effort", "low"]),
+                ThinkingEffort::Medium => command.args(["--effort", "medium"]),
+                ThinkingEffort::High => command.args(["--effort", "high"]),
             };
-            command.args(["--effort", effort]);
         }
         if let Some(schema) = &options.output_schema {
             // The CLI answers through its own `StructuredOutput` tool, read in place of text.
@@ -1428,5 +1429,25 @@ mod tests {
         let points = cache_points(&blocks);
         assert_eq!(points.len(), 1);
         assert_eq!(points[0].0, blocks.len() - 1);
+    }
+
+    #[test]
+    fn no_thinking_is_a_zero_budget_in_the_environment() {
+        let options = LangModelOptions {
+            thinking_effort: Some(ThinkingEffort::None),
+            ..Default::default()
+        };
+        let messages = [Message::new(Role::User).with_contents([Part::text("hi")])];
+        let call = ClaudeCliModel::new()
+            .with_program(std::env::current_exe().unwrap().to_string_lossy())
+            .invocation(&messages, &[], &options)
+            .unwrap();
+        let command = call.command.as_std();
+        assert!(command.get_args().all(|a| a != "--effort"));
+        assert!(
+            command
+                .get_envs()
+                .any(|(k, v)| k == "MAX_THINKING_TOKENS" && v == Some("0".as_ref()))
+        );
     }
 }

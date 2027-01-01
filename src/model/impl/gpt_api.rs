@@ -132,6 +132,7 @@ impl GptApiModel {
         // Unset keeps the model's default; a model that cannot reason rejects it.
         if let Some(effort) = options.thinking_effort {
             let effort = match effort {
+                ThinkingEffort::None => "none",
                 ThinkingEffort::Low => "low",
                 ThinkingEffort::Medium => "medium",
                 ThinkingEffort::High => "high",
@@ -1343,5 +1344,17 @@ mod tests {
                 ]
             })
         );
+    }
+
+    #[test]
+    fn no_thinking_is_sent_as_the_off_switch() {
+        let options = LangModelOptions {
+            thinking_effort: Some(ThinkingEffort::None),
+            ..Default::default()
+        };
+        let messages = [Message::new(Role::User).with_contents([Part::text("hi")])];
+        let body: serde_json::Value =
+            GptApiModel::new("gpt-6.1-terra", "k").body(&messages, &[], &options);
+        assert_eq!(body["reasoning"]["effort"], "none");
     }
 }

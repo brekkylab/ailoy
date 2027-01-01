@@ -730,14 +730,14 @@ Sets how much the model reasons before answering. Node.js: `thinkingEffort`.
 <TabItem label="Python" icon="seti:python">
 
 ```python
-.thinking_effort(effort: Literal["low", "medium", "high"]) -> AgentBuilder
+.thinking_effort(effort: Literal["none", "low", "medium", "high"]) -> AgentBuilder
 ```
 
 </TabItem>
 <TabItem label="Node.js" icon="seti:javascript">
 
 ```js
-.thinkingEffort(effort: 'low' | 'medium' | 'high'): AgentBuilder
+.thinkingEffort(effort: 'none' | 'low' | 'medium' | 'high'): AgentBuilder
 ```
 
 </TabItem>
@@ -746,7 +746,7 @@ Sets how much the model reasons before answering. Node.js: `thinkingEffort`.
 ```rust
 use ailoy::model::ThinkingEffort;
 
-.thinking_effort(effort: ThinkingEffort) -> AgentBuilder   // ThinkingEffort::Low | Medium | High
+.thinking_effort(effort: ThinkingEffort) -> AgentBuilder   // ThinkingEffort::None | Low | Medium | High
 ```
 
 </TabItem>

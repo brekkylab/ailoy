@@ -340,9 +340,11 @@ impl GeminiCliModel {
                 .as_deref()
                 .is_some_and(|m| m.starts_with("gemini-2"));
             let thinking = match (legacy, effort) {
+                (true, ThinkingEffort::None) => serde_json::json!({"thinkingBudget": 0}),
                 (true, ThinkingEffort::Low) => serde_json::json!({"thinkingBudget": 2048}),
                 (true, ThinkingEffort::Medium) => serde_json::json!({"thinkingBudget": 8192}),
                 (true, ThinkingEffort::High) => serde_json::json!({"thinkingBudget": 24576}),
+                (false, ThinkingEffort::None) => serde_json::json!({"thinkingLevel": "MINIMAL"}),
                 (false, ThinkingEffort::Low) => serde_json::json!({"thinkingLevel": "LOW"}),
                 (false, ThinkingEffort::Medium) => serde_json::json!({"thinkingLevel": "MEDIUM"}),
                 (false, ThinkingEffort::High) => serde_json::json!({"thinkingLevel": "HIGH"}),

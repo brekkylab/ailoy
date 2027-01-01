@@ -168,6 +168,7 @@ def test_a_server_of_your_own_runs_the_self_hosted_backend():
 
 
 def test_thinking_effort_is_checked():
+    AgentBuilder(MODEL).thinking_effort("none")
     with pytest.raises(ValueError):
         AgentBuilder(MODEL).thinking_effort("extreme")
 

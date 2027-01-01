@@ -18,7 +18,7 @@ use crate::{
         Delta as _, FinishReason, Message, MessageDeltaOutput, MessageOutput, Part, PartDelta,
         PartDeltaFunction, PartFunction, PartImage, Role, TokenUsage,
     },
-    model::{InferLangModel, LangModelOptions, api_error},
+    model::{InferLangModel, LangModelOptions, ThinkingEffort, api_error},
     to_value,
     tool::ToolDesc,
 };
@@ -28,7 +28,7 @@ const API_URL: &str = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/ch
 /// Runs Qwen models through the Alibaba Cloud Model Studio (DashScope) API.
 ///
 /// - Thinking is on or off, not graded: any
-///   [`ThinkingEffort`](crate::model::ThinkingEffort) turns it on, on the
+///   [`ThinkingEffort`](crate::model::ThinkingEffort) but `None` turns it on, on the
 ///   models that can switch it. The thinking comes back as `reasoning_content`, and is not
 ///   sent back.
 /// - The API constrains output to JSON but takes no schema, so an output schema is put in
@@ -124,8 +124,9 @@ impl QwenApiModel {
             obj.insert("tool_choice".into(), "auto".into());
         }
         // Unset keeps the model's default.
-        if options.thinking_effort.is_some() {
-            obj.insert("enable_thinking".into(), true.into());
+        if let Some(effort) = options.thinking_effort {
+            let on = effort != ThinkingEffort::None;
+            obj.insert("enable_thinking".into(), on.into());
         }
         if options.output_schema.is_some() {
             obj.insert("response_format".into(), to_value!({"type": "json_object"}));
@@ -685,5 +686,18 @@ mod tests {
         let messages = [Message::new(Role::Tool).with_contents([Part::text("result")])];
         let err = chat_messages(&messages).unwrap_err().to_string();
         assert_eq!(err, "a tool message has no id to match its call");
+    }
+
+    #[test]
+    fn no_thinking_is_sent_as_the_off_switch() {
+        let options = LangModelOptions {
+            thinking_effort: Some(ThinkingEffort::None),
+            ..Default::default()
+        };
+        let messages = [Message::new(Role::User).with_contents([Part::text("hi")])];
+        let body: serde_json::Value = QwenApiModel::new("qwen3.6-plus", "k")
+            .body(&messages, &[], &options)
+            .unwrap();
+        assert_eq!(body["enable_thinking"], serde_json::json!(false));
     }
 }

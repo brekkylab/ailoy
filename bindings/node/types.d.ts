@@ -160,7 +160,7 @@ export type TurnHook = (
   options: CallOptions,
 ) => TurnVerdict | null | undefined | void | Promise<TurnVerdict | null | undefined | void>
 
-export type ThinkingEffort = 'low' | 'medium' | 'high'
+export type ThinkingEffort = 'none' | 'low' | 'medium' | 'high'
 
 export type ServiceTier = 'default' | 'fast'
 

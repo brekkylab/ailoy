@@ -97,7 +97,7 @@ What else the builder takes, by what the task needs:
 | keep notes on the user across sessions | `.memory("./memory/user1")`, a folder on this host whose `MEMORY.md` the agent writes with its `memory` tool and the system message shows as it was at `build()`; `limit=` bounds it in characters (3,000 by default). In a spec it is `"memory": {"dir": ..., "limit": ...}` |
 | pick up an earlier conversation | `.history(messages)`, e.g. a previous agent's `agent.history` |
 | keep long runs within the context window | `.context_manager(max_input_tokens=..., preserve_recent_turns=..., max_images=..., preserve_recent_images=...)`, which blanks old tool results past `max_input_tokens` (off unless given) and old screenshots past `max_images` (30, `0` for off) |
-| think harder, or less | `.thinking_effort("low" \| "medium" \| "high")` |
+| think harder, less, or not at all | `.thinking_effort("none" \| "low" \| "medium" \| "high")` |
 | get answers sooner from OpenAI's API, for a higher price | `.openai_options(service_tier="fast")`, only for `openai` on `api`: `build()` fails on another backend or for another org |
 | answer in a fixed shape | `.output_schema({...})`, a JSON schema |
 

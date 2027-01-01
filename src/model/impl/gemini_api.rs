@@ -115,20 +115,23 @@ impl GeminiApiModel {
         if let Some(effort) = options.thinking_effort {
             // Gemini 2.x takes a token budget, later models a level. Thoughts come back
             // only when asked for.
+            let thoughts = effort != ThinkingEffort::None;
             let thinking = if self.model.starts_with("gemini-2") {
                 let budget: i64 = match effort {
+                    ThinkingEffort::None => 0,
                     ThinkingEffort::Low => 2048,
                     ThinkingEffort::Medium => 8192,
                     ThinkingEffort::High => 24576,
                 };
-                to_value!({"thinkingBudget": budget, "includeThoughts": true})
+                to_value!({"thinkingBudget": budget, "includeThoughts": thoughts})
             } else {
                 let level = match effort {
+                    ThinkingEffort::None => "minimal",
                     ThinkingEffort::Low => "low",
                     ThinkingEffort::Medium => "medium",
                     ThinkingEffort::High => "high",
                 };
-                to_value!({"thinkingLevel": level, "includeThoughts": true})
+                to_value!({"thinkingLevel": level, "includeThoughts": thoughts})
             };
             config_obj.insert("thinkingConfig".into(), thinking);
         }
@@ -1056,5 +1059,29 @@ mod tests {
                 .to_string()
                 .contains("only base64 image data URIs are supported")
         );
+    }
+
+    #[test]
+    fn no_thinking_is_sent_as_the_off_switch() {
+        let options = LangModelOptions {
+            thinking_effort: Some(ThinkingEffort::None),
+            ..Default::default()
+        };
+        let messages = [Message::new(Role::User).with_contents([Part::text("hi")])];
+        for (model, thinking) in [
+            (
+                "gemini-2.5-flash",
+                serde_json::json!({"thinkingBudget": 0, "includeThoughts": false}),
+            ),
+            (
+                "gemini-3-flash-preview",
+                serde_json::json!({"thinkingLevel": "minimal", "includeThoughts": false}),
+            ),
+        ] {
+            let body: serde_json::Value = GeminiApiModel::new(model, "k")
+                .body(&messages, &[], &options)
+                .unwrap();
+            assert_eq!(body["generationConfig"]["thinkingConfig"], thinking);
+        }
     }
 }

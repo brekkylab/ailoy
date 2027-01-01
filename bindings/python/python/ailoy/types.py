@@ -131,7 +131,7 @@ class ToolCall(TypedDict):
     args: Value
 
 
-ThinkingEffort = Literal["low", "medium", "high"]
+ThinkingEffort = Literal["none", "low", "medium", "high"]
 ServiceTier = Literal["default", "fast"]
 
 
