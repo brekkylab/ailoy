@@ -1,3 +1,4 @@
+use super::with_line_breaks_of;
 use crate::{
     console::Sandbox,
     datatype::Value,
@@ -161,9 +162,13 @@ fn find_lines(content: &str, from: usize, before: &str) -> Vec<(usize, std::ops:
 /// `content` with `hunks` applied in order, each matched exactly once after its
 /// anchors, on whole lines. A hunk with no context or removed lines inserts its
 /// lines after the last anchor's line, or at the end of the file without one.
+/// In a file with CRLF line breaks, the hunks' lines match and are written with them.
 fn apply_hunks(path: &str, mut content: String, hunks: &[Hunk]) -> anyhow::Result<String> {
+    let line_break = with_line_breaks_of(&content, "\n");
+    let in_file = |text: &str| text.replace('\n', &line_break);
     for (i, hunk) in hunks.iter().enumerate() {
         let n = i + 1;
+        let after = hunk.after.as_deref().map(in_file);
         let mut from = 0;
         for anchor in &hunk.anchors {
             let Some(at) = content[from..].find(anchor.as_str()) else {
@@ -182,16 +187,16 @@ fn apply_hunks(path: &str, mut content: String, hunks: &[Hunk]) -> anyhow::Resul
                 from
             };
             let newline = if at > 0 && !content[..at].ends_with('\n') {
-                "\n"
+                &*line_break
             } else {
                 ""
             };
-            let after = hunk.after.as_deref().unwrap_or_default();
-            content.insert_str(at, &format!("{newline}{after}\n"));
+            let after = after.unwrap_or_default();
+            content.insert_str(at, &format!("{newline}{after}{line_break}"));
             continue;
         };
 
-        let mut found = find_lines(&content, from, before);
+        let mut found = find_lines(&content, from, &in_file(before));
         if hunk.at_eof {
             found.retain(|(_, text)| content[text.end..].trim().is_empty());
             if found.is_empty() {
@@ -206,8 +211,8 @@ fn apply_hunks(path: &str, mut content: String, hunks: &[Hunk]) -> anyhow::Resul
         let Some((line_start, text)) = found.pop() else {
             anyhow::bail!("hunk #{n} not found in {path}; expected:\n{before}");
         };
-        match &hunk.after {
-            Some(after) => content.replace_range(text, after),
+        match after {
+            Some(after) => content.replace_range(text, &after),
             // Nothing is left of the lines, so the last one's line break goes too.
             None => {
                 let end = content[text.end..]
@@ -631,6 +636,22 @@ mod tests {
             patch_file("a\nb\nc\n\nd\n", patch).unwrap(),
             "A\nb\nx\nc\n\nd\n"
         );
+    }
+
+    #[test]
+    fn test_apply_patch_keeps_crlf_line_breaks() {
+        let crlf = "a\r\nb\r\n\r\nc\r\n";
+        for (hunk, expected) in [
+            (" a\n-b\n+B\n+x", "a\r\nB\r\nx\r\n\r\nc\r\n"),
+            ("-b\n-\n c", "a\r\nc\r\n"),
+            ("-b\n-", "a\r\nc\r\n"),
+            (" b\n \n-c\n+C\n*** End of File", "a\r\nb\r\n\r\nC\r\n"),
+            ("@@ a\n+x", "a\r\nx\r\nb\r\n\r\nc\r\n"),
+            ("+d\n+e", "a\r\nb\r\n\r\nc\r\nd\r\ne\r\n"),
+        ] {
+            assert_eq!(patch_hunk(crlf, hunk).unwrap(), expected, "{hunk:?}");
+        }
+        assert_eq!(patch_hunk("a\r\nb", "+c").unwrap(), "a\r\nb\r\nc\r\n");
     }
 
     #[test]
