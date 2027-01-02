@@ -1,4 +1,5 @@
 from collections.abc import AsyncIterable, Awaitable, Callable
+from os import PathLike
 from types import TracebackType
 from typing import Any, Generic, Literal, Protocol, Self, TypeVar
 
@@ -21,6 +22,7 @@ from .types import (
 )
 
 _T = TypeVar("_T")
+_Path = str | PathLike[str]
 
 class AiloyError(Exception): ...
 
