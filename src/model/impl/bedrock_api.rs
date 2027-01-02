@@ -12,6 +12,7 @@ use futures::{
     stream::{self, BoxStream},
 };
 
+use super::{ThinkingReplay, has_earlier_thinking, send_either};
 use crate::{
     datatype::Value,
     message::{
@@ -89,18 +90,34 @@ impl BedrockApiModel {
         )
     }
 
-    /// The request body for one call.
+    /// The [`body`](Self::body) for one call and, when it has thinking of earlier turns, the one
+    /// without it for [`send_either`].
+    fn bodies(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDesc],
+        options: &LangModelOptions,
+    ) -> anyhow::Result<(serde_json::Value, Option<serde_json::Value>)> {
+        let body = |replay| self.body(messages, tools, options, replay);
+        let without = (self.is_vendor("anthropic") && has_earlier_thinking(messages))
+            .then(|| body(ThinkingReplay::LatestTurn))
+            .transpose()?;
+        Ok((body(ThinkingReplay::EveryTurn)?, without))
+    }
+
+    /// The request body for one call. Models other than Claude are sent no thinking, since some
+    /// echo it back as text.
     fn body(
         &self,
         messages: &[Message],
         tools: &[ToolDesc],
         options: &LangModelOptions,
+        replay: ThinkingReplay,
     ) -> anyhow::Result<serde_json::Value> {
-        let mut body = to_value!({"messages": conversation(
-                messages,
-                self.is_vendor("anthropic"),
-                !self.is_vendor("openai"),
-            )?});
+        let replay = self.is_vendor("anthropic").then_some(replay);
+        let images_in_tool_results = !self.is_vendor("openai");
+        let mut body =
+            to_value!({"messages": conversation(messages, replay, images_in_tool_results)?});
         let obj = body.as_object_mut().unwrap();
 
         let system: Vec<Value> = messages
@@ -233,15 +250,16 @@ impl InferLangModel for BedrockApiModel {
         tools: &[ToolDesc],
         options: &LangModelOptions,
     ) -> BoxStream<'static, anyhow::Result<MessageDeltaOutput>> {
-        let body = match self.body(messages, tools, options) {
-            Ok(body) => body,
+        let (body, without) = match self.bodies(messages, tools, options) {
+            Ok(bodies) => bodies,
             Err(e) => return Box::pin(stream::once(async move { Err(e) })),
         };
         let url = self.url();
         let api_key = self.api_key.clone();
 
         Box::pin(async_stream::try_stream! {
-            let response = send(&url, &api_key, &body).await?;
+            let send = |body| send(&url, &api_key, body);
+            let response = send_either(send, body, without).await?;
 
             let mut saw_finish = false;
             let mut bytes = response.bytes_stream();
@@ -324,7 +342,7 @@ static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|
 async fn send(
     url: &str,
     api_key: &str,
-    body: &serde_json::Value,
+    body: serde_json::Value,
 ) -> anyhow::Result<reqwest::Response> {
     const MAX_RETRIES: u32 = 3;
     const MAX_WAIT_SECS: u64 = 10;
@@ -336,7 +354,7 @@ async fn send(
             .post(url)
             .bearer_auth(api_key)
             .header("accept", "application/vnd.amazon.eventstream")
-            .json(body)
+            .json(&body)
             .send()
             .await?;
 
@@ -574,17 +592,14 @@ fn parse_frame(frame: &Frame) -> anyhow::Result<Option<MessageDeltaOutput>> {
     Ok(Some(out))
 }
 
-/// The conversation as Converse `messages`. System messages go in `system` instead. Tool
-/// results become user turns, and consecutive turns of one role are merged, since Converse
-/// requires users and the assistant to alternate. Thinking is replayed, when
-/// `replay_thinking`, only on assistant turns after the last user message, as Claude
-/// requires; other models are not sent it, since some echo it back as text. Redacted
-/// reasoning (`redactedContent`) is not kept, since `Message` has no place for it. Unless
-/// `images_in_tool_results`, a tool result's images go after the turn's other blocks,
-/// each under a line naming its call.
+/// The conversation as Converse `messages`, with the thinking `replay` includes, or none.
+/// System messages go in `system` instead. Tool results become user turns, and consecutive
+/// turns of one role are merged. Redacted reasoning (`redactedContent`) is not kept, since
+/// `Message` has no place for it. Unless `images_in_tool_results`, a tool result's images go
+/// after the turn's other blocks, each under a line naming its call.
 fn conversation(
     messages: &[Message],
-    replay_thinking: bool,
+    replay: Option<ThinkingReplay>,
     images_in_tool_results: bool,
 ) -> anyhow::Result<Value> {
     let last_user = messages
@@ -624,13 +639,8 @@ fn conversation(
             }
             Role::User | Role::Assistant => {
                 let mut blocks = Vec::new();
-                // Thinking whose text was omitted comes back empty but signed, and goes
-                // back as is.
-                let thinking = msg.thinking.as_deref().unwrap_or_default();
-                if replay_thinking
-                    && i > last_user
-                    && (!thinking.is_empty() || msg.signature.is_some())
-                {
+                if replay.is_some_and(|replay| replay.includes(msg, i > last_user)) {
+                    let thinking = msg.thinking.as_deref().unwrap_or_default();
                     let mut text = to_value!({"text": thinking});
                     if let Some(sig) = &msg.signature {
                         text.as_object_mut()
@@ -867,7 +877,9 @@ mod tests {
             thinking_effort: Some(ThinkingEffort::High),
             ..Default::default()
         };
-        let body = claude.body(&messages, &[], &options).unwrap();
+        let body = claude
+            .body(&messages, &[], &options, ThinkingReplay::EveryTurn)
+            .unwrap();
         assert!(body["additionalModelRequestFields"]["thinking"].is_object());
         assert!(body.get("inferenceConfig").is_none());
     }
@@ -880,7 +892,9 @@ mod tests {
             thinking_effort: Some(ThinkingEffort::Low),
             ..Default::default()
         };
-        let body = gpt.body(&messages, &[], &options).unwrap();
+        let body = gpt
+            .body(&messages, &[], &options, ThinkingReplay::EveryTurn)
+            .unwrap();
         assert_eq!(
             body["additionalModelRequestFields"],
             serde_json::json!({"reasoning": {"effort": "low"}})
@@ -896,8 +910,9 @@ mod tests {
         let cache_point = serde_json::json!({"cachePoint": {"type": "default"}});
 
         let claude = BedrockApiModel::new("us.anthropic.claude-sonnet-4-5", "k", "us-east-1");
+        let options = LangModelOptions::default();
         let body = claude
-            .body(&messages, &[], &LangModelOptions::default())
+            .body(&messages, &[], &options, ThinkingReplay::EveryTurn)
             .unwrap();
         assert_eq!(
             body["system"].as_array().unwrap().last(),
@@ -908,9 +923,53 @@ mod tests {
 
         let nova = BedrockApiModel::new("us.amazon.nova-pro-v1:0", "k", "us-east-1");
         let body = nova
-            .body(&messages, &[], &LangModelOptions::default())
+            .body(&messages, &[], &options, ThinkingReplay::EveryTurn)
             .unwrap();
         assert!(!body.to_string().contains("cachePoint"));
+    }
+
+    /// What the prompt cache needs: a new turn sends everything the one before sent as it was,
+    /// but for the cache point, which moves on with the conversation.
+    #[test]
+    fn a_new_turn_leaves_what_was_sent_before_it_as_it_was() {
+        let mut messages = vec![
+            Message::new(Role::User).with_contents([Part::text("q1")]),
+            Message::new(Role::Assistant)
+                .with_signatured_thinking("", "sig_1")
+                .with_tool_calls([Part::function("c1", "f", to_value!({}))]),
+            Message::new(Role::Tool)
+                .with_id("c1")
+                .with_contents([Part::text("r1")]),
+        ];
+        let bodies = |model: &str, messages: &[Message]| {
+            let model = BedrockApiModel::new(model, "k", "us-east-1");
+            let (body, without) = model
+                .bodies(messages, &[], &LangModelOptions::default())
+                .unwrap();
+            let mut turns = body["messages"].as_array().unwrap().clone();
+            let latest = turns.last_mut().unwrap()["content"].as_array_mut().unwrap();
+            latest.retain(|block| block.get("cachePoint").is_none());
+            (turns, without)
+        };
+        let claude = "us.anthropic.claude-sonnet-5-6";
+        let (before, without) = bodies(claude, &messages);
+        assert_eq!(without, None);
+
+        messages.extend([
+            Message::new(Role::Assistant)
+                .with_signatured_thinking("", "sig_2")
+                .with_contents([Part::text("a1")]),
+            Message::new(Role::User).with_contents([Part::text("q2")]),
+        ]);
+        let (after, without) = bodies(claude, &messages);
+        assert_eq!(after[..before.len()], before);
+        let without = without.unwrap().to_string();
+        assert!(!without.contains("sig_"), "{without}");
+
+        // Another vendor's model is sent no thinking, so there is nothing to leave out.
+        let (turns, without) = bodies("us.amazon.nova-pro-v1:0", &messages);
+        assert!(!serde_json::json!(turns).to_string().contains("sig_"));
+        assert_eq!(without, None);
     }
 
     fn json(value: Value) -> serde_json::Value {
@@ -1029,7 +1088,7 @@ mod tests {
             Message::new(Role::User).with_contents([Part::text(""), Part::text("hi")]),
         ];
         assert_eq!(
-            json(conversation(&messages, false, true).unwrap()),
+            json(conversation(&messages, None, true).unwrap()),
             serde_json::json!([{"role": "user", "content": [{"text": "hi"}]}])
         );
     }
@@ -1049,7 +1108,7 @@ mod tests {
             Message::new(Role::User).with_contents([Part::text("and tomorrow?")]),
         ];
         assert_eq!(
-            json(conversation(&messages, false, true).unwrap()),
+            json(conversation(&messages, None, true).unwrap()),
             serde_json::json!([
                 {"role": "user", "content": [{"text": "Weather in Seoul and Busan?"}]},
                 {"role": "assistant", "content": [
@@ -1083,7 +1142,7 @@ mod tests {
         ];
         let png = serde_json::json!({"image": {"format": "png", "source": {"bytes": "AQID"}}});
         assert_eq!(
-            json(conversation(&messages, false, false).unwrap())[2],
+            json(conversation(&messages, None, false).unwrap())[2],
             serde_json::json!({"role": "user", "content": [
                 {"toolResult": {"toolUseId": "t1", "content": [
                     {"text": "shot"}, {"text": "(image follows the tool results)"}
@@ -1094,7 +1153,7 @@ mod tests {
             ]})
         );
         assert_eq!(
-            json(conversation(&messages, false, true).unwrap())[2]["content"][0],
+            json(conversation(&messages, None, true).unwrap())[2]["content"][0],
             serde_json::json!({"toolResult": {"toolUseId": "t1", "content": [{"text": "shot"}, png]}})
         );
     }
@@ -1103,15 +1162,13 @@ mod tests {
     fn conversation_fails_on_a_tool_message_without_an_id() {
         let messages = [Message::new(Role::Tool).with_contents([Part::text("sunny")])];
         assert_eq!(
-            conversation(&messages, false, true)
-                .unwrap_err()
-                .to_string(),
+            conversation(&messages, None, true).unwrap_err().to_string(),
             "a tool message has no id to match its call"
         );
     }
 
     #[test]
-    fn conversation_replays_thinking_only_after_the_last_user_message() {
+    fn conversation_replays_the_thinking_of_the_turns_asked_for() {
         let messages = [
             Message::new(Role::User).with_contents([Part::text("q1")]),
             Message::new(Role::Assistant)
@@ -1122,23 +1179,24 @@ mod tests {
                 .with_signatured_thinking("new thought", "sig_new")
                 .with_contents([Part::text("a2")]),
         ];
-        assert_eq!(
-            json(conversation(&messages, true, true).unwrap()),
-            serde_json::json!([
-                {"role": "user", "content": [{"text": "q1"}]},
-                {"role": "assistant", "content": [{"text": "a1"}]},
-                {"role": "user", "content": [{"text": "q2"}]},
-                {"role": "assistant", "content": [
-                    {"reasoningContent": {"reasoningText": {"text": "new thought", "signature": "sig_new"}}},
-                    {"text": "a2"}
-                ]}
-            ])
-        );
-        assert!(
-            !json(conversation(&messages, false, true).unwrap())
-                .to_string()
-                .contains("reasoningContent")
-        );
+        let sent = |replay| json(conversation(&messages, replay, true).unwrap());
+        let mut expected = serde_json::json!([
+            {"role": "user", "content": [{"text": "q1"}]},
+            {"role": "assistant", "content": [
+                {"reasoningContent": {"reasoningText": {"text": "old thought", "signature": "sig_old"}}},
+                {"text": "a1"}
+            ]},
+            {"role": "user", "content": [{"text": "q2"}]},
+            {"role": "assistant", "content": [
+                {"reasoningContent": {"reasoningText": {"text": "new thought", "signature": "sig_new"}}},
+                {"text": "a2"}
+            ]}
+        ]);
+        assert_eq!(sent(Some(ThinkingReplay::EveryTurn)), expected);
+        expected[1]["content"].as_array_mut().unwrap().remove(0);
+        assert_eq!(sent(Some(ThinkingReplay::LatestTurn)), expected);
+        let none = sent(None).to_string();
+        assert!(!none.contains("reasoningContent"), "{none}");
     }
 
     #[test]
@@ -1150,7 +1208,7 @@ mod tests {
                 .with_contents([Part::text("a")]),
         ];
         assert_eq!(
-            json(conversation(&messages, true, true).unwrap()),
+            json(conversation(&messages, Some(ThinkingReplay::EveryTurn), true).unwrap()),
             serde_json::json!([
                 {"role": "user", "content": [{"text": "q"}]},
                 {"role": "assistant", "content": [
@@ -1220,7 +1278,7 @@ mod tests {
             ),
         ] {
             let body = BedrockApiModel::new(model, "k", "us-east-1")
-                .body(&messages, &[], &options)
+                .body(&messages, &[], &options, ThinkingReplay::EveryTurn)
                 .unwrap();
             assert_eq!(body["additionalModelRequestFields"], fields);
         }

@@ -43,7 +43,7 @@ It supports <img src="https://cdn.simpleicons.org/python" width="16"/> Python, <
 > [!WARNING]
 > Ailoy is under active development, and its API may change between versions.
 >
-> Ailoy 0.3 is a different library from Ailoy 0.2: code that uses `ailoy-node` or `ailoy-web`, or runs models inside Ailoy itself, is for 0.2 (see the [changelog](https://ailoy.co/docs/changelog/)).
+> Ailoy 0.3 and later are a different library from Ailoy 0.2: code that uses `ailoy-node` or `ailoy-web`, or runs models inside Ailoy itself, is for 0.2 (see the [changelog](https://ailoy.co/docs/changelog/)).
 
 ## Why Ailoy
 
@@ -178,8 +178,8 @@ main()
 
 ```toml
 [dependencies]
-ailoy = "0.3"
-virtx = "0.3"
+ailoy = "0.4"
+virtx = "0.4"
 futures = "0.3"
 anyhow = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

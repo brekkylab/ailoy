@@ -433,6 +433,7 @@ Gives the agent `browser_*` tools that control a Chromium-based browser over CDP
     headless: bool = False,
     executable: str | Path | None = None,
     profile: str | Path | None = None,
+    private_network: bool = False,
 ) -> AgentBuilder
 ```
 
@@ -448,6 +449,7 @@ Gives the agent `browser_*` tools that control a Chromium-based browser over CDP
   headless?: boolean,
   executable?: string,
   profile?: string,
+  privateNetwork?: boolean,
 }): AgentBuilder
 ```
 
@@ -469,6 +471,7 @@ Browser::isolated()
 .headless(bool)
 .executable(impl Into<PathBuf>)
 .profile(impl Into<PathBuf>)
+.private_network(bool)
 ```
 
 </TabItem>
@@ -483,6 +486,7 @@ Browser::isolated()
 | `headless` | bool | `false` | Separate browser | Runs without a window. |
 | `executable` | path | The first of Chrome, Chromium, Edge or Brave found | Separate browser | The browser executable to start. |
 | `profile` | path | A fresh profile, deleted afterwards | Separate browser | A user data directory to keep, so sign-ins last between runs. |
+| `private_network` | bool | `false` | Separate browser | Also opens pages on this machine (`localhost`) and its private network. Without it, only pages on the public internet open. |
 
 Mixing options for your own browser with options for a separate browser fails at `build()`.
 

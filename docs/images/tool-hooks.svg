@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 490" width="1200" height="490" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+<rect x="1" y="1" width="1198" height="488" rx="20" fill="#0e0f11" stroke="#4a4d54" stroke-width="2"/>
+<g fill="#1c1e22" stroke="#80838b" stroke-width="2">
+<rect x="50" y="150" width="180" height="104" rx="14"/>
+<rect x="510" y="150" width="180" height="104" rx="14"/>
+<rect x="850" y="410" width="300" height="52" rx="26"/>
+</g>
+<g fill="#2b220a" stroke="#ffc53d" stroke-width="2.5">
+<rect x="280" y="150" width="180" height="104" rx="14"/>
+<rect x="740" y="150" width="180" height="104" rx="14"/>
+<rect x="970" y="150" width="180" height="104" rx="14"/>
+</g>
+<g font-size="25" font-weight="700" fill="#ffffff" text-anchor="middle">
+<text x="140" y="196">Model</text>
+<text x="370" y="196">Pre-hook</text>
+<text x="600" y="196">Tool</text>
+<text x="830" y="196">Post-hook</text>
+<text x="1060" y="196">Turn hook</text>
+</g>
+<g font-size="18" fill="#d9d8d3" text-anchor="middle">
+<text x="140" y="226">asks for a call</text>
+<text x="370" y="226">allows or denies</text>
+<text x="600" y="226">runs</text>
+<text x="830" y="226">keeps or rewrites</text>
+<text x="1060" y="226">goes on or ends</text>
+<text x="1000" y="443" font-size="20" fill="#ffffff">the turn is over</text>
+</g>
+<g fill="none" stroke="#b4b5ba" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+<path d="M236 202 H272"/><path d="M262 193 L272 202 L262 211"/>
+<path d="M466 202 H502"/><path d="M492 193 L502 202 L492 211"/>
+<path d="M696 202 H732"/><path d="M722 193 L732 202 L722 211"/>
+<path d="M926 202 H962"/><path d="M952 193 L962 202 L952 211"/>
+<path d="M1100 260 V400"/><path d="M1091 390 L1100 400 L1109 390"/>
+</g>
+<g fill="none" stroke="#ffc53d" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+<path d="M1060 144 V98 Q1060 82 1044 82 H156 Q140 82 140 98 V142"/><path d="M131 132 L140 142 L149 132"/>
+</g>
+<g fill="none" stroke="#ff8f8f" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+<path d="M370 260 V312 Q370 328 386 328 H1004 Q1020 328 1020 312 V264"/><path d="M1011 274 L1020 264 L1029 274"/>
+</g>
+<g font-size="20" text-anchor="middle">
+<text x="600" y="62" fill="#ffe3a1"><tspan font-weight="700">proceed</tspan>: the model is asked again, with the results</text>
+<text x="695" y="360" fill="#ffb3b3"><tspan font-weight="700">deny</tspan>: the tool does not run, and the reason is the call's result</text>
+</g>
+<text x="1114" y="376" font-size="20" font-weight="700" fill="#d9d8d3">end</text>
+<rect x="50" y="424" width="34" height="24" rx="6" fill="#2b220a" stroke="#ffc53d" stroke-width="2.5"/>
+<text x="98" y="443" font-size="19" fill="#b4b5ba">a function of your program, in Python, Node.js or Rust</text>
+</svg>

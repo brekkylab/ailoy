@@ -106,6 +106,7 @@ class AgentBuilder:
         headless: bool = False,
         executable: _Path | None = None,
         profile: _Path | None = None,
+        private_network: bool = False,
     ) -> Self:
         """A browser the agent drives with its ``browser_*`` tools over CDP from this process
         rather than the console: the person's own, or with ``isolated`` one of the agent's own.
@@ -113,7 +114,9 @@ class AgentBuilder:
         ``isolated`` starts a browser on first use and closes it with the agent: in a window
         unless ``headless``; ``executable`` if given, else a Chromium-based browser installed
         here (Chrome, Chromium, Edge or Brave); on the user data directory ``profile`` if given,
-        so sign-ins last, else a fresh one.
+        so sign-ins last, else a fresh one. It opens only pages of the public internet, unless
+        ``private_network`` lets it open those on this machine (``localhost``) and its private
+        network, as to test a site under development.
 
         The person's own needs remote debugging on (in Chrome 144 or later, the default, at
         ``chrome://inspect/#remote-debugging``), and asks the person before it lets the agent

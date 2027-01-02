@@ -107,7 +107,17 @@ pub fn get_shell_tool_desc() -> ToolDesc {
 }
 
 pub fn get_shell_tool_func() -> ToolFunc {
-    tool_func!(async |args: Value, sandbox: &Sandbox| -> Value {
+    get_shell_tool_func_in(Vec::new(), None)
+}
+
+/// The shell tool with an environment exported to each command and a working directory it runs in,
+/// created if it is not there: for an embedder that gives its sandbox a scratch directory or a
+/// fixed environment of its own. An empty environment and `None` give the plain [shell](get_shell_tool_func).
+///
+/// The directory is the shell's alone: the built-in file tools, such as `read` and `write`, take a
+/// relative path from the sandbox's own working directory.
+pub fn get_shell_tool_func_in(env: Vec<(String, String)>, cwd: Option<String>) -> ToolFunc {
+    tool_func!(async |args: Value, sandbox: &Sandbox| -> Value with [env = env.clone(), cwd = cwd.clone()] {
         let cmd = match args.pointer("/cmd").and_then(|v| v.as_str()) {
             Some(c) => c.to_string(),
             None => {
@@ -129,7 +139,14 @@ pub fn get_shell_tool_func() -> ToolFunc {
 
         // virtx consults no shell, so asking for shell semantics means asking for a
         // shell.
-        let out = match crate::console::exec(sandbox, ["sh", "-c", cmd.as_str()], timeout_ms).await
+        let out = match crate::console::exec_in(
+            sandbox,
+            ["sh", "-c", cmd.as_str()],
+            timeout_ms,
+            env,
+            cwd,
+        )
+        .await
         {
             // A killed command has no exit code of its own.
             Ok(out) if out.reason.is_some() => {
@@ -319,6 +336,38 @@ mod tests {
             .and_then(|v| v.as_str())
             .unwrap();
         assert!(stdout.contains("ailoy"), "stdout: {stdout:?}");
+    }
+
+    /// Every command gets the environment and runs in the directory, made if it is not there,
+    /// and the plain shell in the same sandbox gets neither.
+    #[tokio::test]
+    async fn test_commands_run_with_the_environment_and_directory_given() {
+        let env = vec![("AILOY_GREETING".to_owned(), "hello there".to_owned())];
+        let bound = get_shell_tool_func_in(env, Some("/scratch/work".to_owned()));
+        let plain = get_shell_tool_func();
+        let sandbox = test_sandbox().await;
+        let cmd = r#"echo "$AILOY_GREETING|$PWD|${PATH:+path}""#;
+        let mut said = Vec::new();
+        for f in [&bound, &bound, &plain] {
+            let msg = f
+                .call(
+                    to_value!({ "cmd": cmd }),
+                    "",
+                    crate::tool::ToolEnv::new(Some(&*sandbox), None),
+                )
+                .next()
+                .await
+                .unwrap()
+                .message;
+            let value = msg.contents[0].as_value().unwrap();
+            let stdout = value.pointer("/stdout").and_then(|v| v.as_str());
+            said.push(stdout.unwrap_or_default().trim().to_owned());
+        }
+        assert_eq!(said[..2], ["hello there|/scratch/work|path"; 2]);
+        assert!(
+            said[2].starts_with("|/") && !said[2].contains("/scratch/work"),
+            "{said:?}"
+        );
     }
 
     #[tokio::test]

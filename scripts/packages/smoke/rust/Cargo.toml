@@ -11,8 +11,8 @@ publish = false
 [workspace]
 
 [dependencies]
-ailoy = { version = "0.3", registry = "local" }
-virtx = "0.3"
+ailoy = { version = "0.4", registry = "local" }
+virtx = "0.4"
 anyhow = "1"
 futures = "0.3"
 serde_json = "1"
